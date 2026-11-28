@@ -33,6 +33,8 @@ type Step = {
   /** The button of a pointer step's down and up, as the DOM numbers it; 0 when absent. */
   button?: number;
   terminal?: boolean;
+  /** Whether a pointer step passed through the surface (SPEC §9.3). */
+  through?: boolean;
   /** Mouse reports by button for pointer steps, by cell for touch steps. */
   mouse?: Report[] | [kind: "down" | "up", button: number][];
   /** Bytes the program writes to the terminal, not hotty's. */
@@ -160,7 +162,9 @@ class Mouse {
       }
       const type = step.pointer === "move" ? "mouseMoved" : step.pointer === "down" ? "mousePressed" : "mouseReleased";
       const cdp = await this.page.context().newCDPSession(this.page);
-      const held = buttonNames[[1, 4, 2, 8, 16].findIndex((bit) => this.buttons & bit)] ?? "left";
+      // A move with no button held names none: Chromium takes a named one as
+      // held, whatever `buttons` says.
+      const held = buttonNames[[1, 4, 2, 8, 16].findIndex((bit) => this.buttons & bit)] ?? "none";
       await cdp.send("Input.dispatchMouseEvent", {
         type, x: this.x, y: this.y, button: step.pointer === "move" ? held : buttonName,
         buttons: this.buttons, clickCount: step.count ?? 1, modifiers,
@@ -302,6 +306,29 @@ async function settle(page: Page) {
 }
 
 /** Wheels that reached the terminal (xterm.js's element) since the last call. */
+/**
+ * Whether the last pointer step passed through the surface (SPEC §9.3): a
+ * press or a release reached the cells, as a mouse event on the terminal's
+ * element; a move left the pointer over the cells, or another window, at
+ * its point, for what comes next. The counts start again with each call.
+ */
+async function passedThrough(page: Page, step: Step, s: string, x: number, y: number): Promise<boolean> {
+  return page.evaluate(([kind, s, x, y]) => {
+    const w = window as unknown as { cellMouse?: { down: number; up: number } };
+    const el = (window.hotty.term as unknown as { element: HTMLElement }).element;
+    if (!w.cellMouse) {
+      const n = (w.cellMouse = { down: 0, up: 0 });
+      el.addEventListener("mousedown", () => n.down++, true);
+      el.ownerDocument.addEventListener("mouseup", () => n.up++, true);
+    }
+    const n = w.cellMouse;
+    const through = kind === "down" ? n.down > 0 : kind === "up" ? n.up > 0
+      : !document.elementFromPoint(x, y)?.closest(`.hotty-surface[data-surface="${s}"]`);
+    n.down = n.up = 0;
+    return through;
+  }, [step.pointer, s, x, y] as const);
+}
+
 async function terminalWheels(page: Page): Promise<number> {
   return page.evaluate(() => {
     const w = window as unknown as { termWheels?: number };
@@ -337,16 +364,15 @@ async function point(page: Page, s: string, at: string | [number, number]): Prom
 }
 
 // What the vectors may require (conformance/README.md) that this addon has:
-// the features `count` and `menu` (SPEC §4), all a 0.8 host does (`scroll`,
+// the features `passthrough`, `count` and `menu` (SPEC §4), all a 0.8 host does (`scroll`,
 // `steps`, `drop`, `view`), a history in its fields (`undo`), edit commands
 // (`commands`, §10.6), a terminal that reports the mouse (`mouse`, §9.6),
 // `speaks-0.8` (HOST.md §5), and `touch` (§9.1, §16) where this runner can touch it, in Chromium,
-// through CDP: Playwright gives Firefox no touch moves. It does not let the
-// pointer through surfaces (§9.3, `passthrough`), sends no `hover` (§9.4),
-// and draws no backdrop (§5.2, `backdrop`).
+// through CDP: Playwright gives Firefox no touch moves. It sends no `hover`
+// (§9.4), and draws no backdrop (§5.2, `backdrop`).
 const primaryDisplay = process.platform === "linux" ? process.env.HOTTY_PRIMARY_DISPLAY : undefined;
 const reported = (browser: string) => new Set([
-  "scroll", "steps", "drop", "view", "count", "menu", "undo", "commands",
+  "passthrough", "scroll", "steps", "drop", "view", "count", "menu", "undo", "commands",
   "pressed", "mouse", "layout", "menu-key", "speaks-0.8",
   ...(browser === "chromium" ? ["touch"] : []),
   ...(primaryDisplay ? ["middle-paste"] : []),
@@ -408,6 +434,7 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
       } else if (step.pointer) {
         await take(page);
         await terminalWheels(page);
+        if (has.has("passthrough")) await passedThrough(page, step, mouse.s, mouse.x, mouse.y);
         await mouse.step(step);
         if (step.pointer === "wheel") await settle(page);
         await frames(page, 2);
@@ -415,6 +442,7 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
         checkEvents(where, msgs, step.events);
         if (step.mouse !== undefined) expect(buttonReports(raw), `${where}: mouse reports (${JSON.stringify(raw)})`).toEqual(step.mouse);
         if (step.terminal !== undefined) expect((await terminalWheels(page)) > 0, `${where}: the terminal got the wheel`).toBe(step.terminal);
+        if (step.through !== undefined) expect(await passedThrough(page, step, mouse.s, mouse.x, mouse.y), `${where}: passed through`).toBe(step.through);
       } else if (step.key !== undefined) {
         // Where the keyboard is: the surface that has it, else the terminal.
         // A character typed with Shift on a US keyboard is pressed with it

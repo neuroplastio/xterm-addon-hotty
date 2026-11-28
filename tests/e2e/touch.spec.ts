@@ -259,3 +259,26 @@ test("a long press in an area never drags, and is no tap", async ({ page, browse
   await f.up();
   expect(await reports(page)).toEqual([]);
 });
+
+test("a tap where a surface takes no pointer is the cells', and the surface hears nothing of it (SPEC §9.3)", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "a touch inside a surface's frame needs the browser's own finger, from CDP");
+  await open(page);
+  await write(page, "\x1b[?1000h\x1b[?1006h\x1b[H");
+  await send(page, { a: "doc", s: "x", q: "2" },
+    "<style>html{pointer-events:none}body{margin:0}#b{pointer-events:auto;width:calc(4*var(--hotty-cell-w));height:var(--hotty-cell-h)}</style><div id=b data-on=click>b</div>");
+  await send(page, { a: "place", s: "x", c: "20", r: "4", q: "2" });
+  await take(page);
+  const events = async () => (await take(page)).msgs.map((m) => m.get("e")).filter(Boolean);
+  const f = new Finger(page, browserName);
+  await f.down(10, 2);
+  await f.up();
+  expect(await reports(page)).toEqual([["down", 10, 2], ["up", 10, 2]]);
+  await page.waitForTimeout(300);
+  expect(await events()).toEqual([]);
+  // Where the surface takes the pointer, the tap is its own.
+  await f.down(1, 0);
+  await f.up();
+  let heard: (string | undefined)[] = [];
+  await expect.poll(async () => (heard = [...heard, ...await events()])).toContain("click");
+  expect(await reports(page)).toEqual([]);
+});

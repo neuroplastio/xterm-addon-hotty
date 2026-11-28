@@ -146,6 +146,12 @@ export interface SurfaceHost {
   cells(kind: "down" | "move" | "up", e: MouseEvent, pageX: number, pageY: number, button: number): void;
   tracksMouse(): boolean;
   cellPointer(e: PointerEvent, frame: HTMLIFrameElement): boolean;
+  /** A mouse's or a pen's pointer moved with no button held, at a point in
+   *  the page: which window takes it there is decided again (SPEC §9.3). */
+  routePointer(pageX: number, pageY: number): void;
+  /** A touch on the surface where it takes no pointer (SPEC §9.3), each of
+   *  its events: the cells', as if it had landed on them. */
+  touchCells(e: TouchEvent, frame: HTMLIFrameElement): void;
   reportMouse(kind: "down" | "move" | "up", e: MouseEvent, pageX: number, pageY: number, button: number, giveKeyboard?: boolean): void;
 }
 
@@ -411,6 +417,9 @@ export class Surface {
   /** Such a gesture just ended at a release: the browser's click that
    * follows in the same task is not the surface's. */
   private altReleased = false;
+  /** A touch that began where the surface takes no pointer (SPEC §9.3):
+   *  the cells' until its last finger lifts. */
+  private throughTouch = false;
   /** One cell, in CSS pixels: a drag's detail counts cells (SPEC §9.1). */
   private cellW = 9;
   private cellH = 17;
@@ -2260,6 +2269,95 @@ export class Surface {
     return this.doc.elementFromPoint(x, y);
   }
 
+  // --- Where the pointer passes through (SPEC §9.3) -------------------------
+
+  /**
+   * Whether the surface takes the pointer at a point of its frame: CSS hit
+   * testing finds an element there for it (SPEC §9.3). Where it finds none,
+   * the browser still targets the root, so a root whose `pointer-events`
+   * is `none` takes nothing.
+   */
+  takesPointer(x: number, y: number): boolean {
+    const el = this.doc.elementFromPoint(x, y);
+    if (!el) return false;
+    if (el !== this.doc.documentElement) return true;
+    return this.frame.contentWindow?.getComputedStyle(el).pointerEvents !== "none";
+  }
+
+  /** Whether a point in the page is in the window, which is shown. */
+  under(x: number, y: number): boolean {
+    if (!this.shown) return false;
+    const r = this.box.getBoundingClientRect();
+    return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+  }
+
+  /** Whether the surface takes the pointer at a point in the page. */
+  takesPointerAt(x: number, y: number): boolean {
+    const r = this.frame.getBoundingClientRect();
+    return this.takesPointer(x - r.left, y - r.top);
+  }
+
+  /** The window lets the pointer through, to what the browser finds below
+   * it: another window, or the cells, whose terminal does with it what it
+   * does over cells (SPEC §9.3). Off, it takes the pointer as any element. */
+  passThrough(on: boolean) {
+    const v = on ? "none" : "auto";
+    if (this.box.style.pointerEvents !== v) this.box.style.pointerEvents = v;
+  }
+
+  /** Where the window is in the stack: its z, then its place in the layer. */
+  get stackZ(): number {
+    return Number(this.box.style.zIndex) || 0;
+  }
+
+  /**
+   * A mouse's or a pen's press where the surface takes no pointer, which a
+   * move before it did not already send below (a press with no move): the
+   * cells', as a press with Alt is (`onAltDown`), any button. The surface
+   * hears nothing of it, and the gesture is the cells' to its release
+   * (the press decides, SPEC §9.3).
+   */
+  private onThroughDown(e: PointerEvent): boolean {
+    if (e.pointerType === "touch" || e.button < 0 || this.takesPointer(e.clientX, e.clientY)) return false;
+    this.cancelDrag();
+    this.dropAlt();
+    this.pointerPress = true;
+    this.altPointer = e.pointerId;
+    this.altButton = e.button;
+    this.onLeave(e);
+    try {
+      this.doc.documentElement.setPointerCapture(e.pointerId);
+    } catch {
+      /* the browser routes a pressed mouse to the frame anyway */
+    }
+    const [x, y] = this.toPage(e);
+    this.host.cells("down", e, x, y, this.altButton);
+    return true;
+  }
+
+  /**
+   * A touch where the surface takes no pointer is the cells' (SPEC §9.3):
+   * its events go to the terminal's touch there, and the surface hears
+   * nothing of it: no press, click, focus or long press. Registered before
+   * the surface's own touch listeners, which it stops.
+   */
+  private passTouches(d: Document) {
+    for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+      d.addEventListener(type, (ev) => {
+        const e = ev as TouchEvent;
+        if (type === "touchstart" && !this.throughTouch) {
+          const t = e.touches.length === 1 ? e.touches[0] : undefined;
+          this.throughTouch = !!t && !this.takesPointer(t.clientX, t.clientY);
+        }
+        if (!this.throughTouch) return;
+        e.stopImmediatePropagation();
+        if (e.cancelable) e.preventDefault();
+        this.host.touchCells(e, this.frame);
+        if ((type === "touchend" || type === "touchcancel") && e.touches.length === 0) this.throughTouch = false;
+      }, { capture: true, passive: false });
+    }
+  }
+
   // --- Presses with Alt (SPEC §9.2) ---------------------------------------
 
   /**
@@ -2702,6 +2800,14 @@ export class Surface {
   private listen() {
     const d = this.doc;
     const win = this.frame.contentWindow!;
+    this.passTouches(d);
+    // A pointer that moves with no button held: the window lets it through
+    // where the surface takes none (SPEC §9.3).
+    d.addEventListener("pointermove", (e) => {
+      if (e.pointerType === "touch" || e.buttons) return;
+      const [x, y] = this.toPage(e);
+      this.host.routePointer(x, y);
+    }, true);
     // A drag's start comes before what the press causes (SPEC §9.1).
     d.addEventListener(
       "pointerdown",
@@ -2718,6 +2824,10 @@ export class Surface {
         this.suppressPaste = false;
         this.secondaryTaken = false;
         if (this.relayCellPointer(e)) return;
+        // A touch where the surface takes no pointer is the cells'
+        // (`passTouches`), and so is a press there (SPEC §9.3).
+        if (this.throughTouch || this.onThroughDown(e)) return;
+        if (e.pointerType === "touch" && !this.takesPointer(e.clientX, e.clientY)) return;
         this.lastDown = { type: e.pointerType };
         // A secondary press clears no selection (a Mac's Control with the
         // primary button is one), so it comes before `pressed`.

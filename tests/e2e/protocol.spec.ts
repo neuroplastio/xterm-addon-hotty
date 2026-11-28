@@ -29,7 +29,7 @@ test("a=q answers with capabilities: the fields of 0.9, and none of 0.2's", asyn
   expect(caps.scale).toStrictEqual(new Float(1));
   expect(caps.scheme).toBe("dark");
   // What the addon does of the optional features.
-  expect(caps.features).toEqual(["count", "menu"]);
+  expect(caps.features).toEqual(["passthrough", "count", "menu"]);
   // The limit it enforces on a message, decoded (SPEC §13).
   expect(caps.limits.message).toBe(MAX_COMMAND);
 });
@@ -70,7 +70,7 @@ for seq in sys.stdin.buffer.read().split(b"\\x1b\\\\"):
 print(json.dumps(out))
 `;
   const out = JSON.parse(execFileSync("python3", ["-c", script], { input: stream, encoding: "utf8" }));
-  expect(out).toEqual([{ v: "0.9", scale: "float", cell: ["float", "float"], features: ["count", "menu"] }, { code: "ENOENT" }, { code: "EVERSION" }]);
+  expect(out).toEqual([{ v: "0.9", scale: "float", cell: ["float", "float"], features: ["passthrough", "count", "menu"] }, { code: "ENOENT" }, { code: "EVERSION" }]);
 });
 
 test("a query lists the versions the program speaks: the addon answers in the highest it shares, and keeps both (SPEC §4, §15)", async ({ page }) => {

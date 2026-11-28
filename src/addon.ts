@@ -209,10 +209,11 @@ class Failure extends Error {
 }
 
 /** The optional features the addon has (SPEC §4). It lets the pointer pass
- * through no surface (`passthrough`, §9.3), sends no `hover` (§9.4), and
- * draws no backdrop (`backdrop`, §5.2): it ignores `b`, so a program that
- * asks for one gets a surface above the cells, as SPEC §4 says. */
-const FEATURES = ["count", "menu"];
+ * through a surface where it takes none (`passthrough`, §9.3). It sends no
+ * `hover` (§9.4), and draws no backdrop (`backdrop`, §5.2): it ignores `b`,
+ * so a program that asks for one gets a surface above the cells, as SPEC
+ * §4 says. */
+const FEATURES = ["passthrough", "count", "menu"];
 
 type Reply = { extra?: [string, string][]; body?: Body };
 
@@ -1074,6 +1075,8 @@ export class HottyAddon implements ITerminalAddon {
       cells: (kind, e, x, y, button) => this.pressCells(kind, e, x, y, button),
       tracksMouse: () => this.term.modes.mouseTrackingMode !== "none",
       cellPointer: (e, frame) => this.relayCellPointer(e, frame),
+      routePointer: (x, y) => this.routePointer(x, y),
+      touchCells: (e, frame) => this.touchCells(e, frame),
       reportMouse: (kind, e, x, y, button, giveKeyboard) => this.reportMouse(kind, e, x, y, button, giveKeyboard),
     };
   }
@@ -1380,6 +1383,86 @@ export class HottyAddon implements ITerminalAddon {
     });
   }
 
+  /**
+   * Where the pointer passes through (SPEC §9.3), at a point in the page,
+   * for a mouse or a pen with no button held: of the windows under it, the
+   * topmost whose surface takes the pointer there takes it, and the ones
+   * above it let it through, so the browser's own hit testing sends the
+   * next press there, or to the cells, whose terminal handles it as its
+   * own. A window not under it takes the pointer again, for a touch, which
+   * has no move before its press. Decided with no button held only, so a
+   * gesture stays where its press was.
+   */
+  private routePointer(x: number, y: number) {
+    const under: Surface[] = [];
+    for (const s of this.surfaces.values()) {
+      if (s.under(x, y)) under.push(s);
+      else s.passThrough(false);
+    }
+    if (!under.length) return;
+    // The layer stacks windows by z, then by their order in it.
+    const order = (s: Surface) => Array.prototype.indexOf.call(this.layer?.children ?? [], s.box);
+    under.sort((a, b) => b.stackZ - a.stackZ || order(b) - order(a));
+    let taken = false;
+    for (const s of under) {
+      const takes: boolean = !taken && s.takesPointerAt(x, y);
+      s.passThrough(!taken && !takes);
+      taken ||= takes;
+    }
+  }
+
+  /** The pointer moves over the cells, or over a window that lets it
+   * through: which window takes it is decided again. */
+  private readonly cellsMoved = (e: PointerEvent) => {
+    if (e.pointerType === "touch" || e.buttons || !this.surfaces.size) return;
+    this.routePointer(e.clientX, e.clientY);
+  };
+
+  /** The pointer leaves the terminal: every window takes it again, for a
+   * touch that may come next. */
+  private readonly cellsLeft = () => {
+    for (const s of this.surfaces.values()) s.passThrough(false);
+  };
+
+  /**
+   * A touch's event on a surface where it takes no pointer (SPEC §9.3),
+   * replayed on the terminal's element, at the same points in the page,
+   * where the addon's touch on the cells takes it as its own: a drag
+   * scrolls, a tap is a click for the program. That touch already makes
+   * events of its own (wheels and mouse events), never the browser's.
+   */
+  private touchCells(e: TouchEvent, frame: HTMLIFrameElement) {
+    const el = this.term.element;
+    const win = el?.ownerDocument.defaultView as (Window & typeof globalThis) | null;
+    if (!el || !win || typeof win.Touch !== "function" || typeof win.TouchEvent !== "function") return;
+    const r = frame.getBoundingClientRect();
+    const at = (list: TouchList) => Array.from(list, (t) => new win.Touch({
+      identifier: t.identifier,
+      target: el,
+      clientX: r.left + t.clientX,
+      clientY: r.top + t.clientY,
+      pageX: r.left + t.clientX + win.scrollX,
+      pageY: r.top + t.clientY + win.scrollY,
+      screenX: t.screenX,
+      screenY: t.screenY,
+      radiusX: t.radiusX,
+      radiusY: t.radiusY,
+      force: t.force,
+    }));
+    const touches = at(e.touches);
+    el.dispatchEvent(new win.TouchEvent(e.type, {
+      touches,
+      targetTouches: touches,
+      changedTouches: at(e.changedTouches),
+      shiftKey: e.shiftKey,
+      ctrlKey: e.ctrlKey,
+      altKey: e.altKey,
+      metaKey: e.metaKey,
+      bubbles: true,
+      cancelable: true,
+    }));
+  }
+
   private relayCellPointer(e: PointerEvent, frame: HTMLIFrameElement): boolean {
     const hold = this.cellHold;
     if (!hold || hold.pointer !== e.pointerId || e.pointerType === "touch") return false;
@@ -1430,6 +1513,8 @@ export class HottyAddon implements ITerminalAddon {
     for (const kind of ["pointermove", "pointerup", "pointercancel"] as const) {
       el.ownerDocument.addEventListener(kind, this.cellPointerChange, true);
     }
+    el.addEventListener("pointermove", this.cellsMoved, true);
+    el.addEventListener("pointerleave", this.cellsLeft);
     el.addEventListener("focusin", this.focusIn, true);
     this.pressed = el;
   }
@@ -1440,6 +1525,8 @@ export class HottyAddon implements ITerminalAddon {
     for (const kind of ["pointermove", "pointerup", "pointercancel"] as const) {
       this.pressed?.ownerDocument.removeEventListener(kind, this.cellPointerChange, true);
     }
+    this.pressed?.removeEventListener("pointermove", this.cellsMoved, true);
+    this.pressed?.removeEventListener("pointerleave", this.cellsLeft);
     this.cellHold = null;
     this.pressed?.removeEventListener("focusin", this.focusIn, true);
     this.pressed = null;

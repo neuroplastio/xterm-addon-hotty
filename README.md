@@ -655,6 +655,22 @@ img-src 'self' data: blob:; font-src 'self' data: blob:; media-src 'self' data: 
   change that moves the cell sends `caps` with the new `cellcss` to programs
   that asked for caps. The browser also gives
   native `<select>`, IME and spellcheck.
+- **The pointer passes through** where a surface takes none (§9.3,
+  `passthrough`): where CSS hit testing finds no element for it, as with
+  `html { pointer-events: none }`.
+  - A mouse or a pen: on each move with no button held, the addon finds
+    the topmost window under the pointer whose document takes it there,
+    and makes the windows above it `pointer-events: none`. The browser's
+    own hit testing then sends the next press there, or to the cells,
+    where xterm.js handles it as its own: a report to the program, a
+    selection, the pointer's shape. A press with no move before it is
+    replayed on the cells, as a press with Alt is. Nothing changes while
+    a button is held, so a gesture stays where its press was.
+  - A touch has no move before its press, so it is decided where it lands.
+    Where the surface takes none, its events are replayed on the
+    terminal's element, where the addon's touch on the cells takes them:
+    a drag scrolls, a tap is a click for the program. The surface hears
+    nothing of it.
 - **Not here yet:**
   - §9's text in xterm's buffer (search, serialize, and a selection across a
     surface);
