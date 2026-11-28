@@ -476,6 +476,13 @@ runs programs for whoever connects.
     xterm.js 6.1's own touch handling sends wheel reports with no position
     (`NaN`, which a program reads as typing) and turns taps into nothing.
   - Ctrl and the wheel stay the browser's zoom.
+  - A wheel or a touch drag never turns into arrow keys. xterm.js sends
+    them on the alternate screen when the program takes no mouse reports;
+    the addon lets it only while alternate scroll is on (`CSI ? 1007 h`),
+    which is off until a program sets it and off again after RIS, as in
+    hottyterm. Over a surface, arrow keys would reach a hotty program as
+    typing. The addon attaches xterm.js's custom wheel handler for this, so
+    a page cannot attach its own.
   - xterm.js's scrollable reads the legacy `wheelDeltaY` where browsers have
     it, so a forwarded wheel carries one, worked out from the drag: on a
     constructed event the browser's own has the wrong sign in Chromium 15x.
@@ -487,7 +494,7 @@ runs programs for whoever connects.
     the surfaces and the cells are left to the browser, which scrolls the
     page natively, with its own momentum, and the program hears no wheel.
     xterm.js never sees them, since it would take a drag for its
-    scrollback, or turn it into arrow keys. Surfaces pan on a touch
+    scrollback. Surfaces pan on a touch
     (`touch-action: manipulation`), and over an element of the document
     that the browser would scroll instead (`overflow: auto`), the addon
     scrolls the page itself.

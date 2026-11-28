@@ -358,8 +358,21 @@ export class HottyAddon implements ITerminalAddon {
     };
   }
 
+  /** Alternate scroll (`CSI ? 1007 h`): on the alternate screen, with no
+   * mouse reports, a wheel or a touch drag is arrow keys. Off until a
+   * program sets it, as in hottyterm: on, a wheel meant for a surface
+   * reaches a hotty program as keys. RIS turns it off. */
+  private alternateScroll = false;
+
   activate(term: Terminal): void {
     this.term = term;
+    // xterm.js turns a wheel into arrow keys on the alternate screen when
+    // the program takes no mouse reports; this handler lets it only while
+    // alternate scroll is on. It also gates wheel reports, which it lets
+    // through. The page cannot attach its own: xterm.js keeps one.
+    term.attachCustomWheelEventHandler(
+      () => this.alternateScroll || term.buffer.active.type !== "alternate" || term.modes.mouseTrackingMode !== "none",
+    );
     // The browser's keys: xterm.js leaves them alone, and the browser acts.
     // A key of an edit command the program takes is the command (SPEC
     // §10.6), after the terminal's selection is copied.
@@ -388,11 +401,17 @@ export class HottyAddon implements ITerminalAddon {
       // let xterm handle the mode as usual.
       p.registerCsiHandler({ prefix: "?", final: "l" }, (params) => {
         if (params.some((x) => x === 2026)) this.release();
+        if (params.some((x) => x === 1007)) this.alternateScroll = false;
+        return false;
+      }),
+      p.registerCsiHandler({ prefix: "?", final: "h" }, (params) => {
+        if (params.some((x) => x === 1007)) this.alternateScroll = true;
         return false;
       }),
       // RIS: every surface goes (PROTOCOL §4).
       p.registerEscHandler({ final: "c" }, () => {
         this.reset();
+        this.alternateScroll = false;
         this.clearPaste();
         this.cellHold = null;
         this.store.clear();
@@ -1050,7 +1069,7 @@ export class HottyAddon implements ITerminalAddon {
         else handler?.leave?.(e, url, range);
       },
       // Replayed on the terminal's screen, where xterm handles it as its own:
-      // scrollback, or mouse reports and arrow keys on the alternate screen.
+      // scrollback, or mouse reports on the alternate screen.
       wheel: (e, x, y) => this.forwardWheel(e, x, y),
       cells: (kind, e, x, y, button) => this.pressCells(kind, e, x, y, button),
       tracksMouse: () => this.term.modes.mouseTrackingMode !== "none",
@@ -1133,8 +1152,8 @@ export class HottyAddon implements ITerminalAddon {
   /**
    * Wheels and touches on the cells left to the browser, which scrolls the
    * page (`scroll: "page"`): they stop at the terminal's element, before
-   * xterm.js, which would take them for its scrollback, or turn a drag into
-   * arrow keys, and cancel the browser's scroll. Nothing here cancels it.
+   * xterm.js, which would take them for its scrollback and cancel the
+   * browser's scroll. Nothing here cancels it.
    */
   private bindPageScroll(el: HTMLElement) {
     if (this.pageScrollBound) return;
@@ -1279,8 +1298,8 @@ export class HottyAddon implements ITerminalAddon {
   }
 
   /** A wheel, at a point in the page, replayed on the terminal's screen,
-   * where xterm.js handles it as its own: scrollback, or mouse reports and
-   * arrow keys on the alternate screen. */
+   * where xterm.js handles it as its own: scrollback, or mouse reports on
+   * the alternate screen (arrow keys only with alternate scroll on). */
   private forwardWheel(e: WheelEvent, x: number, y: number) {
     const ev = new WheelEvent("wheel", {
       deltaX: e.deltaX,

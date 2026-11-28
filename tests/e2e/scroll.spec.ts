@@ -570,6 +570,26 @@ test("scroll ops lay out a placement outside the visible scrollback", async ({ p
   await expect.poll(() => surface(page, "s").locator("html").evaluate((el) => el.scrollTop === el.scrollHeight - el.clientHeight)).toBe(true);
 });
 
+test("a wheel on the alternate screen is arrow keys only with alternate scroll on, which starts off", async ({ page }) => {
+  await open(page);
+  await write(page, "\x1b[?1049h");
+  await take(page);
+  const screen = (await page.locator(".xterm-screen").boundingBox())!;
+  await page.mouse.move(screen.x + screen.width / 2, screen.y + screen.height / 2);
+  await page.mouse.wheel(0, 200);
+  await page.waitForTimeout(200);
+  expect((await take(page)).raw).toBe("");
+  await write(page, "\x1b[?1007h");
+  await page.mouse.wheel(0, 200);
+  await expect.poll(async () => (await take(page)).raw).toMatch(/^(\x1b\[B)+$/);
+  // RIS turns it off again.
+  await write(page, "\x1bc\x1b[?1049h");
+  await take(page);
+  await page.mouse.wheel(0, 200);
+  await page.waitForTimeout(200);
+  expect((await take(page)).raw).toBe("");
+});
+
 test.describe("alternate-screen touch pans", () => {
   test.use({ hasTouch: true });
 
