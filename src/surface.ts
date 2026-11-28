@@ -2278,10 +2278,16 @@ export class Surface {
    * is `none` takes nothing.
    */
   takesPointer(x: number, y: number): boolean {
-    const el = this.doc.elementFromPoint(x, y);
-    if (!el) return false;
-    if (el !== this.doc.documentElement) return true;
-    return this.frame.contentWindow?.getComputedStyle(el).pointerEvents !== "none";
+    return this.takesAt(this.doc.elementFromPoint(x, y));
+  }
+
+  /** Whether an event's target, as the browser hit-tested it, is there for
+   * the pointer. An event says so by its target, not its point: the window
+   * may have moved since the browser picked it (a scroll that goes on). */
+  private takesAt(target: EventTarget | null): boolean {
+    if (!target || !isElement(target)) return false;
+    if (target !== this.doc.documentElement) return true;
+    return this.frame.contentWindow?.getComputedStyle(target).pointerEvents !== "none";
   }
 
   /** Whether a point in the page is in the window, which is shown. */
@@ -2318,7 +2324,7 @@ export class Surface {
    * (the press decides, SPEC §9.3).
    */
   private onThroughDown(e: PointerEvent): boolean {
-    if (e.pointerType === "touch" || e.button < 0 || this.takesPointer(e.clientX, e.clientY)) return false;
+    if (e.pointerType === "touch" || e.button < 0 || this.takesAt(e.target)) return false;
     this.cancelDrag();
     this.dropAlt();
     this.pointerPress = true;
@@ -2347,7 +2353,7 @@ export class Surface {
         const e = ev as TouchEvent;
         if (type === "touchstart" && !this.throughTouch) {
           const t = e.touches.length === 1 ? e.touches[0] : undefined;
-          this.throughTouch = !!t && !this.takesPointer(t.clientX, t.clientY);
+          this.throughTouch = !!t && !this.takesAt(t.target);
         }
         if (!this.throughTouch) return;
         e.stopImmediatePropagation();
@@ -2827,7 +2833,7 @@ export class Surface {
         // A touch where the surface takes no pointer is the cells'
         // (`passTouches`), and so is a press there (SPEC §9.3).
         if (this.throughTouch || this.onThroughDown(e)) return;
-        if (e.pointerType === "touch" && !this.takesPointer(e.clientX, e.clientY)) return;
+        if (e.pointerType === "touch" && !this.takesAt(e.target)) return;
         this.lastDown = { type: e.pointerType };
         // A secondary press clears no selection (a Mac's Control with the
         // primary button is one), so it comes before `pressed`.
