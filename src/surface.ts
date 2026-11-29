@@ -417,6 +417,9 @@ export class Surface {
   /** The kind of pointer of the input under way (0.10): `mouse`, `pen` or
    * `touch`; "" from the keyboard. */
   private via = "";
+  /** The wheel an element with `wheel` takes (0.10): its pixels summed
+   * since the last `wheel` sent, and the frame that sends them. */
+  private wheelIn: { el: Element; id: string; dx: number; dy: number; mods: number | undefined; x: number; y: number; raf: number } | null = null;
   /** A touch that may become a long press on an element that takes it
    * (SPEC §9.1): where and when it began, and the timer that makes it one.
    * `done` once it has: the touch is the surface's to its lift. */
@@ -2116,7 +2119,7 @@ export class Surface {
     const d = this.drag;
     if (!d) return;
     this.dropDrag();
-    this.emit("dragend", "", { c: d.c, r: d.r, mods: d.mods, ...d.step });
+    this.emit("dragend", "", { c: d.c, r: d.r, mods: d.mods, ...d.step, ...this.cutShort() });
   }
 
   /** Ends a drag under way, silently (a detached or deleted surface). */
@@ -2294,6 +2297,12 @@ export class Surface {
     this.endDrag(d, at.x, at.y, c, r, this.elementAtPoint(at.x, at.y, c, r), modsOf(e));
   }
 
+  /** A dragend that no release made (0.10): `cut`, so a program can tell
+   * it from a release off every element. */
+  private cutShort(): { cut?: boolean } {
+    return this.host.v010() ? { cut: true } : {};
+  }
+
   /** A touch drag's finger, in a session that hears of fingers (0.10). */
   private fingerOf(d: Drag): number | undefined {
     return this.host.v010() ? d.finger : undefined;
@@ -2305,7 +2314,7 @@ export class Surface {
     for (const [f, d] of [...this.touchDrags]) {
       if (finger !== undefined && f !== finger) continue;
       this.touchDrags.delete(f);
-      this.emit("dragend", "", { c: d.c, r: d.r, mods: d.mods, finger: this.fingerOf(d), ...d.step });
+      this.emit("dragend", "", { c: d.c, r: d.r, mods: d.mods, finger: this.fingerOf(d), ...d.step, ...this.cutShort() });
     }
   }
 
@@ -3192,6 +3201,7 @@ export class Surface {
    */
   private onWheel(e: WheelEvent) {
     this.scrollDestinations.clear();
+    if (this.wheelFor(e)) return;
     if (e.ctrlKey) return;
     if (this.axes) {
       this.scrollWheel(e);
@@ -3207,6 +3217,57 @@ export class Surface {
     e.preventDefault();
     const r = this.frame.getBoundingClientRect();
     this.host.wheel(e, r.left + e.clientX, r.top + e.clientY);
+  }
+
+  /**
+   * A wheel over an element with `wheel` in its `data-on` and an id (0.10)
+   * is the program's: nothing scrolls, Ctrl and the wheel (a touchpad's
+   * pinch) included, and the program hears `wheel` with the pixels it
+   * would have scrolled, summed and sent at most once a frame, with the
+   * pointer's cell and step.
+   */
+  private wheelFor(e: WheelEvent): boolean {
+    if (!this.host.v010() || this.detachedState) return false;
+    let el = e.target && isElement(e.target) ? e.target : null;
+    for (; el; el = el.parentElement) if (listens(el, "wheel") && el.getAttribute("id")) break;
+    if (!el) return false;
+    e.preventDefault();
+    const unit = e.deltaMode === WheelEvent.DOM_DELTA_PIXEL ? 1 : e.deltaMode === WheelEvent.DOM_DELTA_LINE ? this.cellH : el.getBoundingClientRect().height;
+    const id = el.getAttribute("id")!;
+    let w = this.wheelIn;
+    if (w && (w.el !== el || w.mods !== modsOf(e))) {
+      this.sendWheel();
+      w = null;
+    }
+    if (!w) {
+      w = { el, id, dx: 0, dy: 0, mods: modsOf(e), x: 0, y: 0, raf: 0 };
+      this.wheelIn = w;
+    }
+    w.dx += e.deltaX * unit;
+    w.dy += e.deltaY * unit;
+    w.x = e.clientX;
+    w.y = e.clientY;
+    const win = this.frame.contentWindow;
+    if (!w.raf && win) w.raf = win.requestAnimationFrame(() => this.sendWheel());
+    return true;
+  }
+
+  private sendWheel() {
+    const w = this.wheelIn;
+    if (!w) return;
+    this.wheelIn = null;
+    if (w.raf) this.frame.contentWindow?.cancelAnimationFrame(w.raf);
+    if (!w.dx && !w.dy) return;
+    const [c, r] = this.cellAt(w.x, w.y);
+    const at: Record<string, number> = { c, r };
+    const s = stepsOf(w.el);
+    if (s && w.el.isConnected) {
+      const box = w.el.getBoundingClientRect();
+      if (s.x) at.x = stepAt(w.x - box.left, box.width, s.x);
+      if (s.y) at.y = stepAt(w.y - box.top, box.height, s.y);
+    }
+    this.via = "mouse";
+    this.emit("wheel", w.id, { dx: float(Math.round(w.dx * 100) / 100), dy: float(Math.round(w.dy * 100) / 100), ...at, mods: w.mods });
   }
 
   /** Whether a wheel or a touch at target would scroll an element of the
@@ -3983,7 +4044,7 @@ export function buttonMask(button: number): number {
 /** Whether `el`'s `data-on` lists `what`. */
 /** The events whose detail says the kind of pointer that made them
  * (0.10). */
-const POINTER_KINDS = new Set(["click", "press", "contextmenu", "dragstart", "gesturestart"]);
+const POINTER_KINDS = new Set(["click", "press", "contextmenu", "dragstart", "gesturestart", "wheel"]);
 
 function listens(el: Element, what: string): boolean {
   return (el.getAttribute("data-on") ?? "").split(/\s+/).includes(what);

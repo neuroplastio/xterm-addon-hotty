@@ -125,6 +125,7 @@ test.describe("0.10 touch", () => {
     const gs = kinds.findIndex(([e]) => e === "gesturestart");
     expect(gs).toBeGreaterThan(0);
     expect(kinds[gs - 1]).toEqual(["dragend", ""]);
+    expect(spread[gs - 1]![2]).toMatchObject({ cut: true, finger: 0 });
     expect(spread[gs]![2]).toMatchObject({ fingers: 2, pointer: "touch" });
     const last = spread.filter(([e]) => e === "gesture").at(-1)![2] as { scale: { value: number }; angle: { value: number } };
     expect(last.scale.value).toBeGreaterThan(1.5);
@@ -172,6 +173,36 @@ test.describe("0.10 touch", () => {
     await page.keyboard.press("Enter");
     const key = (await take(page)).msgs.filter((m) => m.get("e") === "click").map((m) => (m.body as { pointer?: string } | null)?.pointer);
     expect(key).toEqual([undefined]);
+  });
+});
+
+test.describe("0.10 wheel", () => {
+  test.beforeEach(async ({ page }) => {
+    await open(page, "?pty=0&v010=1");
+  });
+
+  test("a wheel over an element with wheel is the program's: its pixels once a frame, with the step and the mods, Ctrl included", async ({ page }) => {
+    await place(page, `<style>body{margin:0}#w{position:absolute;inset:0}</style><div id=w data-on="wheel" data-steps="100 100"></div>`);
+    const r = await box(page, "w");
+    await page.mouse.move(r.x + r.width / 2, r.y + r.height / 4);
+    for (let i = 0; i < 4; i++) await page.mouse.wheel(10, 30);
+    await page.waitForTimeout(100);
+    const got = evs((await take(page)).msgs).filter(([e]) => e === "wheel");
+    expect(got.length).toBeGreaterThan(0);
+    expect(got.length).toBeLessThanOrEqual(4);
+    const sum = got.reduce((a, [, , d]) => {
+      const w = d as { dx: { value: number }; dy: { value: number } };
+      return [a[0] + w.dx.value, a[1] + w.dy.value];
+    }, [0, 0]);
+    expect(sum).toEqual([40, 120]);
+    expect(got[0]![1]).toBe("w");
+    expect(got[0]![2]).toMatchObject({ x: 50, y: 25, pointer: "mouse" });
+    await page.keyboard.down("Control");
+    await page.mouse.wheel(0, -50);
+    await page.keyboard.up("Control");
+    await page.waitForTimeout(100);
+    const zoom = evs((await take(page)).msgs).filter(([e]) => e === "wheel");
+    expect(zoom.map(([, , d]) => (d as { mods: number }).mods)).toEqual([4]);
   });
 });
 
