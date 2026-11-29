@@ -16,18 +16,20 @@ The package is an ES module with its TypeScript declarations, for xterm.js
 released by its hash (`#<commit>`): npm builds it as it installs it
 (`prepare`).
 
-It implements hotty 0.9 and speaks 0.8 as well (SPEC §15, HOST.md §5).
-A query lists the program's versions (`a=q:n=1:v=0.8,0.9`, SPEC §4), and
+It implements hotty 0.10 and speaks 0.9 as well (SPEC §15, HOST.md §5).
+A query lists the program's versions (`a=q:n=1:v=0.9,0.10`, SPEC §4), and
 gets the highest shared version's capabilities (`v`, `cellcss`, `scale`,
 `scheme`, `mod`, `features`, `limits`, `net`, `edit`, `host`, `version`).
-A query sharing neither gets `EVERSION`, with detail `0.8,0.9`, so the
+A query sharing neither gets `EVERSION`, with detail `0.9,0.10`, so the
 program falls back to text. The session speaks the version last answered
-until RIS ends it. A 0.8 session reads `data-keys` as both own and inner
-bindings and reports `secondary` as `press` with `button: 2` (HOST.md §5).
+until RIS ends it. A 0.9 session has 0.9's touch: one finger at a time, no
+gestures, no `wheel` for an element, no `pointer` kind on events and no
+`pointer` event, no `finger` or `cut` in a drag's events, and a first move
+as far across as down pans under any `touch-action` (HOST.md §5).
 A query (`a=q` or `a=hit`) is always answered unless `q` says otherwise;
 other commands are quiet unless they carry `n` or `q=0`.
 
-0.9.x speaks hotty 0.9 and 0.8; the patch number is this repository's own.
+0.10.x speaks hotty 0.10 and 0.9; the patch number is this repository's own.
 
 ```ts
 import { Terminal } from "@xterm/xterm";
@@ -253,14 +255,24 @@ runs programs for whoever connects.
 
   A touch drags such an element only where its `touch-action` allows no
   pan along the touch's first move past 8 px (the larger delta; a tie is a
-  pan). The value is the element's own, met with its ancestors' up to the
+  pan where the value allows a pan along either axis, and a drag where it
+  allows none). The value is the element's own, met with its ancestors' up to the
   nearest one that scrolls, both included, as Pointer Events have it; the
   host's own `touch-action` on the root (below) is not the document's. The
   touch then reports `press` and `dragstart` at the cell where it began,
   and drags from there as a mouse does; the lift reports `dragend`, and the
-  click where it began. A second finger ends it with `dragend` and no
-  target, and nothing more is heard until every finger lifts. A long press,
-  or Alt held at the touch, never drags. Any other touch pans as below.
+  click where it began. A long press, or Alt held at the touch, never
+  drags. Any other touch pans as below.
+
+  Each finger is decided on its own, while every other finger down drags
+  or is still undecided (hotty 0.10, SPEC §9.1): it taps, long-presses or
+  drags, and never pans. Each touch drag's events carry `finger`, the
+  lowest number no finger down holds (`0` for the first). A finger beside
+  others that lifts before the slop is a tap: a press and a click of what
+  it touched, which the addon makes, since the browser makes none. Once a
+  finger pans, a second one ends what the first began, and nothing more is
+  heard until every finger lifts. A `dragend` that no lift made (a second
+  finger, a gesture, a new document) has `cut: true` and no target.
 
   An element that also has `data-steps="<x> [<y>]"` (whole numbers up to
   2^53 − 1, 0 for none along that axis) says where in it the pointer is:
@@ -272,6 +284,35 @@ runs programs for whoever connects.
   when the drag starts; once the element has left the document, the step
   stays as it last was, as it does in a `dragend` that ends a drag early.
   The capabilities report `steps: true`.
+- **Gestures** (hotty 0.10, SPEC §9). Two fingers that touch inside an
+  element with `gesture` in its `data-on` and an id, once one moves past
+  the slop, are a gesture: `gesturestart`, `gesture` at most once a frame,
+  and `gestureend`, with `scale` (the first two fingers' spread over the
+  spread at the start), `angle` (their turn since the start, in degrees,
+  clockwise), `fingers`, and the cell of the fingers' centre (with
+  `data-steps`, its `x` and `y`). A first finger's drag ends first, with
+  `cut`. A second finger that lifts before the slop is a tap. A third
+  joins, and one that lifts leaves, with `scale` and `angle` going on from
+  where they were.
+- **The wheel for an element** (hotty 0.10, SPEC §9). Over an element with
+  `wheel` in its `data-on` and an id, nothing scrolls, Ctrl and the wheel
+  included: the program hears `wheel` with the CSS pixels it would have
+  scrolled (`dx`, `dy`: lines as the cell's height, pages as the element's),
+  summed and sent at most once a frame, the pointer's cell and step, the
+  keys held, and `precise`, whether the device scrolls by pixels (a
+  touchpad) or by a wheel's notches. The browser does not say which, so
+  the addon guesses as pages do: lines are notches; a move across, or a
+  `wheelDeltaY` that is no multiple of 120, is a touchpad. A gesture keeps
+  its first guess to its end.
+- **The kind of pointer** (hotty 0.10, SPEC §9). A `click`, `press`,
+  `contextmenu`, `dragstart`, `gesturestart` and `wheel` carry `pointer`:
+  `"mouse"`, `"pen"` or `"touch"`, as the browser's `pointerType` names
+  it; none from the keyboard. Once the program has queried, the terminal's
+  `pointer` event tells it the kind whenever a press, a touch or a scroll,
+  over the cells or a surface, comes from another kind than the last, and
+  before what that input sends. A move alone counts for nothing. The CSS
+  media features (`pointer`, `hover`, and their `any-`) are the browser's
+  own.
 - **Presses** (SPEC §5.2, §9: `p=1` on `a=place`). Every primary press of a
   mouse or a pen in the window reports `press` on its pointerdown, before
   the drag and the focus it causes; a tap reports it on the mousedown the
@@ -703,7 +744,7 @@ Measured 2026-09-29 in headless Chromium 153 (`bench/`):
 
 ## Tests
 
-By default, the vectors come from the hotty checkout at tag `v0.9.0`.
+By default, the vectors come from the hotty checkout at tag `v0.10.0`.
 Set `HOTTY_DIR` explicitly to test the vectors, examples and reference
 client from a specific checkout, including an untagged development
 checkout. `npm run check` runs:
