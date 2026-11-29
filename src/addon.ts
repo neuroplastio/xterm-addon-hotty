@@ -54,6 +54,12 @@ export interface HottyOptions {
    */
   touch?: boolean;
   /**
+   * The touch of the hotty 0.10 draft, for a workbench: a drag per
+   * finger, gestures, the kind of pointer on events, and the terminal's
+   * `pointer` event. Off (the default), every session is as in 0.9.
+   */
+  v010?: boolean;
+  /**
    * What a wheel or a touch drag scrolls, over the cells and the surfaces
    * alike (SPEC §9). `"terminal"` (the default): the terminal's scrollback,
    * or on the alternate screen the program's wheel input. `"page"`: the page
@@ -429,6 +435,7 @@ export class HottyAddon implements ITerminalAddon {
       }),
       term.buffer.onBufferChange((b) => this.onBufferChange(b.type)),
       term.onRender(() => {
+        this.bindPointerKind();
         this.bindTouch();
         this.bindPaste();
         this.checkMetrics();
@@ -972,6 +979,8 @@ export class HottyAddon implements ITerminalAddon {
       layer: this.ensureLayer(),
       store: this.store,
       legacySession: () => this.version === "0.8",
+      pointerKind: (kind) => this.pointerKind(kind),
+      v010: () => !!this.opts.v010,
       event: (surface, kind, target, detail) => {
         // `t` is absent where no element is meant, and a detail with no
         // field is no payload (SPEC §9).
@@ -1202,6 +1211,32 @@ export class HottyAddon implements ITerminalAddon {
   }
 
   /** Touch on the cells (the `touch` option), once the terminal is open. */
+  /** The kind of pointer the program last heard of (0.10): "" before
+   * the session's first press, touch or scroll. */
+  private lastPointer = "";
+  private pointerBound = false;
+
+  /** Presses, touches and scrolls over the cells say what kind of pointer
+   * the user has, before the terminal handles them (0.10). A move alone
+   * says nothing: platforms make mouse moves of touches. A wheel the
+   * addon makes of a touch (isTrusted false) is no mouse. */
+  private bindPointerKind() {
+    const el = this.term.element;
+    if (this.pointerBound || !el) return;
+    this.pointerBound = true;
+    el.addEventListener("pointerdown", (e) => this.pointerKind(e.pointerType || "mouse"), true);
+    el.addEventListener("wheel", (e) => {
+      if (e.isTrusted) this.pointerKind("mouse");
+    }, { capture: true, passive: true });
+  }
+
+  /** The terminal's `pointer` event (0.10), when the kind changes. */
+  private pointerKind(kind: string) {
+    if (!this.opts.v010 || !this.heard || kind === this.lastPointer) return;
+    this.lastPointer = kind;
+    this.send(encode(new Control().set("a", "ev").set("e", "pointer"), this.writer.body({ pointer: kind })));
+  }
+
   private bindTouch() {
     const el = this.term.element;
     if (el && this.pageScrolls) return this.bindPageScroll(el);
@@ -1925,6 +1960,7 @@ export class HottyAddon implements ITerminalAddon {
   private hear(caps: Body): Body {
     const { cellW, cellH } = this.cell();
     this.heard = caps;
+    this.lastPointer = "";
     this.version = String(caps.v);
     this.told = { cellW, cellH, font: this.font() };
     return caps;

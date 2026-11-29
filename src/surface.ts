@@ -11,13 +11,14 @@
 // The iframe never moves in the DOM (moving an iframe reloads it): it sits
 // in the addon's layer, and placement only changes the position of its box.
 
-import { DRAG_SLOP, LONG_PRESS_MS, panBlocked, Touch, type TouchBegin, touchPans } from "./touch.ts";
+import { Fingers, type Point, transform, turn } from "./fingers.ts";
+import { DRAG_SLOP, LONG_PRESS_MS, panBlocked, type TouchBegin, touchPans } from "./touch.ts";
 import { parseSteps, stepAt } from "./steps.ts";
 import { CLIP, MEASURE, rootTouchAction, scrollCss, UNCLIPPED } from "./hostcss.ts";
 import { type DeltaError, Deltas, type Op, type Reveal } from "./delta.ts";
 import { atEnd, rendered, reveal, shows, slack } from "./view.ts";
 import { Resolver } from "./resolver.ts";
-import type { Body, Value } from "./msgpack.ts";
+import { type Body, type Float, float, type Value } from "./msgpack.ts";
 import { cspSources, intersect, parse, type Policy } from "./network.ts";
 import { NO_BASE, type Store } from "./resources.ts";
 import { edited, type FieldState, History, type Run, runOf, stateOf, step } from "./history.ts";
@@ -71,6 +72,11 @@ export interface SurfaceHost {
   layer: HTMLElement;
   /** Whether to read 0.8 keymaps and buttons (HOST.md §5). */
   legacySession(): boolean;
+  /** The user pressed, touched or scrolled with a kind of pointer
+   *  (0.10): the terminal tells the program when it changes. */
+  pointerKind(kind: string): void;
+  /** Whether the session has the touch of the 0.10 draft. */
+  v010(): boolean;
   store: Store;
   /** Sends a hotty message (an event) to the program, with its detail
    *  (SPEC §9), if it has one. */
@@ -166,6 +172,8 @@ type Control = "none" | "text" | "textarea" | "date" | "select" | "activatable";
  * step in the target the program heard of last. */
 interface Drag {
   pointer: number;
+  /** A touch drag's finger (0.10): the lowest number no finger down holds. */
+  finger?: number;
   button?: number;
   start: string;
   steps: Steps | null;
@@ -396,7 +404,19 @@ export class Surface {
   private altPointer: number | null = null;
   /** Its button: 0, or 2 for a secondary press (§9). */
   private altButton = 0;
-  private finger: Touch | null = null;
+  private finger: Fingers | null = null;
+  /** Touch drags by finger (0.10): each finger drags on its own. */
+  private readonly touchDrags = new Map<number, Drag>();
+  /** A gesture under way (0.10): its element, its steps, and the
+   * transform at its start and as last sent. */
+  private gest: {
+    el: Element; id: string; steps: Steps | null; mods: number | undefined;
+    d0: number; a0: number; scale0: number; angle0: number; fingers: number; lastAngle: number;
+    now: Record<string, Value | undefined>; sent: string; raf: number;
+  } | null = null;
+  /** The kind of pointer of the input under way (0.10): `mouse`, `pen` or
+   * `touch`; "" from the keyboard. */
+  private via = "";
   /** A touch that may become a long press on an element that takes it
    * (SPEC §9.1): where and when it began, and the timer that makes it one.
    * `done` once it has: the touch is the surface's to its lift. */
@@ -2026,7 +2046,7 @@ export class Surface {
       tstep.tx !== d.tstep.tx ||
       tstep.ty !== d.tstep.ty
     ) {
-      this.emit("drag", target, { c, r, mods, ...step, ...tstep });
+      this.emit("drag", target, { c, r, mods, finger: this.fingerOf(d), ...step, ...tstep });
     }
     Object.assign(d, { target, c, r, mods, step, tstep });
   }
@@ -2066,7 +2086,7 @@ export class Surface {
    * its target, a drop-only element inside it included. */
   private endDrag(d: Drag, x: number, y: number, c: number, r: number, at: Element | null, mods: number | undefined) {
     const t = this.dragTarget(at);
-    this.emit("dragend", t?.getAttribute("id") ?? "", { c, r, mods, ...this.stepIn(d, x, y), ...stepInTarget(t, x, y) });
+    this.emit("dragend", t?.getAttribute("id") ?? "", { c, r, mods, finger: this.fingerOf(d), ...this.stepIn(d, x, y), ...stepInTarget(t, x, y) });
     this.dragReleased = true;
     setTimeout(() => (this.dragReleased = false), 0);
     if (d.button === undefined && at && this.draggedAt(at) === d.start) this.reportClick(ancestry(at), d.clicks, mods);
@@ -2085,6 +2105,13 @@ export class Surface {
    * target, at the last cell and step the program heard of.
    */
   cancelDrag() {
+    this.cancelPointerDrag();
+    this.cancelTouchDrag();
+    this.endGesture();
+  }
+
+  /** Ends a mouse's or a pen's drag under way (`cancelDrag`). */
+  private cancelPointerDrag() {
     if (this.buttonHold) this.buttonHold.element = undefined;
     const d = this.drag;
     if (!d) return;
@@ -2094,6 +2121,9 @@ export class Surface {
 
   /** Ends a drag under way, silently (a detached or deleted surface). */
   private dropDrag() {
+    this.dropTouchDrag();
+    if (this.gest?.raf) this.frame.contentWindow?.cancelAnimationFrame(this.gest.raf);
+    this.gest = null;
     const d = this.drag;
     if (!d) return;
     this.drag = null;
@@ -2156,15 +2186,22 @@ export class Surface {
    * document but the document's touch-action stops it, the surface scrolls
    * the box itself.
    */
-  private claimTouch(dx: number, dy: number, e: TouchEvent, begin: TouchBegin): boolean | "drag" {
+  private claimTouch(dx: number, dy: number, e: TouchEvent, begin: TouchBegin, finger: number, at: Point): boolean | "drag" {
     const el = begin.target && isElement(begin.target) ? begin.target : null;
     const pans = this.allowedPans(el);
-    if (panBlocked(pans, dx, dy) && this.touchDragStart(e, begin)) return "drag";
+    if (panBlocked(pans, dx, dy) && this.touchDragStart(e, begin, finger, at)) return "drag";
     this.touchTarget = el;
     this.touchRoutes = {};
     // A page that scrolls can keep the browser's native pan and momentum.
     return !this.host.pageScrolls || !this.axes || !pans.x || !pans.y ||
       typeof this.scroller(el, ...mainAxis(dx, dy)) === "string";
+  }
+
+  /** A finger beside others (0.10) drags where a first finger would;
+   * it never pans. */
+  private claimTouchDrag(dx: number, dy: number, e: TouchEvent, begin: TouchBegin, finger: number, at: Point): boolean {
+    const el = begin.target && isElement(begin.target) ? begin.target : null;
+    return panBlocked(this.allowedPans(el), dx, dy) && this.touchDragStart(e, begin, finger, at);
   }
 
   /** Whether the touch-action that counts at `target` allows every pan. */
@@ -2210,7 +2247,7 @@ export class Surface {
    * then what the press causes; then a `drag` if the finger is by now over
    * another element.
    */
-  private touchDragStart(e: TouchEvent, begin: TouchBegin): boolean {
+  private touchDragStart(e: TouchEvent, begin: TouchBegin, finger: number, at: Point): boolean {
     if (this.detachedState || begin.altKey || e.timeStamp - begin.time >= LONG_PRESS_MS) return false;
     const el = begin.target && isElement(begin.target) ? begin.target : null;
     let start: Element | null = null;
@@ -2222,37 +2259,157 @@ export class Surface {
     }
     const id = start?.getAttribute("id");
     if (!id) return false;
-    this.cancelDrag(); // a drag whose release was lost
+    this.cancelPointerDrag(); // a drag whose release was lost
+    this.dropTouchDrag(finger);
     const [c, r] = this.cellAt(begin.x, begin.y);
     const mods = modsOf(begin);
+    this.via = "touch";
     // The touch's own events have its start as their target, so the
     // press's path is the touched element's.
-    this.reportPress(e);
-    const d: Drag = { pointer: NaN, start: id, steps: stepsOf(start!), target: id, c, r, mods, step: {}, tstep: {}, clicks: 1 };
+    this.reportPress(e, el);
+    const d: Drag = { pointer: NaN, finger, start: id, steps: stepsOf(start!), target: id, c, r, mods, step: {}, tstep: {}, clicks: 1 };
     d.step = this.stepIn(d, begin.x, begin.y);
-    this.drag = d;
-    this.emit("dragstart", id, { c, r, mods, ...d.step });
+    this.touchDrags.set(finger, d);
+    this.emit("dragstart", id, { c, r, mods, finger: this.fingerOf(d), ...d.step });
     this.pressAt(e);
-    const t = [...e.changedTouches][0];
-    if (t) this.touchDragMove(t.clientX, t.clientY, e);
+    this.moveDrag(d, at.x, at.y, modsOf(e));
     return true;
   }
 
   /** A touch drag's finger moved to (x, y) of the document: as a pointer's
    * move (`moveDrag`). */
-  private touchDragMove(x: number, y: number, e: TouchEvent) {
-    const d = this.drag;
-    if (d) this.moveDrag(d, x, y, modsOf(e));
+  private touchDragMove(finger: number, at: Point, e: TouchEvent) {
+    const d = this.touchDrags.get(finger);
+    if (d) this.moveDrag(d, at.x, at.y, modsOf(e));
   }
 
   /** A touch drag's finger lifted at (x, y): as a pointer's release
    * (`onDragUp`), a click where it began. */
-  private touchDragEnd(x: number, y: number, e: TouchEvent) {
-    const d = this.drag;
+  private touchDragEnd(finger: number, at: Point, e: TouchEvent) {
+    const d = this.touchDrags.get(finger);
     if (!d) return;
-    this.drag = null;
+    this.touchDrags.delete(finger);
+    const [c, r] = this.cellAt(at.x, at.y);
+    this.via = "touch";
+    this.endDrag(d, at.x, at.y, c, r, this.elementAtPoint(at.x, at.y, c, r), modsOf(e));
+  }
+
+  /** A touch drag's finger, in a session that hears of fingers (0.10). */
+  private fingerOf(d: Drag): number | undefined {
+    return this.host.v010() ? d.finger : undefined;
+  }
+
+  /** A touch drag ends early: `dragend` with no target, at the last cell
+   * and step the program heard of; every one without a finger. */
+  private cancelTouchDrag(finger?: number) {
+    for (const [f, d] of [...this.touchDrags]) {
+      if (finger !== undefined && f !== finger) continue;
+      this.touchDrags.delete(f);
+      this.emit("dragend", "", { c: d.c, r: d.r, mods: d.mods, finger: this.fingerOf(d), ...d.step });
+    }
+  }
+
+  private dropTouchDrag(finger?: number) {
+    if (finger === undefined) this.touchDrags.clear();
+    else this.touchDrags.delete(finger);
+  }
+
+  /** A finger beside others lifted before the slop (0.10): a tap, a press
+   * and the click of what it touched, which the browser makes none of. */
+  private touchTap(at: Point, e: TouchEvent, begin: TouchBegin) {
+    if (this.detachedState || begin.altKey) return;
+    const [c, r] = this.cellAt(at.x, at.y);
+    const el = this.elementAtPoint(at.x, at.y, c, r);
+    if (!el) return;
+    this.via = "touch";
+    this.reportPress(e, el);
+    this.reportClick(ancestry(el), 1, modsOf(begin));
+  }
+
+  // --- Gestures (0.10) ----------------------------------------------------
+
+  /** The element two fingers make a gesture on: the nearest with `gesture`
+   * in its `data-on` and an id, from where the first touched outward, if the
+   * second touched inside it too. */
+  private gestureFor(a: TouchBegin, b: TouchBegin): Element | null {
+    if (this.detachedState || a.altKey) return null;
+    let n = a.target && isElement(a.target) ? a.target : null;
+    for (; n; n = n.parentElement) if (listens(n, "gesture") && n.getAttribute("id")) break;
+    if (!n || !b.target || !isElement(b.target) || !n.contains(b.target)) return null;
+    return n;
+  }
+
+  /** Where the fingers' centre is: its cell, and its step in the element's
+   * box where it has data-steps. */
+  private gestureAt(g: { el: Element; steps: Steps | null }, x: number, y: number): Record<string, number> {
     const [c, r] = this.cellAt(x, y);
-    this.endDrag(d, x, y, c, r, this.elementAtPoint(x, y, c, r), modsOf(e));
+    const out: Record<string, number> = { c, r };
+    const s = g.steps;
+    if (s && g.el.isConnected) {
+      const box = g.el.getBoundingClientRect();
+      if (s.x) out.x = stepAt(x - box.left, box.width, s.x);
+      if (s.y) out.y = stepAt(y - box.top, box.height, s.y);
+    }
+    return out;
+  }
+
+  private gestureStart(el: Element, points: Point[], e: TouchEvent) {
+    this.endGesture();
+    const id = el.getAttribute("id") ?? "";
+    const tf = transform(points);
+    const g = { el, id, steps: stepsOf(el), mods: modsOf(e), d0: tf.spread || 1, a0: tf.angle, scale0: 1, angle0: 0, fingers: points.length, lastAngle: tf.angle, now: {}, sent: "", raf: 0 };
+    this.gest = g;
+    this.via = "touch";
+    const at = this.gestureAt(g, tf.cx, tf.cy);
+    g.now = { scale: float(1), angle: float(0), fingers: points.length, ...at };
+    g.sent = JSON.stringify([1, 0, at]);
+    this.emit("gesturestart", id, { ...at, fingers: points.length, mods: g.mods });
+  }
+
+  /** The fingers moved: the transform since the start, sent at most once a
+   * frame. A finger that joins or leaves starts the count again from the
+   * transform reached, so nothing jumps. */
+  private gestureMove(points: Point[]) {
+    const g = this.gest;
+    if (!g) return;
+    const tf = transform(points);
+    const now = g.now as { scale?: Float; angle?: Float };
+    if (points.length !== g.fingers) {
+      g.scale0 = now.scale?.value ?? 1;
+      g.angle0 = now.angle?.value ?? 0;
+      g.d0 = tf.spread || 1;
+      g.a0 = tf.angle;
+      g.lastAngle = tf.angle;
+      g.fingers = points.length;
+    }
+    g.angle0 += turn(g.lastAngle, tf.angle);
+    g.lastAngle = tf.angle;
+    g.a0 = tf.angle;
+    const scale = Math.round(g.scale0 * (tf.spread / g.d0) * 1000) / 1000;
+    const angle = Math.round(g.angle0 * 10) / 10;
+    const at = this.gestureAt(g, tf.cx, tf.cy);
+    g.now = { scale: float(scale), angle: float(angle), fingers: points.length, ...at };
+    const key = JSON.stringify([scale, angle, at, points.length]);
+    if (key === g.sent || g.raf) return;
+    const win = this.frame.contentWindow;
+    if (!win) return;
+    g.raf = win.requestAnimationFrame(() => {
+      g.raf = 0;
+      if (this.gest !== g) return;
+      const k = JSON.stringify([(g.now.scale as Float).value, (g.now.angle as Float).value, { c: g.now.c, r: g.now.r, x: g.now.x, y: g.now.y }, g.now.fingers]);
+      if (k === g.sent) return;
+      g.sent = k;
+      this.emit("gesture", g.id, g.now as Body);
+    });
+  }
+
+  /** The gesture ends: fewer than two fingers, or what ends a drag early. */
+  private endGesture() {
+    const g = this.gest;
+    if (!g) return;
+    this.gest = null;
+    if (g.raf) this.frame.contentWindow?.cancelAnimationFrame(g.raf);
+    this.emit("gestureend", g.id, g.now as Body);
   }
 
   /** The surface's cell at (x, y) of the document, counting on past its
@@ -2325,7 +2482,7 @@ export class Surface {
    */
   private onThroughDown(e: PointerEvent): boolean {
     if (e.pointerType === "touch" || e.button < 0 || this.takesAt(e.target)) return false;
-    this.cancelDrag();
+    this.cancelPointerDrag();
     this.dropAlt();
     this.pointerPress = true;
     this.altPointer = e.pointerId;
@@ -2379,7 +2536,7 @@ export class Surface {
     if (e.pointerType === "touch" || (e.button !== 0 && e.button !== 2) || !e.altKey || (e.button === 0 && !e.isPrimary)) return false;
     // Alt with the secondary button is the program's in both versions (SPEC §9.2).
     if (e.button === 2 && !this.host.legacySession()) return false;
-    this.cancelDrag(); // a drag whose release was lost
+    this.cancelPointerDrag(); // a drag whose release was lost
     this.dropAlt();
     this.pointerPress = true;
     this.altPointer = e.pointerId;
@@ -2637,7 +2794,7 @@ export class Surface {
     if (e.pointerType === "touch" || (e.button !== 2 && !context) || e.shiftKey || e.altKey) return false;
     const el = this.secondaryIn(e.composedPath());
     if (!el) return false;
-    this.cancelDrag(); // a drag whose release was lost
+    this.cancelPointerDrag(); // a drag whose release was lost
     this.secondaryTaken = true;
     this.reportSecondary(e, el, context);
     e.preventDefault();
@@ -2771,11 +2928,12 @@ export class Surface {
   /** `press` (SPEC §9), if the surface asked for it (`p`, §5.2): `t` is the
    * nearest element with an id, and the detail its cells and the modifier
    * keys held. A press on a hyperlink is the terminal's. */
-  private reportPress(e: Event) {
+  private reportPress(e: Event, at?: Element | null) {
     if (!this.presses) return;
-    const link = this.linkIn(e);
+    const path: EventTarget[] = at ? ancestry(at) : e.composedPath();
+    const link = path.find((n) => isElement(n) && n.localName === "a" && n.hasAttribute("href")) as Element | undefined;
     if (link && this.isHyperlink(link)) return;
-    for (const n of e.composedPath()) {
+    for (const n of path) {
       const id = isElement(n) ? n.getAttribute("id") : null;
       if (id) {
         this.emit("press", id, { area: this.areaOf(n as Element), mods: modsOf(e as MouseEvent) });
@@ -2806,6 +2964,16 @@ export class Surface {
   private listen() {
     const d = this.doc;
     const win = this.frame.contentWindow!;
+    // The kind of pointer of what comes next (0.10), and the terminal's
+    // `pointer` event, before anything the input itself sends.
+    d.addEventListener("pointerdown", (e) => {
+      this.via = e.pointerType || "mouse";
+      this.host.pointerKind(this.via);
+    }, true);
+    d.addEventListener("wheel", (e) => {
+      if (e.isTrusted) this.host.pointerKind("mouse");
+    }, { capture: true, passive: true });
+    d.addEventListener("keydown", () => (this.via = ""), true);
     this.passTouches(d);
     // A pointer that moves with no button held: the window lets it through
     // where the surface takes none (SPEC §9.3).
@@ -2823,7 +2991,7 @@ export class Surface {
         this.mismatchedButton = e.pointerType !== "touch" &&
           (e.button === 0 || e.button === 1) && !(e.buttons & buttonMask(e.button));
         if (this.mismatchedButton) return;
-        this.cancelDrag();
+        if (e.pointerType !== "touch") this.cancelPointerDrag();
         this.buttonHold = null;
         this.suppressMouse = false;
         this.primaryClickEmitted = false;
@@ -2973,21 +3141,27 @@ export class Surface {
     // scrolling page, the browser can still pan and chain to that page.
     // An element that opts in to drags can take a direction its
     // touch-action excludes (§9.1).
-    this.finger = new Touch(
+    this.finger = new Fingers(
       d,
       this.frame.ownerDocument.defaultView!,
       {
         scroll: (dx, dy, x, y) => this.panTouch(dx, dy, x, y),
         toPage,
-        claim: (dx, dy, e, begin) => this.claimTouch(dx, dy, e, begin),
-        dragMove: (x, y, e) => this.touchDragMove(x, y, e),
-        dragEnd: (x, y, e) => this.touchDragEnd(x, y, e),
-        dragCancel: () => this.cancelDrag(),
+        claim: (dx, dy, e, begin, finger, at) => this.claimTouch(dx, dy, e, begin, finger, at),
+        claimDrag: (dx, dy, e, begin, finger, at) => this.claimTouchDrag(dx, dy, e, begin, finger, at),
+        dragMove: (finger, at, e) => this.touchDragMove(finger, at, e),
+        dragEnd: (finger, at, e) => this.touchDragEnd(finger, at, e),
+        dragCancel: (finger) => this.cancelTouchDrag(finger),
+        tap: (_finger, at, e, begin) => this.touchTap(at, e, begin),
+        gestureFor: (a, b) => this.gestureFor(a, b),
+        gestureStart: (el, points, e) => this.gestureStart(el, points, e),
+        gestureMove: (points) => this.gestureMove(points),
+        gestureEnd: () => this.endGesture(),
       },
-      false,
       // Where the page scrolls, the browser pans it from a touch the
       // surface leaves alone.
       this.host.pageScrolls ? (e) => (!this.axes && this.inScroller(e.target)) || !this.pansFreely(e.target) : undefined,
+      () => this.host.v010(),
     );
     // The frame's own focus gives no keyboard: an element in it that takes
     // focus does (`onFocusIn`), or the program (SPEC §10.1).
@@ -3206,6 +3380,7 @@ export class Surface {
   /** An event for the program (SPEC §9); a detached surface sends none (§5.5). */
   private emit(kind: string, target: string, detail?: Body) {
     if (this.detachedState) return;
+    if (this.via && POINTER_KINDS.has(kind) && this.host.v010()) detail = { ...detail, pointer: this.via };
     this.host.event(this.name, kind, target, detail);
   }
 
@@ -3327,6 +3502,10 @@ export class Surface {
       this.onLink(link, e);
       return;
     }
+    // From the keyboard, no pointer; else the click's own kind, where the
+    // browser gives it one (0.10).
+    if (e.detail === 0) this.via = "";
+    else if ((e as PointerEvent).pointerType) this.via = (e as PointerEvent).pointerType;
     this.reportClick(e.composedPath(), e.detail, modsOf(e));
   }
 
@@ -3802,6 +3981,10 @@ export function buttonMask(button: number): number {
 }
 
 /** Whether `el`'s `data-on` lists `what`. */
+/** The events whose detail says the kind of pointer that made them
+ * (0.10). */
+const POINTER_KINDS = new Set(["click", "press", "contextmenu", "dragstart", "gesturestart"]);
+
 function listens(el: Element, what: string): boolean {
   return (el.getAttribute("data-on") ?? "").split(/\s+/).includes(what);
 }

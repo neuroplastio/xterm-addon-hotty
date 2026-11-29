@@ -1,0 +1,373 @@
+// Fingers, for a surface's document (SPEC §9.1, and the 0.10 draft):
+// each finger is decided on its own, as a first finger is, while every
+// other finger down drags or is still undecided. A drag scrolls, as a wheel
+// does, and keeps going after the finger lifts; a tap and a long press stay
+// where they land. Two fingers that touch inside an element with `gesture`
+// in its `data-on` are a gesture once either moves past the tap slop. Once
+// a finger pans and another touches outside such an element, the gesture
+// is the host's, as in 0.9: the surface hears nothing more until every
+// finger lifts.
+//
+// The cells keep `Touch` (touch.ts), one finger at a time.
+
+import { DRAG_SLOP, type TouchBegin } from "./touch.ts";
+
+/** A fling's speed is multiplied by this every millisecond. */
+const FLING_DECAY = 0.996;
+/** A finger that rested this long before lifting does not fling. */
+const REST_MS = 80;
+
+/** A point of the listened-to document. */
+export interface Point {
+  x: number;
+  y: number;
+}
+
+export interface FingersHost {
+  /** Scroll by dx, dy pixels, at a point in the page. */
+  scroll(dx: number, dy: number, pageX: number, pageY: number): void;
+  /** The listened-to document's point in the page (an iframe's offset). */
+  toPage(x: number, y: number): [number, number];
+  /** Whether the only finger down, which has just gone past the slop,
+   *  scrolling by dx, dy pixels so far, is this host's. `false`: the
+   *  browser's to its end. `"drag"`: a drag of `finger` (`dragStart` was
+   *  done). `true`: a pan, given to `scroll`. */
+  claim(dx: number, dy: number, e: TouchEvent, begin: TouchBegin, finger: number, at: Point): boolean | "drag";
+  /** A finger beside others went past the slop: whether it drags (and
+   *  started the drag of `finger`). Otherwise it does nothing to its lift. */
+  claimDrag(dx: number, dy: number, e: TouchEvent, begin: TouchBegin, finger: number, at: Point): boolean;
+  dragMove(finger: number, at: Point, e: TouchEvent): void;
+  dragEnd(finger: number, at: Point, e: TouchEvent): void;
+  /** A drag lost its finger before the lift; every drag when `finger` is
+   *  undefined. */
+  dragCancel(finger?: number): void;
+  /** A finger beside others lifted before the slop: a tap, which the
+   *  browser makes no click of. */
+  tap(finger: number, at: Point, e: TouchEvent, begin: TouchBegin): void;
+  /** The element with `gesture` (and an id) that two fingers starting at
+   *  `a` then `b` make a gesture on, if any. */
+  gestureFor(a: TouchBegin, b: TouchBegin): Element | null;
+  gestureStart(el: Element, points: Point[], e: TouchEvent): void;
+  gestureMove(points: Point[], e: TouchEvent): void;
+  gestureEnd(): void;
+}
+
+type Mode = "wait" | "pan" | "drag" | "idle" | "taken";
+
+interface Finger {
+  id: number;
+  slot: number;
+  /** Alone when it touched: the only finger down. */
+  alone: boolean;
+  mode: Mode;
+  begin: TouchBegin;
+  /** In the page, for pans. */
+  x0: number;
+  y0: number;
+  x: number;
+  y: number;
+  /** In the document. */
+  at: Point;
+  /** Where it was when a gesture became pending. */
+  g0: Point;
+  t: number;
+  t0: number;
+  vx: number;
+  vy: number;
+}
+
+export class Fingers {
+  private readonly fingers = new Map<number, Finger>();
+  private gesture: { el: Element; ids: number[]; pending: boolean } | null = null;
+  /** The host's (or the browser's) until every finger lifts. */
+  private over = false;
+  private fling = 0;
+  private readonly off: (() => void)[] = [];
+
+  private readonly win: Window;
+  private readonly host: FingersHost;
+  private readonly engage?: (e: TouchEvent) => boolean;
+  /** Several fingers (0.10); otherwise, as in 0.9, a second finger ends
+   * what the first began. */
+  private readonly multi: () => boolean;
+
+  constructor(target: EventTarget, win: Window, host: FingersHost, engage?: (e: TouchEvent) => boolean, multi: () => boolean = () => true) {
+    this.win = win;
+    this.host = host;
+    this.engage = engage;
+    this.multi = multi;
+    const on = (type: string, f: (e: TouchEvent) => void, passive: boolean) => {
+      const l = (e: Event) => f(e as TouchEvent);
+      target.addEventListener(type, l, { capture: true, passive });
+      this.off.push(() => target.removeEventListener(type, l, { capture: true }));
+    };
+    on("touchstart", (e) => this.start(e), true);
+    on("touchmove", (e) => this.move(e), false);
+    // Not passive: a drag's lift is cancelled, so the browser makes no
+    // tap's mouse events of it.
+    on("touchend", (e) => this.end(e), false);
+    on("touchcancel", () => this.cancel(), true);
+  }
+
+  dispose() {
+    this.stopFling();
+    for (const f of this.off) f();
+  }
+
+  /** The touch under way is the host's to its lift (a long press it took):
+   * it scrolls nothing, and its lift is cancelled. */
+  take() {
+    for (const f of this.fingers.values()) if (f.mode === "wait") f.mode = "taken";
+  }
+
+  private slot(): number {
+    const used = new Set([...this.fingers.values()].map((f) => f.slot));
+    let n = 0;
+    while (used.has(n)) n++;
+    return n;
+  }
+
+  private start(e: TouchEvent) {
+    this.stopFling();
+    if (this.over) return;
+    if (!this.fingers.size && this.engage && !this.engage(e)) {
+      this.over = true; // the browser's
+      return;
+    }
+    for (const t of Array.from(e.changedTouches)) {
+      if (this.fingers.has(t.identifier)) continue;
+      const [x, y] = this.host.toPage(t.clientX, t.clientY);
+      const at = { x: t.clientX, y: t.clientY };
+      const begin: TouchBegin = {
+        target: t.target,
+        x: t.clientX,
+        y: t.clientY,
+        time: e.timeStamp,
+        shiftKey: e.shiftKey,
+        ctrlKey: e.ctrlKey,
+        altKey: e.altKey,
+        metaKey: e.metaKey,
+      };
+      const others = [...this.fingers.values()];
+      const f: Finger = { id: t.identifier, slot: this.slot(), alone: !others.length, mode: "wait", begin, x0: x, y0: y, x, y, at, g0: at, t: e.timeStamp, t0: e.timeStamp, vx: 0, vy: 0 };
+      this.fingers.set(f.id, f);
+      if (f.alone) continue;
+      if (!this.multi()) {
+        this.host.dragCancel();
+        this.fingers.clear();
+        this.over = true;
+        return;
+      }
+      const g = this.gesture;
+      if (g && !g.pending) {
+        g.ids.push(f.id);
+        f.mode = "idle";
+        this.host.gestureMove(this.points(), e);
+        continue;
+      }
+      const first = others[0]!;
+      const el = !g && others.length === 1 && first.mode !== "taken" ? this.host.gestureFor(first.begin, begin) : null;
+      if (el) {
+        if (first.mode === "pan") first.mode = "idle";
+        first.g0 = first.at;
+        this.gesture = { el, ids: [first.id, f.id], pending: true };
+        continue;
+      }
+      if (others.some((o) => o.mode === "pan" || o.mode === "taken")) {
+        // A pan with a second finger: the host's, as in 0.9.
+        this.host.dragCancel();
+        this.fingers.clear();
+        this.gesture = null;
+        this.over = true;
+        return;
+      }
+    }
+  }
+
+  private points(): Point[] {
+    return (this.gesture?.ids ?? []).map((id) => this.fingers.get(id)!.at);
+  }
+
+  private move(e: TouchEvent) {
+    if (this.over) return;
+    let moved = false;
+    for (const t of Array.from(e.changedTouches)) {
+      const f = this.fingers.get(t.identifier);
+      if (!f) continue;
+      f.at = { x: t.clientX, y: t.clientY };
+      const g = this.gesture;
+      if (g?.ids.includes(f.id)) {
+        if (e.cancelable) e.preventDefault();
+        if (!g.pending) {
+          moved = true;
+          continue;
+        }
+        if (Math.hypot(f.at.x - f.g0.x, f.at.y - f.g0.y) >= DRAG_SLOP) {
+          for (const id of g.ids) {
+            const o = this.fingers.get(id)!;
+            if (o.mode === "drag") this.host.dragCancel(o.slot);
+            o.mode = "idle";
+          }
+          g.pending = false;
+          this.host.gestureStart(g.el, this.points(), e);
+        } else if (f.mode === "drag") this.host.dragMove(f.slot, f.at, e);
+        continue;
+      }
+      switch (f.mode) {
+        case "drag":
+          if (e.cancelable) e.preventDefault();
+          this.host.dragMove(f.slot, f.at, e);
+          break;
+        case "idle":
+        case "taken":
+          if (e.cancelable) e.preventDefault();
+          break;
+        case "pan":
+          this.pan(f, t, e);
+          break;
+        case "wait": {
+          const [x, y] = this.host.toPage(t.clientX, t.clientY);
+          if (Math.hypot(x - f.x0, y - f.y0) < DRAG_SLOP) break;
+          if (f.alone && this.fingers.size === 1) {
+            const claimed = this.host.claim(f.x0 - x, f.y0 - y, e, f.begin, f.slot, f.at);
+            if (!claimed) {
+              this.fingers.delete(f.id);
+              this.over = true; // the browser's
+              return;
+            }
+            if (claimed === "drag") {
+              f.mode = "drag";
+              if (e.cancelable) e.preventDefault();
+              break;
+            }
+            f.mode = "pan";
+            this.pan(f, t, e);
+            break;
+          }
+          if (e.cancelable) e.preventDefault();
+          f.mode = this.host.claimDrag(f.x0 - x, f.y0 - y, e, f.begin, f.slot, f.at) ? "drag" : "idle";
+          break;
+        }
+      }
+    }
+    if (moved) this.host.gestureMove(this.points(), e);
+  }
+
+  private pan(f: Finger, t: globalThis.Touch, e: TouchEvent) {
+    if (e.cancelable) e.preventDefault();
+    // In the page: a surface moves as the terminal scrolls, and the finger,
+    // in its own coordinates, with it.
+    const [x, y] = this.host.toPage(t.clientX, t.clientY);
+    const dx = x - f.x;
+    const dy = y - f.y;
+    const dt = Math.max(1, e.timeStamp - f.t);
+    f.vx = 0.7 * (dx / dt) + 0.3 * f.vx;
+    f.vy = 0.7 * (dy / dt) + 0.3 * f.vy;
+    f.x = x;
+    f.y = y;
+    f.t = e.timeStamp;
+    this.host.scroll(-dx, -dy, x, y);
+  }
+
+  private end(e: TouchEvent) {
+    if (this.over) {
+      if (!e.touches.length) this.over = false;
+      return;
+    }
+    for (const t of Array.from(e.changedTouches)) {
+      const f = this.fingers.get(t.identifier);
+      if (!f) continue;
+      this.fingers.delete(f.id);
+      f.at = { x: t.clientX, y: t.clientY };
+      const g = this.gesture;
+      if (g?.ids.includes(f.id)) {
+        if (e.cancelable) e.preventDefault();
+        if (g.pending) {
+          this.gesture = null;
+          if (f.id !== g.ids[0]) {
+            if (f.mode === "wait") this.host.tap(f.slot, f.at, e, f.begin);
+          } else if (f.mode === "drag") this.host.dragEnd(f.slot, f.at, e);
+          continue;
+        }
+        g.ids = g.ids.filter((id) => id !== f.id);
+        if (g.ids.length < 2) {
+          this.gesture = null;
+          this.host.gestureEnd();
+        } else this.host.gestureMove(this.points(), e);
+        continue;
+      }
+      switch (f.mode) {
+        case "drag":
+          if (e.cancelable) e.preventDefault();
+          this.host.dragEnd(f.slot, f.at, e);
+          break;
+        case "pan":
+          if (e.timeStamp - f.t < REST_MS) this.startFling(-f.vx, -f.vy, f.x, f.y);
+          break;
+        case "wait":
+          if (!f.alone || this.fingers.size) {
+            if (e.cancelable) e.preventDefault();
+            this.host.tap(f.slot, f.at, e, f.begin);
+          }
+          break;
+        case "idle":
+        case "taken":
+          if (e.cancelable) e.preventDefault();
+          break;
+      }
+    }
+  }
+
+  private cancel() {
+    if (this.gesture && !this.gesture.pending) this.host.gestureEnd();
+    this.gesture = null;
+    if ([...this.fingers.values()].some((f) => f.mode === "drag")) this.host.dragCancel();
+    this.fingers.clear();
+    this.over = false;
+  }
+
+  private startFling(vx: number, vy: number, x: number, y: number) {
+    let last = this.win.performance.now();
+    const step = (now: number) => {
+      const dt = now - last;
+      last = now;
+      const decay = Math.pow(FLING_DECAY, dt);
+      vx *= decay;
+      vy *= decay;
+      if (Math.abs(vx) < 0.02 && Math.abs(vy) < 0.02) {
+        this.fling = 0;
+        return;
+      }
+      this.host.scroll(vx * dt, vy * dt, x, y);
+      this.fling = this.win.requestAnimationFrame(step);
+    };
+    this.fling = this.win.requestAnimationFrame(step);
+  }
+
+  /** A key or a program's scroll op takes over from this momentum. */
+  stopFling() {
+    if (this.fling) this.win.cancelAnimationFrame(this.fling);
+    this.fling = 0;
+  }
+}
+
+/** A gesture's transform (0.10): the centre of the fingers, their spread
+ * (the first two's distance) and the angle of the line from the first to
+ * the second, in degrees, clockwise (y grows down). */
+export function transform(points: readonly Point[]): { cx: number; cy: number; spread: number; angle: number } {
+  const n = points.length || 1;
+  const cx = points.reduce((s, p) => s + p.x, 0) / n;
+  const cy = points.reduce((s, p) => s + p.y, 0) / n;
+  const [a, b] = points;
+  if (!a || !b) return { cx, cy, spread: 0, angle: 0 };
+  return { cx, cy, spread: Math.hypot(b.x - a.x, b.y - a.y), angle: (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI };
+}
+
+/** The turn from `from` to `to` degrees, in (-180, 180]: an angle that
+ * crosses ±180 between two moves keeps counting. */
+export function turn(from: number, to: number): number {
+  let d = (to - from) % 360;
+  if (d <= -180) d += 360;
+  if (d > 180) d -= 360;
+  return d;
+}

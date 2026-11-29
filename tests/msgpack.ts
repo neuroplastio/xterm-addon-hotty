@@ -157,7 +157,9 @@ export function unpack(b: Uint8Array): unknown {
 export type Type = "int" | "float" | "str" | "bool" | [Type] | { [field: string]: Type };
 
 const AREA: Type = { c: "int", r: "int", w: "int", h: "int" };
-const DRAG: Type = { c: "int", r: "int", mods: "int", x: "int", y: "int", tx: "int", ty: "int" };
+const DRAG: Type = { c: "int", r: "int", mods: "int", x: "int", y: "int", tx: "int", ty: "int", finger: "int" };
+/** The 0.10 draft 0.10: a gesture's detail. */
+const GESTURE: Type = { c: "int", r: "int", x: "int", y: "int", fingers: "int", mods: "int", scale: "float", angle: "float" };
 
 /** SPEC §3.6: an error's body. */
 export const ERROR: Type = { code: "str", detail: "str" };
@@ -179,15 +181,19 @@ export const CAPS: Type = {
 
 /** SPEC §9: each event kind's detail; the kinds not here carry none. */
 export const DETAIL: Record<string, Type> = {
-  click: { href: "str", url: "str", value: "str", area: AREA, mods: "int", count: "int" },
-  contextmenu: { area: AREA, c: "int", r: "int", mods: "int" },
+  click: { href: "str", url: "str", value: "str", area: AREA, mods: "int", count: "int", pointer: "str" },
+  contextmenu: { area: AREA, c: "int", r: "int", mods: "int", pointer: "str" },
   auxclick: { button: "int", area: AREA, c: "int", r: "int", mods: "int", href: "str", url: "str", value: "str" },
-  press: { button: "int", area: AREA, c: "int", r: "int", mods: "int" },
+  press: { button: "int", area: AREA, c: "int", r: "int", mods: "int", pointer: "str" },
   change: { checked: "bool", value: "str", rev: "int" },
   input: { value: "str", rev: "int", sel: ["int"] },
   caret: { sel: ["int"], rev: "int" },
   submit: { fields: [["str"]] },
-  dragstart: { ...DRAG, button: "int" },
+  dragstart: { ...DRAG, button: "int", pointer: "str" },
+  gesturestart: { ...GESTURE, pointer: "str" },
+  gesture: GESTURE,
+  gestureend: GESTURE,
+  pointer: { pointer: "str" },
   drag: DRAG,
   dragend: DRAG,
   fit: { r: "int" },
