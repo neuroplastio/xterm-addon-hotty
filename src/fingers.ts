@@ -10,7 +10,7 @@
 //
 // The cells keep `Touch` (touch.ts), one finger at a time.
 
-import { DRAG_SLOP, type TouchBegin } from "./touch.ts";
+import { DRAG_SLOP, reducedMotion, type TouchBegin } from "./touch.ts";
 
 /** A fling's speed is multiplied by this every millisecond. */
 const FLING_DECAY = 0.996;
@@ -317,7 +317,7 @@ export class Fingers {
           this.host.dragEnd(f.slot, f.at, e);
           break;
         case "pan":
-          if (e.timeStamp - f.t < REST_MS) this.startFling(-f.vx, -f.vy, f.x, f.y);
+          if (e.timeStamp - f.t < REST_MS && !reducedMotion(this.win)) this.startFling(-f.vx, -f.vy, f.x, f.y);
           break;
         case "wait":
           if (!f.alone || this.fingers.size) {

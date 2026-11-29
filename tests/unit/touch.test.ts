@@ -99,6 +99,32 @@ test("a drag the host claims as a pan scrolls, as before", () => {
   assert.deepEqual(heard, ["claim at 10,10", "scroll 0,-20"]);
 });
 
+/** A quick drag and lift on a Touch whose window has this reduced-motion
+ * setting: how many frames of coast it asked for. */
+function flingFrames(reduce: boolean): number {
+  const target = new EventTarget();
+  let frames = 0;
+  const win = {
+    performance: { now: () => 0 },
+    requestAnimationFrame: () => ++frames,
+    cancelAnimationFrame: () => {},
+    matchMedia: (q: string) => ({ matches: reduce && q === "(prefers-reduced-motion: reduce)" }),
+  } as unknown as Window;
+  const host: TouchHost = { toPage: (x, y) => [x, y], scroll: () => {} };
+  new Touch(target, win, host);
+  const fire = (e: Event) => target.dispatchEvent(e);
+  fire(touchEvent("touchstart", [{ id: 1, x: 10, y: 100 }]));
+  fire(touchEvent("touchmove", [{ id: 1, x: 10, y: 60 }], undefined, 10));
+  fire(touchEvent("touchmove", [{ id: 1, x: 10, y: 20 }], undefined, 20));
+  fire(touchEvent("touchend", [], [{ id: 1, x: 10, y: 20 }], 25));
+  return frames;
+}
+
+test("a fling coasts, unless the user asked for reduced motion (SPEC §5.3, §8)", () => {
+  assert.equal(flingFrames(false), 1);
+  assert.equal(flingFrames(true), 0);
+});
+
 // --- Touch in the cells (SPEC §9.6) ---------------------------------------
 
 const body = (b: unknown) => new Writer().body(b as never);

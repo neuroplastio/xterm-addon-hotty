@@ -19,6 +19,12 @@ const FLING_DECAY = 0.996;
 /** A finger that rested this long before lifting does not fling. */
 const REST_MS = 80;
 
+/** Whether the user asked for less motion (SPEC §8): a fling then ends with
+ * the finger, and nothing coasts or bounces (§5.3). */
+export function reducedMotion(win: Window): boolean {
+  return !!win.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+}
+
 /** The pans a `touch-action` value allows, horizontal and vertical (SPEC
  * §9.1): `auto` and `manipulation` both, a `pan-` keyword its axis, and
  * any other value (`none`, `pinch-zoom`) neither. */
@@ -299,7 +305,7 @@ export class Touch {
       return;
     }
     if (s.dragging) {
-      if (e.timeStamp - s.t < REST_MS) this.startFling(-s.vx, -s.vy, s.x, s.y);
+      if (e.timeStamp - s.t < REST_MS && !reducedMotion(this.win)) this.startFling(-s.vx, -s.vy, s.x, s.y);
       return;
     }
     if (this.host.tap && e.timeStamp - s.t0 < LONG_PRESS_MS) {

@@ -635,3 +635,59 @@ test.describe("alternate-screen touch pans", () => {
     expect((await take(page)).raw).toBe("");
   });
 });
+
+test.describe("a fling's coast", () => {
+  test.use({ hasTouch: true });
+
+  /** A box 80px tall in a document that scrolls, over scrollback; the
+   * finger drags it (down by default: near its top) and lifts at speed. */
+  async function fling(page: Page, overscroll: string, dir: 1 | -1 = 1) {
+    await open(page, "?pty=0");
+    await write(page, Array.from({ length: 200 }, (_, i) => `line ${i}`).join("\r\n") + "\r\n");
+    await send(page, { a: "doc", s: "s", scroll: "1", q: "2" },
+      `<style>body{margin:0}#c{height:80px;overflow:auto;overscroll-behavior:${overscroll}}#tall{height:800px}</style><div id=c><div id=tall>tall</div></div>`);
+    await send(page, { a: "place", s: "s", c: "30", r: "6", q: "2" });
+    const box = surface(page, "s").locator("#c");
+    await expect(box).toBeVisible();
+    await box.evaluate((el, top) => {
+      el.scrollTop = top;
+    }, dir > 0 ? 4 : 0);
+    const bottom = await viewportY(page);
+    const r = (await page.locator('.hotty-surface[data-surface="s"]').boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    const touch = (type: "touchStart" | "touchMove" | "touchEnd", points: { x: number; y: number }[]) =>
+      cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points });
+    const x = r.x + r.width / 2;
+    const y = r.y + 40;
+    await touch("touchStart", [{ x, y }]);
+    for (let i = 1; i <= 6; i++) await touch("touchMove", [{ x, y: y + dir * i * 10 }]);
+    await touch("touchEnd", []);
+    return { box, bottom };
+  }
+
+  test("under reduced motion it does not coast: the box stops where the finger lifts", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "touch input comes from CDP");
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const { box } = await fling(page, "auto", -1);
+    const at = await box.evaluate((el) => el.scrollTop);
+    await page.waitForTimeout(500);
+    expect(await box.evaluate((el) => el.scrollTop)).toBe(at);
+  });
+
+  test("otherwise it coasts: the box goes on after the finger lifts", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "touch input comes from CDP");
+    const { box } = await fling(page, "auto", -1);
+    const at = await box.evaluate((el) => el.scrollTop);
+    await expect.poll(() => box.evaluate((el) => el.scrollTop)).toBeGreaterThan(at + 20);
+  });
+
+  test("a coast past a box's top goes on to the terminal, unless overscroll-behavior is contain", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "touch input comes from CDP");
+    const free = await fling(page, "auto");
+    await expect.poll(async () => (await viewportY(page)) < free.bottom).toBe(true);
+    const held = await fling(page, "contain");
+    await page.waitForTimeout(800);
+    expect(await viewportY(page)).toBe(held.bottom);
+    expect(await held.box.evaluate((el) => el.scrollTop)).toBe(0);
+  });
+});
