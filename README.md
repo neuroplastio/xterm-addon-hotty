@@ -304,6 +304,13 @@ runs programs for whoever connects.
   the addon guesses as pages do: lines are notches; a move across, or a
   `wheelDeltaY` that is no multiple of 120, is a touchpad. A gesture keeps
   its first guess to its end.
+- **A touchpad's pinch** reaches a page as Ctrl and the wheel, so in the
+  browser it is never a gesture. Over an element with `wheel`, it is a
+  `wheel` with `ctrl` in `mods`: a canvas zooms on it. Anywhere else,
+  Ctrl and the wheel are the browser's, its page zoom. A touchscreen's two
+  fingers are a gesture as above.
+- **A bounce and a coast** (SPEC §5.3). A finger's pan coasts on after a
+  fling, slowing as it goes. Nothing bounces at an edge.
 - **The kind of pointer** (hotty 0.10, SPEC §9). A `click`, `press`,
   `contextmenu`, `dragstart`, `gesturestart` and `wheel` carry `pointer`:
   `"mouse"`, `"pen"` or `"touch"`, as the browser's `pointerType` names
