@@ -4,7 +4,7 @@
 import { execFileSync } from "node:child_process";
 import { expect, test, type CDPSession, type Page } from "@playwright/test";
 import { readVectors } from "../hotty.ts";
-import { Writer, type Body } from "../../src/msgpack.ts";
+import { Float, Writer, type Body } from "../../src/msgpack.ts";
 import { mistyped, show, type Type } from "../msgpack.ts";
 import { cmd, collapseMoves, mouseReports, open, screenPoint, take, write, type Msg, type Report } from "./helpers.ts";
 
@@ -21,6 +21,11 @@ type Step = {
   expect?: Record<string, unknown> | null;
   pointer?: "move" | "down" | "up" | "wheel";
   touch?: "down" | "move" | "hold" | "up";
+  /** A touch step's finger, a label of the vector's own; 0 when absent. */
+  finger?: number;
+  /** A wheel step as a device that scrolls by pixels (true) or a notched
+   * wheel's lines (false); the runner's choice when absent. */
+  precise?: boolean;
   s?: string;
   at?: string | [number, number];
   by?: [number, number] | [number, number][];
@@ -53,22 +58,84 @@ function payload(step: Step): string | Uint8Array {
   return step.payload ?? "";
 }
 
+/** An event as the runner compares it: a run merged (`perFrame`). */
+type Event = { get(k: string): string | undefined; body: unknown };
+
+/**
+ * How many frames a step spans is the runner's (conformance/README.md): a
+ * run of `gesture` events of one surface and `t` is its last, and a run of
+ * `wheel` events of one surface, `t`, `mods` and `precise` is one, its
+ * `dx` and `dy` summed and the rest its last's.
+ */
+function perFrame(events: Msg[]): Event[] {
+  const out: Event[] = [];
+  for (const m of events) {
+    const prev = out.at(-1);
+    const e = m.get("e");
+    const same = prev !== undefined && prev.get("e") === e && prev.get("s") === m.get("s") && prev.get("t") === m.get("t");
+    if (same && e === "gesture") {
+      out[out.length - 1] = m;
+      continue;
+    }
+    if (same && e === "wheel") {
+      const a = prev.body as Record<string, unknown>;
+      const b = m.body as Record<string, unknown>;
+      if (a.mods === b.mods && a.precise === b.precise) {
+        const sum = (k: string) => new Float(((a[k] as Float | undefined)?.value ?? 0) + ((b[k] as Float | undefined)?.value ?? 0));
+        out[out.length - 1] = { get: (k) => m.get(k), body: { ...b, dx: sum("dx"), dy: sum("dy") } };
+        continue;
+      }
+    }
+    out.push(m);
+  }
+  return out;
+}
+
+/** A vector's detail as the host's: a `wheel`'s pixels are written in
+ * cells, times the host's `cellcss` (conformance/README.md). */
+function inPixels(e: Expected, cell: [number, number]): unknown {
+  const d = e.detail as Record<string, unknown> | null | undefined;
+  if (e.e !== "wheel" || !d) return d;
+  const px = (v: unknown, n: number) => (v instanceof Float ? new Float(v.value * n) : v);
+  return { ...d, dx: px(d.dx, cell[0]), dy: px(d.dy, cell[1]) };
+}
+
+/** Equal as values, each of its type, but a float within 1% of the
+ * vector's, or 0.01 of it where it is under 1 (conformance/README.md). */
+function near(got: unknown, want: unknown): boolean {
+  if (want instanceof Float) {
+    if (!(got instanceof Float)) return false;
+    return Math.abs(got.value - want.value) <= Math.max(Math.abs(want.value) < 1 ? 0.01 : Math.abs(want.value) * 0.01, 1e-9);
+  }
+  if (Array.isArray(want)) return Array.isArray(got) && got.length === want.length && want.every((w, i) => near(got[i], w));
+  if (want !== null && typeof want === "object") {
+    if (got === null || typeof got !== "object" || got instanceof Float || Array.isArray(got)) return false;
+    const g = got as Record<string, unknown>;
+    const w = want as Record<string, unknown>;
+    const keys = new Set([...Object.keys(g), ...Object.keys(w)]);
+    return [...keys].every((k) => near(g[k], w[k]));
+  }
+  return got === want;
+}
+
 /**
  * Every event a step sent, against its `events`, in order and nothing more.
  * A detail is compared decoded: equal as values, each of its type, so an
  * int is not a float (a `Float`, in the vectors as read and as decoded).
  */
-function checkEvents(where: string, msgs: Msg[], want: Expected[] | undefined) {
+function checkEvents(where: string, msgs: Msg[], want: Expected[] | undefined, cell: [number, number] = [1, 1]) {
   if (want === undefined) return;
-  const got = msgs.filter((m) => m.get("a") === "ev");
+  const got = perFrame(msgs.filter((m) => m.get("a") === "ev"));
   const all = got.map((m) => `${m.get("e")}:${m.get("t")} ${show(m.body)}`).join(", ");
   expect(got.length, `${where}: events [${all}]`).toBe(want.length);
   want.forEach((w, i) => {
     for (const [k, v] of Object.entries(w)) {
       // `null`: the event has none of it (`t`: it names no element, SPEC §9;
       // `detail`: no payload).
-      if (k === "detail") expect(got[i]!.body, `${where}: event ${i + 1} detail`).toStrictEqual(v);
-      else if (v === null) expect(got[i]!.get(k), `${where}: event ${i + 1} ${k}`).toBeUndefined();
+      if (k === "detail") {
+        const d = inPixels(w, cell);
+        if (!near(got[i]!.body, d)) expect(got[i]!.body, `${where}: event ${i + 1} detail`).toStrictEqual(d);
+      } else if (v === null) expect(got[i]!.get(k), `${where}: event ${i + 1} ${k}`).toBeUndefined();
       else expect(got[i]!.get(k), `${where}: event ${i + 1} ${k}`).toBe(v);
     }
   });
@@ -141,6 +208,14 @@ class Mouse {
     if (this.browser === "chromium") {
       const bits = { alt: 1, ctrl: 2, meta: 4, super: 4, shift: 8 } as Record<string, number>;
       const modifiers = keys.reduce((m, k) => m | (bits[k] ?? 0), 0);
+      // Chromium takes a dispatched wheel as a notch, whatever its pixels
+      // (its wheelDeltaY is 120 a step), and a synthesized scroll gesture
+      // as pixels, but that holds no keys: a notched wheel, or a precise one
+      // with keys, is dispatched in the frame (`synthetic`).
+      if (step.pointer === "wheel" && (step.precise === false || (step.precise && modifiers))) {
+        await this.synthetic(moves, keys, step.precise);
+        return;
+      }
       if (step.pointer === "wheel") {
         // A wheel gesture as the browser has one from a device, latched to
         // what it scrolls: wheels from dispatchMouseEvent are each one of
@@ -172,6 +247,10 @@ class Mouse {
       await cdp.detach();
       return;
     }
+    if (step.pointer === "wheel" && step.precise === false) {
+      await this.synthetic(moves, keys, false);
+      return;
+    }
     const names = { shift: "Shift", ctrl: "Control", alt: "Alt", super: "Meta" } as Record<string, string>;
     for (const k of keys) await this.page.keyboard.down(names[k]!);
     if (step.pointer === "move") await this.page.mouse.move(this.x, this.y);
@@ -179,6 +258,32 @@ class Mouse {
     else if (step.pointer === "wheel") await this.firefoxWheel(moves);
     else await this.page.mouse.up({ button: buttonName as "left" | "middle" | "right", clickCount: step.count ?? 1 });
     for (const k of [...keys].reverse()) await this.page.keyboard.up(names[k]!);
+  }
+
+  /**
+   * A wheel event made in the frame, on what is under the pointer: a
+   * notched wheel's lines (`DOM_DELTA_LINE`, one event a line), which
+   * neither CDP nor Playwright makes, or a touchpad's pixels with keys
+   * held, one event a move.
+   */
+  private async synthetic(moves: [number, number][], keys: string[], precise: boolean) {
+    const [w, h] = precise ? await cellOf(this.page, this.s) : [1, 1];
+    await this.page.evaluate(([s, x, y, moves, keys, w, h, precise]) => {
+      const frame = document.querySelector(`.hotty-surface[data-surface="${s}"] iframe`) as HTMLIFrameElement;
+      const f = frame.getBoundingClientRect();
+      const win = frame.contentWindow as Window & typeof globalThis;
+      const [cx, cy] = [x - f.left, y - f.top];
+      const at = frame.contentDocument!.elementFromPoint(cx, cy) ?? frame.contentDocument!.documentElement;
+      for (const [dx, dy] of moves) {
+        const n = precise ? 1 : Math.max(Math.abs(dx), Math.abs(dy));
+        for (let i = 0; i < n; i++) {
+          at.dispatchEvent(new win.WheelEvent("wheel", {
+            deltaX: (dx / n) * w, deltaY: (dy / n) * h, deltaMode: precise ? 0 : 1, clientX: cx, clientY: cy, bubbles: true, cancelable: true, composed: true,
+            ctrlKey: keys.includes("ctrl"), shiftKey: keys.includes("shift"), altKey: keys.includes("alt"), metaKey: keys.includes("super"),
+          }));
+        }
+      }
+    }, [this.s, this.x, this.y, moves, keys, w, h, precise] as const);
   }
 
   private async firefoxWheel(moves: [number, number][]) {
@@ -226,8 +331,8 @@ class Mouse {
 const LONG_PRESS_WAIT = 800;
 
 class Finger {
-  x = 0;
-  y = 0;
+  /** The fingers down, by the vector's label: where each is. */
+  private readonly down = new Map<number, { x: number; y: number }>();
   /** One session for every step: a touch is the session's, from its start
    * to its end. */
   private cdp: CDPSession | null = null;
@@ -238,20 +343,30 @@ class Finger {
     const modifiers = (step.keys ?? []).reduce((m, k) => m | (bits[k] ?? 0), 0);
     this.cdp ??= await this.page.context().newCDPSession(this.page);
     const cdp = this.cdp;
-    const send = (type: string, points: { x: number; y: number }[]) => cdp.send("Input.dispatchTouchEvent", { type: type as "touchStart", touchPoints: points, modifiers });
-    const at = () => (step.s === undefined ? screenPoint(this.page, step.at as [number, number]) : point(this.page, step.s, step.at!));
+    const label = step.finger ?? 0;
+    // CDP keeps a finger by its id; an end lifts the fingers it lists.
+    const points = (only?: number) =>
+      [...this.down].filter(([l]) => only === undefined || l === only).map(([l, p]) => ({ id: l + 1, x: p.x, y: p.y }));
+    const send = (type: string, touchPoints: { id: number; x: number; y: number }[]) =>
+      cdp.send("Input.dispatchTouchEvent", { type: type as "touchStart", touchPoints, modifiers });
+    const at = async () => {
+      const [x, y] = step.s === undefined ? await screenPoint(this.page, step.at as [number, number]) : await point(this.page, step.s, step.at!);
+      return { x, y };
+    };
     if (step.touch === "down") {
-      [this.x, this.y] = await at();
-      await send("touchStart", [{ x: this.x, y: this.y }]);
+      this.down.set(label, await at());
+      await send("touchStart", points());
     } else if (step.touch === "move") {
-      [this.x, this.y] = await at();
-      await send("touchMove", [{ x: this.x, y: this.y }]);
+      this.down.set(label, await at());
+      await send("touchMove", points());
     } else if (step.touch === "hold") {
       // The finger stays where it is, for the long-press time and a good
       // margin over it: the browser's own gesture, not one told to the host.
       await this.page.waitForTimeout(LONG_PRESS_WAIT);
     } else {
-      await send("touchEnd", []);
+      const lifted = points(label);
+      this.down.delete(label);
+      await send("touchEnd", lifted);
     }
   }
 }
@@ -364,12 +479,14 @@ async function point(page: Page, s: string, at: string | [number, number]): Prom
 }
 
 // What the vectors may require (conformance/README.md) that this addon has:
-// the features `passthrough`, `count` and `menu` (SPEC §4), all a 0.8 host does (`scroll`,
+// the features `passthrough`, `count` and `menu` (SPEC §4), all a 0.10 host does (`scroll`,
 // `steps`, `drop`, `view`), a history in its fields (`undo`), edit commands
 // (`commands`, §10.6), a terminal that reports the mouse (`mouse`, §9.6),
 // `speaks-0.9` (HOST.md §5), and `touch` (§9.1, §16) where this runner can touch it, in Chromium,
 // through CDP: Playwright gives Firefox no touch moves. It sends no `hover`
-// (§9.4), and draws no backdrop (§5.2, `backdrop`).
+// (§9.4), and draws no backdrop (§5.2, `backdrop`). A browser reports no
+// touchpad pinch but as Ctrl and the wheel, so `pinch` and `pinch-pan`
+// (§9.8) are not its.
 const primaryDisplay = process.platform === "linux" ? process.env.HOTTY_PRIMARY_DISPLAY : undefined;
 const reported = (browser: string) => new Set([
   "passthrough", "scroll", "steps", "drop", "view", "count", "menu", "undo", "commands",
@@ -439,7 +556,7 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
         if (step.pointer === "wheel") await settle(page);
         await frames(page, 2);
         const { msgs, raw } = await take(page);
-        checkEvents(where, msgs, step.events);
+        checkEvents(where, msgs, step.events, mouse.s ? await cellOf(page, mouse.s) : [1, 1]);
         if (step.mouse !== undefined) expect(buttonReports(raw), `${where}: mouse reports (${JSON.stringify(raw)})`).toEqual(step.mouse);
         if (step.terminal !== undefined) expect((await terminalWheels(page)) > 0, `${where}: the terminal got the wheel`).toBe(step.terminal);
         if (step.through !== undefined) expect(await passedThrough(page, step, mouse.s, mouse.x, mouse.y), `${where}: passed through`).toBe(step.through);
