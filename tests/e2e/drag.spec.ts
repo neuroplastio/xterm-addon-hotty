@@ -75,7 +75,7 @@ test("the drag holds the pointer: outside the terminal, over another surface, an
   await m.up(700, 650);
   const { msgs, raw } = await take(page);
   const got = evs(msgs);
-  expect(got[0]).toEqual(["x", "dragstart", "a", { c: 1, r: 0 }]);
+  expect(got[0]).toEqual(["x", "dragstart", "a", { c: 1, r: 0, pointer: "mouse" }]);
   expect(got.at(-1)?.slice(0, 3)).toEqual(["x", "dragend", ""]);
   // Every event is the dragged surface's, none the other's.
   expect(got.every((e) => e[0] === "x")).toBe(true);
@@ -103,8 +103,8 @@ test("a drag carries the modifier keys held at each event, as bits left out when
   await at("mouseReleased", bx, by, 2);
   const got = evs((await take(page)).msgs).map((e) => [e[1], e[3]]);
   expect(got).toEqual([
-    ["press", { mods: 1 }],
-    ["dragstart", { c: 1, r: 0, mods: 1 }],
+    ["press", { mods: 1, pointer: "mouse" }],
+    ["dragstart", { c: 1, r: 0, mods: 1, pointer: "mouse" }],
     ["drag", { c: 4, r: 0, mods: 3 }],
     ["dragend", { c: 4, r: 0, mods: 4 }],
   ]);
@@ -141,9 +141,9 @@ test("a new placement keeps a drag; scrolling it out of view ends it", async ({ 
   const [bx, by] = await centre(page, "x", "b");
   await m.move(bx, by);
   expect(evs((await take(page)).msgs)).toEqual([["x", "drag", "b", { c: 4, r: 0 }]]);
-  // Its line scrolls off the screen: the drag ends there.
+  // Its line scrolls off the screen: the drag ends there, cut short.
   await write(page, "\r\n".repeat(60));
-  expect(evs((await take(page)).msgs)).toEqual([["x", "dragend", "", { c: 4, r: 0 }]]);
+  expect(evs((await take(page)).msgs)).toEqual([["x", "dragend", "", { c: 4, r: 0, cut: true }]]);
   await m.up(bx, by);
   expect(evs((await take(page)).msgs)).toEqual([]);
 });
@@ -230,8 +230,8 @@ test.describe("on a touch screen", () => {
     await touch("touchStart", [{ x: tx, y: ty }]);
     await touch("touchEnd", []);
     await expect.poll(async () => evs((await take(page)).msgs)).toEqual([
-      ["x", "press", "a", null],
-      ["x", "click", "a", null],
+      ["x", "press", "a", { pointer: "touch" }],
+      ["x", "click", "a", { pointer: "touch" }],
     ]);
   });
 });
@@ -322,8 +322,9 @@ test.describe("§9.1: a touch drags where touch-action allows no pan its way", (
     expect(await drags(page, "a", 0, 30)).toBe(true);
   });
 
-  test("a second finger ends the drag with no target, and the surface hears nothing more until every finger lifts", async ({ page, browserName }) => {
+  test("in a 0.9 session, a second finger ends the drag with no target, and the surface hears nothing more until every finger lifts", async ({ page, browserName }) => {
     test.skip(browserName !== "chromium", "touch input comes from CDP");
+    await send(page, { a: "q", v: "0.9", q: "2" });
     await place(page, "x", ROWS, "4");
     const f = await finger(page);
     const r = (await surface(page, "x").locator("#nn").boundingBox())!;
@@ -357,13 +358,13 @@ test.describe("§9.1: a touch drags where touch-action allows no pan its way", (
     await f.down(r.x + cw / 2, r.y + r.height / 2);
     await f.move(2 * cw, 0);
     const along = await got();
-    expect(along[0]).toEqual(["dragstart", "track", { c: 0, r: 0, x: 1 }]);
-    expect(along.at(-1)).toEqual(["drag", "track", { c: 2, r: 0, x: 5 }]);
+    expect(along[0]).toEqual(["dragstart", "track", { c: 0, r: 0, x: 1, finger: 0, pointer: "touch" }]);
+    expect(along.at(-1)).toEqual(["drag", "track", { c: 2, r: 0, x: 5, finger: 0 }]);
     // Two rows below it: no target, the same step.
     await f.move(0, 2 * r.height);
     expect(await got()).toEqual([
-      ["drag", "", { c: 2, r: 1, x: 5 }],
-      ["drag", "", { c: 2, r: 2, x: 5 }],
+      ["drag", "", { c: 2, r: 1, x: 5, finger: 0 }],
+      ["drag", "", { c: 2, r: 2, x: 5, finger: 0 }],
     ]);
     // On to the right, off the track: the step follows the finger.
     await f.move(4 * cw, 0);
@@ -371,12 +372,12 @@ test.describe("§9.1: a touch drags where touch-action allows no pan its way", (
     expect(off.every((e) => e[0] === "drag" && e[1] === "" && (e[2] as { r: number }).r === 2)).toBe(true);
     const xs = off.map((e) => (e[2] as { x: number }).x);
     expect(xs).toEqual([...xs].sort((a, b) => a - b));
-    expect(off.at(-1)?.[2]).toEqual({ c: 6, r: 2, x: 13 });
+    expect(off.at(-1)?.[2]).toEqual({ c: 6, r: 2, x: 13, finger: 0 });
     // Past the track's end: the count, and there it stays.
     await f.move(16 * cw, 0);
-    expect((await got()).at(-1)?.[2]).toEqual({ c: 22, r: 2, x: 40 });
+    expect((await got()).at(-1)?.[2]).toEqual({ c: 22, r: 2, x: 40, finger: 0 });
     await f.up();
-    expect(await got()).toEqual([["dragend", "", { c: 22, r: 2, x: 40 }]]);
+    expect(await got()).toEqual([["dragend", "", { c: 22, r: 2, x: 40, finger: 0 }]]);
   });
 
   test("a long press, or Alt held at the touch, never drags", async ({ page, browserName }) => {
@@ -414,9 +415,9 @@ test.describe("§9.1: a touch drags where touch-action allows no pan its way", (
     // Along the track, the element under the finger stays the same: no
     // drag. Off it, a drag for each cell, with no target, and the lift.
     expect(evs((await take(page)).msgs).map((e) => [e[1], e[2], e[3]])).toEqual([
-      ["dragstart", "track", { c: 0, r: 0 }],
-      ...[[2, 1], [2, 2], [3, 2], [4, 2], [5, 2], [6, 2]].map(([c, r]) => ["drag", "", { c, r }]),
-      ["dragend", "", { c: 6, r: 2 }],
+      ["dragstart", "track", { c: 0, r: 0, finger: 0, pointer: "touch" }],
+      ...[[2, 1], [2, 2], [3, 2], [4, 2], [5, 2], [6, 2]].map(([c, r]) => ["drag", "", { c, r, finger: 0 }]),
+      ["dragend", "", { c: 6, r: 2, finger: 0 }],
     ]);
   });
 

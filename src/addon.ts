@@ -54,12 +54,6 @@ export interface HottyOptions {
    */
   touch?: boolean;
   /**
-   * The touch of the hotty 0.10 draft, for a workbench: a drag per
-   * finger, gestures, the kind of pointer on events, and the terminal's
-   * `pointer` event. Off (the default), every session is as in 0.9.
-   */
-  v010?: boolean;
-  /**
    * What a wheel or a touch drag scrolls, over the cells and the surfaces
    * alike (SPEC §9). `"terminal"` (the default): the terminal's scrollback,
    * or on the alternate screen the program's wheel input. `"page"`: the page
@@ -154,7 +148,7 @@ const GESTURE_MS = 150;
 
 /** The hotty versions the addon speaks (SPEC §4), highest first. The first
  * is VERSION's MAJOR.MINOR (gov P-5 rule 6). */
-export const SPEAKS = ["0.9", "0.8"];
+export const SPEAKS = ["0.10", "0.9"];
 
 /**
  * The version a query is answered in (SPEC §4): the highest the addon
@@ -162,7 +156,7 @@ export const SPEAKS = ["0.9", "0.8"];
  * spelling (`major.minor`, no leading zeros), so an entry is one only
  * exactly: `0.20` is not 0.2. None, as with no `v` at all, is `EVERSION`,
  * its detail the versions the addon speaks (§3.6), lowest first as a query
- * lists them (`0.8,0.9`).
+ * lists them (`0.9,0.10`).
  */
 function answerIn(v: string | undefined): string {
   const listed = (v ?? "").split(",");
@@ -978,9 +972,8 @@ export class HottyAddon implements ITerminalAddon {
     return {
       layer: this.ensureLayer(),
       store: this.store,
-      legacySession: () => this.version === "0.8",
+      legacySession: () => this.version === "0.9",
       pointerKind: (kind) => this.pointerKind(kind),
-      v010: () => !!this.opts.v010,
       event: (surface, kind, target, detail) => {
         // `t` is absent where no element is meant, and a detail with no
         // field is no payload (SPEC §9).
@@ -1122,7 +1115,7 @@ export class HottyAddon implements ITerminalAddon {
       ta.dispatchEvent(ev);
       if (e.type !== "keydown" || ev.defaultPrevented) return;
       if (e.key === "ContextMenu" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey &&
-          this.version !== "0.8" && !core?._keyboardService?.useKitty &&
+          !core?._keyboardService?.useKitty &&
           !core?._keyboardService?.useWin32InputMode && !this.browserKey(e)) {
         core?.coreService?.triggerDataEvent("\x1b[29~", true);
       } else if ([...e.key].length === 1) {
@@ -1210,33 +1203,42 @@ export class HottyAddon implements ITerminalAddon {
     this.disposables.push({ dispose: () => el.removeEventListener("wheel", wheel, { capture: true }) });
   }
 
-  /** Touch on the cells (the `touch` option), once the terminal is open. */
-  /** The kind of pointer the program last heard of (0.10): "" before
-   * the session's first press, touch or scroll. */
+  /** The kind of pointer the program last heard of (`pointer`, SPEC §9):
+   * "" before the session's first press, touch or scroll. */
   private lastPointer = "";
   private pointerBound = false;
 
   /** Presses, touches and scrolls over the cells say what kind of pointer
-   * the user has, before the terminal handles them (0.10). A move alone
+   * the user has, before the terminal handles them. A move alone
    * says nothing: platforms make mouse moves of touches. A wheel the
    * addon makes of a touch (isTrusted false) is no mouse. */
   private bindPointerKind() {
     const el = this.term.element;
     if (this.pointerBound || !el) return;
     this.pointerBound = true;
-    el.addEventListener("pointerdown", (e) => this.pointerKind(e.pointerType || "mouse"), true);
-    el.addEventListener("wheel", (e) => {
+    const down = (e: PointerEvent) => this.pointerKind(e.pointerType || "mouse");
+    const wheel = (e: WheelEvent) => {
       if (e.isTrusted) this.pointerKind("mouse");
-    }, { capture: true, passive: true });
+    };
+    el.addEventListener("pointerdown", down, true);
+    el.addEventListener("wheel", wheel, { capture: true, passive: true });
+    this.disposables.push({
+      dispose: () => {
+        el.removeEventListener("pointerdown", down, true);
+        el.removeEventListener("wheel", wheel, { capture: true });
+      },
+    });
   }
 
-  /** The terminal's `pointer` event (0.10), when the kind changes. */
+  /** The terminal's `pointer` event (SPEC §9), when the kind changes; none
+   * in a 0.9 session. */
   private pointerKind(kind: string) {
-    if (!this.opts.v010 || !this.heard || kind === this.lastPointer) return;
+    if (this.version === "0.9" || !this.heard || kind === this.lastPointer) return;
     this.lastPointer = kind;
     this.send(encode(new Control().set("a", "ev").set("e", "pointer"), this.writer.body({ pointer: kind })));
   }
 
+  /** Touch on the cells (the `touch` option), once the terminal is open. */
   private bindTouch() {
     const el = this.term.element;
     if (el && this.pageScrolls) return this.bindPageScroll(el);

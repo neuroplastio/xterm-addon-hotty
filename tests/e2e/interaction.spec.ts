@@ -36,8 +36,11 @@ test("form.py runs unchanged: typing, Tab, Space, a click, Esc, q", async ({ pag
     ["change", "email", { value: "ada@example.com", rev: 15 }],
     ["focus", "notify", null],
     ["change", "notify", { checked: true, value: "yes", rev: 1 }],
+    // The first press tells the program the kind of pointer, before
+    // anything the press makes (SPEC §9).
+    ["pointer", "", { pointer: "mouse" }],
     ["focus", "save", null],
-    ["click", "save", null],
+    ["click", "save", { pointer: "mouse" }],
     ["submit", "settings", { fields: [["name", "Ada Lovelace"], ["email", "ada@example.com"], ["notify", "yes"], ["theme", "dark"]] }],
     ["blur", "", null],
   ]);
@@ -74,16 +77,16 @@ test.describe("without a pty", () => {
     // without an id, and no element around it with one, is focus with no t.
     expect(got).toEqual([
       ["focus", "b", null],
-      ["click", "b", { value: "v" }],
+      ["click", "b", { value: "v", pointer: "mouse" }],
       ["focus", "", null],
       ["focus", "l", null],
-      ["click", "l", { href: "/docs" }],
+      ["click", "l", { href: "/docs", pointer: "mouse" }],
       // A span takes no focus: the click gives the keyboard back (§10.1),
       // and the summary takes it again.
       ["blur", "", null],
-      ["click", "s", null],
+      ["click", "s", { pointer: "mouse" }],
       ["focus", "sum", null],
-      ["click", "sum", null],
+      ["click", "sum", { pointer: "mouse" }],
       ["focus", "c", null],
       ["change", "c", { checked: true, value: "yes", rev: 1 }],
       ["focus", "t", null],
@@ -91,7 +94,7 @@ test.describe("without a pty", () => {
       ["input", "t", { value: "hi", rev: 2 }],
       ["change", "t", { value: "hi", rev: 2 }], // committed as focus leaves it
       ["focus", "go", null],
-      ["click", "go", { value: "now" }],
+      ["click", "go", { value: "now", pointer: "mouse" }],
       ["submit", "f", { fields: [["q", "1"], ["go", "now"]] }],
     ]);
     // The link did not navigate, and <details> opened locally.
@@ -217,12 +220,12 @@ test("p=1: every press in the window is reported, first; it belongs to the surfa
   // A hyperlink's press is the terminal's: it opens, and is not reported.
   await d.locator("#h").click();
   expect(evs((await take(page)).msgs)).toEqual([
-    ["press", "card", null],
+    ["press", "card", { pointer: "mouse" }],
     // The press comes before the focus it causes, and before the blur.
-    ["press", "t", null],
+    ["press", "t", { pointer: "mouse" }],
     ["focus", "t", null],
-    // No element with an id around it, and no modifier held: no detail.
-    ["press", "", null],
+    // No element with an id around it, and no modifier held: only the pointer.
+    ["press", "", { pointer: "mouse" }],
     ["blur", "", null],
   ]);
   expect(await page.evaluate(() => [...(window.hotty as unknown as { opened: string[] }).opened])).toEqual(["https://example.com/"]);
@@ -232,11 +235,11 @@ test("p=1: every press in the window is reported, first; it belongs to the surfa
   await send(page, { a: "place", s: "pp", c: "60", r: "6", q: "2" });
   await take(page);
   await d.locator("b").click();
-  expect(evs((await take(page)).msgs)).toEqual([["press", "card", null]]);
+  expect(evs((await take(page)).msgs)).toEqual([["press", "card", { pointer: "mouse" }]]);
   // p=0 stops them, and a value that is neither is as if absent.
   await send(page, { a: "place", s: "pp", c: "60", r: "6", p: "yes", q: "2" });
   await d.locator("b").click();
-  expect(evs((await take(page)).msgs)).toEqual([["press", "card", null]]);
+  expect(evs((await take(page)).msgs)).toEqual([["press", "card", { pointer: "mouse" }]]);
   await send(page, { a: "place", s: "pp", c: "60", r: "6", p: "0", q: "2" });
   await d.locator("b").click();
   expect(evs((await take(page)).msgs)).toEqual([]);

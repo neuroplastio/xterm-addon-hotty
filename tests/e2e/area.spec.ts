@@ -36,8 +36,8 @@ test.describe("on a touch screen", () => {
     await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
     const area = { c: 3, r: 1, w: 4, h: 1 };
     expect(await heard(page, 2)).toEqual([
-      ["press", "b", { area }],
-      ["click", "b", { area }],
+      ["press", "b", { area, pointer: "touch" }],
+      ["click", "b", { area, pointer: "touch" }],
     ]);
   });
 });
@@ -69,7 +69,7 @@ test.describe("where a cell is not a whole number of pixels", () => {
         ["c7", { c: 24, r: 0, w: 3, h: 1 }],
       ] as const) {
         await surface(page, "x").locator(`#${id}`).click();
-        expect(await heard(page, 1), id).toEqual([["click", id, { area }]]);
+        expect(await heard(page, 1), id).toEqual([["click", id, { area, pointer: "mouse" }]]);
       }
     });
   }
@@ -90,5 +90,5 @@ test("a link that wraps reports the cells of its whole box: both lines", async (
     return [f.left + r.left + r.width / 2, f.top + r.top + r.height / 2];
   });
   await page.mouse.click(x, y);
-  expect(await heard(page, 1)).toEqual([["click", "l", { href: "next", area: { c: 0, r: 0, w: 9, h: 2 } }]]);
+  expect(await heard(page, 1)).toEqual([["click", "l", { href: "next", area: { c: 0, r: 0, w: 9, h: 2 }, pointer: "mouse" }]]);
 });

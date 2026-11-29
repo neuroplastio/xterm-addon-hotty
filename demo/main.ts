@@ -70,8 +70,6 @@ const hotty = new HottyAddon({
   network,
   browserKeys: pageKey ? (e) => browserKeys(e) || (e.ctrlKey && e.key === pageKey) : undefined,
   scroll: pageScrolls ? "page" : undefined,
-  // `?v010=1`: the touch of the hotty 0.10 draft.
-  v010: params.get("v010") === "1",
   copyKeys: noCopy ? () => false : undefined,
   // The font hosts ship, which the build copies into dist/fonts/.
   fonts: "fonts/",

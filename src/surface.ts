@@ -70,13 +70,12 @@ export interface Window {
 
 export interface SurfaceHost {
   layer: HTMLElement;
-  /** Whether to read 0.8 keymaps and buttons (HOST.md §5). */
+  /** Whether the session speaks 0.9 (HOST.md §5): one finger at a time,
+   *  and no gesture, wheel, pointer kind or `cut`. */
   legacySession(): boolean;
-  /** The user pressed, touched or scrolled with a kind of pointer
-   *  (0.10): the terminal tells the program when it changes. */
+  /** The user pressed, touched or scrolled with a kind of pointer: the
+   *  terminal tells the program when it changes (SPEC §9). */
   pointerKind(kind: string): void;
-  /** Whether the session has the touch of the 0.10 draft. */
-  v010(): boolean;
   store: Store;
   /** Sends a hotty message (an event) to the program, with its detail
    *  (SPEC §9), if it has one. */
@@ -172,7 +171,7 @@ type Control = "none" | "text" | "textarea" | "date" | "select" | "activatable";
  * step in the target the program heard of last. */
 interface Drag {
   pointer: number;
-  /** A touch drag's finger (0.10): the lowest number no finger down holds. */
+  /** A touch drag's finger: the lowest number no finger down holds. */
   finger?: number;
   button?: number;
   start: string;
@@ -402,22 +401,22 @@ export class Surface {
   /** The pointer of a press with Alt held (SPEC §9.2), until its release:
    * the gesture is the program's. */
   private altPointer: number | null = null;
-  /** Its button: 0, or 2 for a secondary press (§9). */
+  /** Its button. */
   private altButton = 0;
   private finger: Fingers | null = null;
-  /** Touch drags by finger (0.10): each finger drags on its own. */
+  /** Touch drags by finger: each finger drags on its own. */
   private readonly touchDrags = new Map<number, Drag>();
-  /** A gesture under way (0.10): its element, its steps, and the
+  /** A gesture under way: its element, its steps, and the
    * transform at its start and as last sent. */
   private gest: {
     el: Element; id: string; steps: Steps | null; mods: number | undefined;
     d0: number; a0: number; scale0: number; angle0: number; fingers: number; lastAngle: number;
     now: Record<string, Value | undefined>; sent: string; raf: number;
   } | null = null;
-  /** The kind of pointer of the input under way (0.10): `mouse`, `pen` or
+  /** The kind of pointer of the input under way: `mouse`, `pen` or
    * `touch`; "" from the keyboard. */
   private via = "";
-  /** The wheel an element with `wheel` takes (0.10): its pixels summed
+  /** The wheel an element with `wheel` takes: its pixels summed
    * since the last `wheel` sent, and the frame that sends them. */
   private wheelIn: { el: Element; id: string; dx: number; dy: number; mods: number | undefined; precise: boolean; x: number; y: number; raf: number } | null = null;
   /** Whether the wheel gesture under way is a touchpad's (or another
@@ -427,10 +426,6 @@ export class Surface {
    * (SPEC §9.1): where and when it began, and the timer that makes it one.
    * `done` once it has: the touch is the surface's to its lift. */
   private longPress: { id: number; x: number; y: number; el: Element; mods: number | undefined; timer: ReturnType<typeof setTimeout> | null; done: boolean } | null = null;
-  /** A secondary press (SPEC §9) taken at its pointerdown: the mousedown it
-   * makes is cancelled and the `contextmenu` that follows is the surface's
-   * to cancel. Cleared by the next pointerdown. */
-  private secondaryTaken = false;
   private buttonHold: ButtonHold | null = null;
   private suppressMouse = false;
   private mismatchedButton = false;
@@ -1688,10 +1683,9 @@ export class Surface {
 
   private keymapOf(el: Element | null, reader: KeyReader) {
     const own = (el ?? this.doc.body).getAttribute("data-keys") ?? "";
-    const attr = this.host.legacySession() ? "data-keys" : "data-keys-inner";
     const inner: string[] = [];
     for (let n = el ? el.parentElement : this.doc.body; n; n = n.parentElement) {
-      const value = n.getAttribute(attr);
+      const value = n.getAttribute("data-keys-inner");
       if (value !== null) inner.unshift(value);
     }
     return resolve(this.host.keys.platform, reader, own, ...inner);
@@ -2203,7 +2197,7 @@ export class Surface {
       typeof this.scroller(el, ...mainAxis(dx, dy)) === "string";
   }
 
-  /** A finger beside others (0.10) drags where a first finger would;
+  /** A finger beside others drags where a first finger would;
    * it never pans. */
   private claimTouchDrag(dx: number, dy: number, e: TouchEvent, begin: TouchBegin, finger: number, at: Point): boolean {
     const el = begin.target && isElement(begin.target) ? begin.target : null;
@@ -2211,10 +2205,11 @@ export class Surface {
   }
 
   /** Whether a first move of dx, dy goes no way the touch-action pans: a
-   * tie pans, but in a session of the 0.10 draft only where a pan is
-   * allowed at all, so a touch-action that allows none drags every way. */
+   * tie pans, but only where a pan is allowed at all, so a touch-action
+   * that allows none drags every way (SPEC §9.1). A 0.9 session pans a tie
+   * whatever the value. */
   private blocks(pans: { x: boolean; y: boolean }, dx: number, dy: number): boolean {
-    return panBlocked(pans, dx, dy) || (this.host.v010() && !pans.x && !pans.y);
+    return panBlocked(pans, dx, dy) || (!this.host.legacySession() && !pans.x && !pans.y);
   }
 
   /** Whether the touch-action that counts at `target` allows every pan. */
@@ -2307,15 +2302,15 @@ export class Surface {
     this.endDrag(d, at.x, at.y, c, r, this.elementAtPoint(at.x, at.y, c, r), modsOf(e));
   }
 
-  /** A dragend that no release made (0.10): `cut`, so a program can tell
-   * it from a release off every element. */
+  /** A dragend that no release made: `cut`, so a program can tell it from
+   * a release off every element (SPEC §9.1). None in a 0.9 session. */
   private cutShort(): { cut?: boolean } {
-    return this.host.v010() ? { cut: true } : {};
+    return this.host.legacySession() ? {} : { cut: true };
   }
 
-  /** A touch drag's finger, in a session that hears of fingers (0.10). */
+  /** A touch drag's finger; none in a 0.9 session. */
   private fingerOf(d: Drag): number | undefined {
-    return this.host.v010() ? d.finger : undefined;
+    return this.host.legacySession() ? undefined : d.finger;
   }
 
   /** A touch drag ends early: `dragend` with no target, at the last cell
@@ -2333,7 +2328,7 @@ export class Surface {
     else this.touchDrags.delete(finger);
   }
 
-  /** A finger beside others lifted before the slop (0.10): a tap, a press
+  /** A finger beside others lifted before the slop: a tap, a press
    * and the click of what it touched, which the browser makes none of. */
   private touchTap(at: Point, e: TouchEvent, begin: TouchBegin) {
     if (this.detachedState || begin.altKey) return;
@@ -2345,7 +2340,7 @@ export class Surface {
     this.reportClick(ancestry(el), 1, modsOf(begin));
   }
 
-  // --- Gestures (0.10) ----------------------------------------------------
+  // --- Gestures (SPEC §9) ------------------------------------------------
 
   /** The element two fingers make a gesture on: the nearest with `gesture`
    * in its `data-on` and an id, from where the first touched outward, if the
@@ -2552,9 +2547,7 @@ export class Surface {
    * Alt let go later changes nothing.
    */
   private onAltDown(e: PointerEvent): boolean {
-    if (e.pointerType === "touch" || (e.button !== 0 && e.button !== 2) || !e.altKey || (e.button === 0 && !e.isPrimary)) return false;
-    // Alt with the secondary button is the program's in both versions (SPEC §9.2).
-    if (e.button === 2 && !this.host.legacySession()) return false;
+    if (e.pointerType === "touch" || e.button !== 0 || !e.altKey || !e.isPrimary) return false;
     this.cancelPointerDrag(); // a drag whose release was lost
     this.dropAlt();
     this.pointerPress = true;
@@ -2624,8 +2617,6 @@ export class Surface {
   /** Start a single-button hold. Chords arrive as later pointermoves. */
   private buttonDown(e: PointerEvent): boolean {
     if (e.pointerType === "touch") return false;
-    const legacy = this.host.legacySession();
-    if (legacy && e.button === 2 && e.altKey) return false;
     const controlClick = mac && e.button === 0 && e.ctrlKey && e.pointerType === "mouse" && !e.altKey;
     if (e.button === 0 && !controlClick) {
       this.buttonHold = { down: e, buttons: e.buttons, button: 0, route: e.altKey ? "cells" : "primary" };
@@ -2637,8 +2628,8 @@ export class Surface {
     if (button > 2 && !chromium) return true;
     const physical = e.pointerType === "mouse" && !controlClick;
     const path = e.composedPath();
-    const element = legacy || this.detachedState || e.shiftKey || e.altKey ? undefined : this.buttonTarget(path, button, physical);
-    const pasteField = !legacy && linux && button === 1 && !e.shiftKey && !e.altKey && !this.detachedState &&
+    const element = this.detachedState || e.shiftKey || e.altKey ? undefined : this.buttonTarget(path, button, physical);
+    const pasteField = linux && button === 1 && !e.shiftKey && !e.altKey && !this.detachedState &&
       path.find((el): el is Element => isElement(el) && (this.isTextField(el) || (el as HTMLElement).isContentEditable));
     if (pasteField && !listens(pasteField, "aux")) {
       this.buttonHold = { down: e, buttons: e.buttons, button, route: "browser" };
@@ -2774,7 +2765,7 @@ export class Surface {
   }
 
   private menuKey(e: KeyboardEvent, active: Element | null): boolean {
-    if (this.host.legacySession() || !active || e.altKey || e.ctrlKey || e.metaKey ||
+    if (!active || e.altKey || e.ctrlKey || e.metaKey ||
         !(e.key === "ContextMenu" && !e.shiftKey || e.key === "F10" && e.shiftKey)) return false;
     const el = this.buttonTarget(ancestry(active), 2);
     if (!el) return false;
@@ -2788,41 +2779,9 @@ export class Surface {
     this.emit("contextmenu", id, { ...detail, area: id ? this.areaOf(el) : undefined });
   }
 
-  // --- Secondary presses (SPEC §9) ----------------------------------------
-
-  /** The nearest element on `path` with `secondary` in its `data-on`. */
-  private secondaryIn(path: EventTarget[]): Element | null {
-    if (!this.host.legacySession()) return null;
-    for (const n of path) if (isElement(n) && listens(n, "secondary")) return n;
-    return null;
-  }
-
-  /**
-   * A mouse's secondary button or a pen's barrel button, pressed (SPEC
-   * §9). Over an element that takes it, with neither Shift (the terminal's
-   * menu, §9.2) nor Alt (the program's, `onAltDown`) held, it is a `press`
-   * with button 2, and nothing else: the mousedown is cancelled (no focus,
-   * selection or `:active`), the `contextmenu` after it too (`onContextMenu`),
-   * and its moves, release and auxclick report nothing. Anywhere else it is
-   * the browser's, and the terminal's: the embedder's menu or the browser's.
-   */
-  private onSecondaryDown(e: PointerEvent): boolean {
-    // On a Mac the primary button with Control is a context click, with
-    // `ctrl` left out of `mods` (HOST.md §3).
-    const context = mac && e.button === 0 && e.ctrlKey && e.pointerType === "mouse";
-    if (e.pointerType === "touch" || (e.button !== 2 && !context) || e.shiftKey || e.altKey) return false;
-    const el = this.secondaryIn(e.composedPath());
-    if (!el) return false;
-    this.cancelPointerDrag(); // a drag whose release was lost
-    this.secondaryTaken = true;
-    this.reportSecondary(e, el, context);
-    e.preventDefault();
-    return true;
-  }
-
   /**
    * `contextmenu` (SPEC §9, HOST.md §3): the browser's menu opens over a
-   * secondary press the surface took, or over one the program owns (Alt),
+   * menu gesture the surface took, or over one the program owns (Alt),
    * unless cancelled here. A `contextmenu` with no pointerdown of a
    * secondary button before it is a touch's long press, or a secondary
    * button pressed while another was down (no pointerdown comes of that).
@@ -2836,7 +2795,7 @@ export class Surface {
       return;
     }
     const hold = this.buttonHold;
-    if (!this.host.legacySession() && hold && this.lastDown?.type !== "touch") {
+    if (hold && this.lastDown?.type !== "touch") {
       if (hold.route === "cells" && hold.button === 2 && !hold.down.altKey && (!this.suppressMouse || hold.released)) return;
       e.preventDefault();
       if (hold.route === "menu" && !hold.menuSent && hold.element?.isConnected) {
@@ -2846,11 +2805,6 @@ export class Surface {
           ? { shiftKey: e.shiftKey, ctrlKey: false, altKey: e.altKey, metaKey: e.metaKey } : e);
         this.reportContext(hold.element, { c, r, mods });
       }
-      return;
-    }
-    if (this.secondaryTaken) {
-      this.secondaryTaken = false;
-      e.preventDefault();
       return;
     }
     if (this.altPointer !== null) {
@@ -2864,25 +2818,20 @@ export class Surface {
     const pointer = (e as PointerEvent).pointerType;
     const touch = pointer === "touch" || (down?.type === "touch" && !pointer);
     if (this.detachedState || e.shiftKey || e.altKey || !(touch || e.button === 2) || this.drag) return;
-    const el = this.host.legacySession() ? this.secondaryIn(e.composedPath()) : this.buttonTarget(e.composedPath(), 2);
-    if (!el || (!this.host.legacySession() && !touch)) return;
+    const el = this.buttonTarget(e.composedPath(), 2);
+    if (!el || !touch) return;
     e.preventDefault();
-    if (touch) {
-      // A long press the browser made a `contextmenu` of: the same press.
-      if (this.longPress?.done) return;
-      this.endLongPress();
-      this.finger?.take(); // the touch is the surface's to its lift
-      this.longPress = { id: -1, x: e.clientX, y: e.clientY, el, mods: undefined, timer: null, done: true };
-    }
-    if (this.host.legacySession()) this.reportSecondary(e, el);
-    else {
-      const [c, r] = this.cellOf(e);
-      this.reportContext(el, { c, r, mods: modsOf(e) });
-    }
+    // A long press the browser made a `contextmenu` of: the same press.
+    if (this.longPress?.done) return;
+    this.endLongPress();
+    this.finger?.take(); // the touch is the surface's to its lift
+    this.longPress = { id: -1, x: e.clientX, y: e.clientY, el, mods: undefined, timer: null, done: true };
+    const [c, r] = this.cellOf(e);
+    this.reportContext(el, { c, r, mods: modsOf(e) });
   }
 
   /**
-   * A touch held still over an element that takes a secondary press, past
+   * A touch held still over an element that takes `contextmenu`, past
    * the long-press time (SPEC §9.1), is one. The browser's own long press
    * is a `contextmenu` on mobile and nothing on a desktop's touch screen,
    * so the surface times it. The touch is then the surface's to its lift:
@@ -2894,7 +2843,7 @@ export class Surface {
     this.endLongPress();
     const t = e.touches.length === 1 ? e.touches[0] : undefined;
     if (!t || this.detachedState || e.shiftKey || e.altKey) return;
-    const el = this.host.legacySession() ? this.secondaryIn(e.composedPath()) : this.buttonTarget(e.composedPath(), 2);
+    const el = this.buttonTarget(e.composedPath(), 2);
     if (!el) return;
     const lp = { id: t.identifier, x: t.clientX, y: t.clientY, el, mods: modsOf(e), timer: null as ReturnType<typeof setTimeout> | null, done: false };
     lp.timer = setTimeout(() => {
@@ -2903,8 +2852,7 @@ export class Surface {
       lp.done = true;
       this.finger?.take();
       const [c, r] = this.cellAt(lp.x, lp.y);
-      if (this.host.legacySession()) this.emit("press", el.getAttribute("id") ?? "", { button: 2, area: this.areaOf(el), c, r, mods: lp.mods });
-      else this.reportContext(el, { c, r, mods: lp.mods });
+      this.reportContext(el, { c, r, mods: lp.mods });
     }, LONG_PRESS_MS);
     this.longPress = lp;
   }
@@ -2932,16 +2880,6 @@ export class Surface {
   private endLongPress() {
     if (this.longPress?.timer) clearTimeout(this.longPress.timer);
     this.longPress = null;
-  }
-
-  /** `press` for a secondary press on `el` (SPEC §9): its id (absent when it
-   * has none), button 2, its cells, the pointer's cell and the modifier keys
-   * held; `ctrl` is left out of them where the platform makes it the
-   * gesture (macOS). */
-  private reportSecondary(e: MouseEvent, el: Element, noCtrl = false) {
-    const [c, r] = this.cellOf(e);
-    const mods = modsOf(noCtrl ? { shiftKey: e.shiftKey, ctrlKey: false, altKey: e.altKey, metaKey: e.metaKey } : e);
-    this.emit("press", el.getAttribute("id") ?? "", { button: 2, area: this.areaOf(el), c, r, mods });
   }
 
   /** `press` (SPEC §9), if the surface asked for it (`p`, §5.2): `t` is the
@@ -2983,7 +2921,7 @@ export class Surface {
   private listen() {
     const d = this.doc;
     const win = this.frame.contentWindow!;
-    // The kind of pointer of what comes next (0.10), and the terminal's
+    // The kind of pointer of what comes next, and the terminal's
     // `pointer` event, before anything the input itself sends.
     d.addEventListener("pointerdown", (e) => {
       this.via = e.pointerType || "mouse";
@@ -3015,7 +2953,6 @@ export class Surface {
         this.suppressMouse = false;
         this.primaryClickEmitted = false;
         this.suppressPaste = false;
-        this.secondaryTaken = false;
         if (this.relayCellPointer(e)) return;
         // A touch where the surface takes no pointer is the cells'
         // (`passTouches`), and so is a press there (SPEC §9.3).
@@ -3024,7 +2961,7 @@ export class Surface {
         this.lastDown = { type: e.pointerType };
         // A secondary press clears no selection (a Mac's Control with the
         // primary button is one), so it comes before `pressed`.
-        if (this.onSecondaryDown(e) || this.buttonDown(e)) return;
+        if (this.buttonDown(e)) return;
         if (e.button === 0 && e.isPrimary) this.host.pressed(e.altKey ? null : this.name);
         if (this.onAltDown(e)) return;
         if (e.button === 0) this.maskField(e.target, false);
@@ -3052,9 +2989,9 @@ export class Surface {
           return;
         }
         if (this.buttonHold?.route === "browser") return;
-        if (this.altPointer !== null || this.secondaryTaken || this.suppressMouse ||
+        if (this.altPointer !== null || this.suppressMouse ||
             (this.buttonHold && this.buttonHold.route !== "primary")) {
-          // The program's press (SPEC §9.2), or a secondary press the
+          // The program's press (SPEC §9.2), or another button's the
           // surface took (§9): no focus, no selection, no drag.
           e.preventDefault();
           e.stopImmediatePropagation();
@@ -3180,7 +3117,7 @@ export class Surface {
       // Where the page scrolls, the browser pans it from a touch the
       // surface leaves alone.
       this.host.pageScrolls ? (e) => (!this.axes && this.inScroller(e.target)) || !this.pansFreely(e.target) : undefined,
-      () => this.host.v010(),
+      () => !this.host.legacySession(),
     );
     // The frame's own focus gives no keyboard: an element in it that takes
     // focus does (`onFocusIn`), or the program (SPEC §10.1).
@@ -3230,7 +3167,7 @@ export class Surface {
   }
 
   /**
-   * A wheel over an element with `wheel` in its `data-on` and an id (0.10)
+   * A wheel over an element with `wheel` in its `data-on` and an id
    * is the program's: nothing scrolls, Ctrl and the wheel (a touchpad's
    * pinch) included, and the program hears `wheel` with the pixels it
    * would have scrolled, summed and sent at most once a frame, with the
@@ -3238,7 +3175,7 @@ export class Surface {
    * (`precise`: a touchpad) or by a wheel's notches.
    */
   private wheelFor(e: WheelEvent): boolean {
-    if (!this.host.v010() || this.detachedState) return false;
+    if (this.host.legacySession() || this.detachedState) return false;
     let el = e.target && isElement(e.target) ? e.target : null;
     for (; el; el = el.parentElement) if (listens(el, "wheel") && el.getAttribute("id")) break;
     if (!el) return false;
@@ -3458,7 +3395,7 @@ export class Surface {
   /** An event for the program (SPEC §9); a detached surface sends none (§5.5). */
   private emit(kind: string, target: string, detail?: Body) {
     if (this.detachedState) return;
-    if (this.via && POINTER_KINDS.has(kind) && this.host.v010()) detail = { ...detail, pointer: this.via };
+    if (this.via && POINTER_KINDS.has(kind) && !this.host.legacySession()) detail = { ...detail, pointer: this.via };
     this.host.event(this.name, kind, target, detail);
   }
 
@@ -3581,7 +3518,7 @@ export class Surface {
       return;
     }
     // From the keyboard, no pointer; else the click's own kind, where the
-    // browser gives it one (0.10).
+    // browser gives it one.
     if (e.detail === 0) this.via = "";
     else if ((e as PointerEvent).pointerType) this.via = (e as PointerEvent).pointerType;
     this.reportClick(e.composedPath(), e.detail, modsOf(e));
@@ -4058,9 +3995,8 @@ export function buttonMask(button: number): number {
   return button === 1 ? 4 : button === 2 ? 2 : button === 0 ? 1 : 1 << button;
 }
 
-/** Whether `el`'s `data-on` lists `what`. */
 /** The events whose detail says the kind of pointer that made them
- * (0.10). */
+ * (SPEC §9). */
 const POINTER_KINDS = new Set(["click", "press", "contextmenu", "dragstart", "gesturestart", "wheel"]);
 
 /** Wheel events further apart than this, in milliseconds, are two gestures. */
@@ -4081,6 +4017,7 @@ function precise(e: WheelEvent): boolean {
   return Math.abs(e.deltaY) < 50;
 }
 
+/** Whether `el`'s `data-on` lists `what`. */
 function listens(el: Element, what: string): boolean {
   return (el.getAttribute("data-on") ?? "").split(/\s+/).includes(what);
 }

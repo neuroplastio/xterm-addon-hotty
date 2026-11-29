@@ -367,13 +367,13 @@ async function point(page: Page, s: string, at: string | [number, number]): Prom
 // the features `passthrough`, `count` and `menu` (SPEC §4), all a 0.8 host does (`scroll`,
 // `steps`, `drop`, `view`), a history in its fields (`undo`), edit commands
 // (`commands`, §10.6), a terminal that reports the mouse (`mouse`, §9.6),
-// `speaks-0.8` (HOST.md §5), and `touch` (§9.1, §16) where this runner can touch it, in Chromium,
+// `speaks-0.9` (HOST.md §5), and `touch` (§9.1, §16) where this runner can touch it, in Chromium,
 // through CDP: Playwright gives Firefox no touch moves. It sends no `hover`
 // (§9.4), and draws no backdrop (§5.2, `backdrop`).
 const primaryDisplay = process.platform === "linux" ? process.env.HOTTY_PRIMARY_DISPLAY : undefined;
 const reported = (browser: string) => new Set([
   "passthrough", "scroll", "steps", "drop", "view", "count", "menu", "undo", "commands",
-  "pressed", "mouse", "layout", "menu-key", "speaks-0.8",
+  "pressed", "mouse", "layout", "menu-key", "speaks-0.9",
   ...(browser === "chromium" ? ["touch"] : []),
   ...(primaryDisplay ? ["middle-paste"] : []),
 ]);

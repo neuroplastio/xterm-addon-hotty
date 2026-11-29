@@ -1,4 +1,4 @@
-// Fingers, for a surface's document (SPEC §9.1, and the 0.10 draft):
+// Fingers, for a surface's document (SPEC §9.1):
 // each finger is decided on its own, as a first finger is, while every
 // other finger down drags or is still undecided. A drag scrolls, as a wheel
 // does, and keeps going after the finger lifts; a tap and a long press stay
@@ -87,7 +87,7 @@ export class Fingers {
   private readonly win: Window;
   private readonly host: FingersHost;
   private readonly engage?: (e: TouchEvent) => boolean;
-  /** Several fingers (0.10); otherwise, as in 0.9, a second finger ends
+  /** Several fingers; otherwise, as in a 0.9 session, a second finger ends
    * what the first began. */
   private readonly multi: () => boolean;
 
@@ -351,7 +351,7 @@ export class Fingers {
   }
 }
 
-/** A gesture's transform (0.10): the centre of the fingers, their spread
+/** A gesture's transform: the centre of the fingers, their spread
  * (the first two's distance) and the angle of the line from the first to
  * the second, in degrees, clockwise (y grows down). */
 export function transform(points: readonly Point[]): { cx: number; cy: number; spread: number; angle: number } {
