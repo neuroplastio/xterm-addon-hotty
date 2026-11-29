@@ -674,3 +674,18 @@ test("f=1: a new cell size is heard when the rows the document needs change", as
   expect(want).toBeLessThan(Math.ceil(120 / h0));
   expect(await fits(page, 1)).toEqual([{ r: want }]);
 });
+
+test("HTML in an op is parsed in the context of the element it joins: SVG inside SVG, HTML in a foreignObject (SPEC §6.1)", async ({ page }) => {
+  await send(page, { a: "doc", s: "x" }, `<svg id=s width=50 height=50><g id=g><circle id=c r=4></circle></g><foreignObject id=fo width=50 height=20></foreignObject></svg>`);
+  await delta(page, { s: "x" },
+    { op: "append", t: "g", v: `<path id=p1 d="M0 0L9 9"></path>` },
+    { op: "before", t: "c", v: `<rect id=r1 width=2 height=2></rect>` },
+    { op: "after", t: "c", v: `<path id=p2></path>` },
+    { op: "inner", t: "fo", v: `<p id=h>hi</p>` },
+    { op: "replace", t: "c", v: `<circle id=c2 r=3></circle>` });
+  await send(page, { a: "place", s: "x", c: "20", r: "4", q: "2" });
+  await take(page);
+  const ns = await surface(page, "x").locator("#p1, #r1, #p2, #h, #c2").evaluateAll((a) => a.map((e) => [e.id, e.namespaceURI]));
+  const svg = "http://www.w3.org/2000/svg";
+  expect(ns).toEqual([["r1", svg], ["c2", svg], ["p2", svg], ["p1", svg], ["h", "http://www.w3.org/1999/xhtml"]]);
+});

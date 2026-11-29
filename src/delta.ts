@@ -107,12 +107,16 @@ export class Deltas {
     if (syncProperty(el, name, value, focused)) this.valued(el);
   }
 
-  /** Parses a fragment inert, cleaned and resolved. */
-  parse(html: string): Node[] {
+  /** Parses a fragment inert, cleaned and resolved, in the context of
+   * the element it will become a child of (SPEC §6.1): inside SVG or
+   * MathML, as foreign content, so a `path` added to a `g` is SVG's. */
+  parse(html: string, context: Element | null = null): Node[] {
     const t = this.doc.createElement("template");
-    t.innerHTML = html;
+    const wrap = context && foreignRoot(context);
+    t.innerHTML = wrap ? `<${wrap}>${html}</${wrap}>` : html;
     this.resolver.adopt(t.content);
-    return Array.from(t.content.childNodes);
+    const from = wrap ? t.content.firstElementChild : t.content;
+    return from ? Array.from(from.childNodes) : [];
   }
 
   /**
@@ -153,7 +157,7 @@ export class Deltas {
           return;
         }
         const t = find();
-        const frag = this.parse(payload);
+        const frag = this.parse(payload, t.parentElement);
         const elements = frag.filter((n) => n.nodeType === 1);
         if (elements.length === 1) {
           this.morphNode(t, elements[0]!);
@@ -163,12 +167,14 @@ export class Deltas {
         }
         return;
       }
-      case "inner":
-        this.morphChildren(find(), this.parse(payload));
+      case "inner": {
+        const t = find();
+        this.morphChildren(t, this.parse(payload, t));
         return;
+      }
       case "replace": {
         const t = find();
-        t.before(...this.parse(payload));
+        t.before(...this.parse(payload, t.parentElement));
         t.remove();
         return;
       }
@@ -177,7 +183,7 @@ export class Deltas {
         const t = find();
         const fresh: Node[] = [];
         // As Turbo: a child with the same id is morphed in place, not duplicated.
-        for (const k of this.parse(payload)) {
+        for (const k of this.parse(payload, t)) {
           const id = k.nodeType === 1 ? (k as Element).getAttribute("id") : null;
           const old = id ? this.doc.getElementById(id) : null;
           if (old && old.parentNode === t) this.morphNode(old, k);
@@ -187,12 +193,16 @@ export class Deltas {
         else t.prepend(...fresh);
         return;
       }
-      case "before":
-        find().before(...this.parse(payload));
+      case "before": {
+        const t = find();
+        t.before(...this.parse(payload, t.parentElement));
         return;
-      case "after":
-        find().after(...this.parse(payload));
+      }
+      case "after": {
+        const t = find();
+        t.after(...this.parse(payload, t.parentElement));
         return;
+      }
       case "remove":
         find().remove();
         return;
@@ -364,4 +374,16 @@ function syncProperty(el: Element, name: string, value: string | null, focused: 
     (el as HTMLOptionElement).selected = value !== null;
   }
   return false;
+}
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
+
+/** The root whose foreign content a child of `el` is parsed as: `svg` or
+ * `math`, or none where children are HTML's, an HTML element's and those
+ * of SVG's and MathML's HTML integration points. */
+function foreignRoot(el: Element): "svg" | "math" | null {
+  if (el.namespaceURI === SVG_NS) return ["foreignObject", "desc", "title"].includes(el.localName) ? null : "svg";
+  if (el.namespaceURI === MATHML_NS) return ["mi", "mo", "mn", "ms", "mtext", "annotation-xml"].includes(el.localName) ? null : "math";
+  return null;
 }
