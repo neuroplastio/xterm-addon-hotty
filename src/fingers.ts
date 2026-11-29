@@ -1,12 +1,12 @@
-// Fingers, for a surface's document (SPEC §9.1):
+// Fingers, for a surface's document (SPEC §9.1, §9.8):
 // each finger is decided on its own, as a first finger is, while every
-// other finger down drags or is still undecided. A drag scrolls, as a wheel
+// other finger down drags or is still undecided. A pan scrolls, as a wheel
 // does, and keeps going after the finger lifts; a tap and a long press stay
 // where they land. Two fingers that touch inside an element with `gesture`
-// in its `data-on` are a gesture once either moves past the tap slop. Once
-// a finger pans and another touches outside such an element, the gesture
-// is the host's, as in 0.9: the surface hears nothing more until every
-// finger lifts.
+// in its `data-on` are a gesture once either moves past the tap slop since
+// the second touched. Once a finger pans beside another that is not part
+// of a gesture, the touch is the host's: the surface hears nothing more
+// until every finger lifts. So it is after a gesture.
 //
 // The cells keep `Touch` (touch.ts), one finger at a time.
 
@@ -81,6 +81,9 @@ export class Fingers {
   private gesture: { el: Element; ids: number[]; pending: boolean } | null = null;
   /** The host's (or the browser's) until every finger lifts. */
   private over = false;
+  /** A gesture ended with fingers left: they, and any that touch, do
+   * nothing until every finger lifts. */
+  private spent = false;
   private fling = 0;
   private readonly off: (() => void)[] = [];
 
@@ -151,6 +154,10 @@ export class Fingers {
       const others = [...this.fingers.values()];
       const f: Finger = { id: t.identifier, slot: this.slot(), alone: !others.length, mode: "wait", begin, x0: x, y0: y, x, y, at, g0: at, t: e.timeStamp, t0: e.timeStamp, vx: 0, vy: 0 };
       this.fingers.set(f.id, f);
+      if (this.spent) {
+        f.mode = "idle";
+        continue;
+      }
       if (f.alone) continue;
       if (!this.multi()) {
         this.host.dragCancel();
@@ -160,15 +167,18 @@ export class Fingers {
       }
       const g = this.gesture;
       if (g && !g.pending) {
-        g.ids.push(f.id);
+        // A finger outside the element does nothing until it lifts.
         f.mode = "idle";
-        this.host.gestureMove(this.points(), e);
+        if (t.target instanceof Node && g.el.contains(t.target)) {
+          g.ids.push(f.id);
+          this.host.gestureMove(this.points(), e);
+        }
         continue;
       }
       const first = others[0]!;
       const el = !g && others.length === 1 && first.mode !== "taken" ? this.host.gestureFor(first.begin, begin) : null;
       if (el) {
-        if (first.mode === "pan") first.mode = "idle";
+        // The first goes on as it was until the gesture starts.
         first.g0 = first.at;
         this.gesture = { el, ids: [first.id, f.id], pending: true };
         continue;
@@ -203,14 +213,17 @@ export class Fingers {
           continue;
         }
         if (Math.hypot(f.at.x - f.g0.x, f.at.y - f.g0.y) >= DRAG_SLOP) {
+          // It takes over: a drag ends cut, a pan stops with no momentum.
           for (const id of g.ids) {
             const o = this.fingers.get(id)!;
             if (o.mode === "drag") this.host.dragCancel(o.slot);
             o.mode = "idle";
           }
           g.pending = false;
-          this.host.gestureStart(g.el, this.points(), e);
+          this.host.gestureStart(g.el, g.ids.map((id) => this.fingers.get(id)!.g0), e);
+          moved = true;
         } else if (f.mode === "drag") this.host.dragMove(f.slot, f.at, e);
+        else if (f.mode === "pan") this.pan(f, t, e);
         continue;
       }
       switch (f.mode) {
@@ -228,17 +241,20 @@ export class Fingers {
         case "wait": {
           const [x, y] = this.host.toPage(t.clientX, t.clientY);
           if (Math.hypot(x - f.x0, y - f.y0) < DRAG_SLOP) break;
-          if (f.alone && this.fingers.size === 1) {
+          // A first finger is decided as one while no other drags: it may
+          // pan, and then every other finger is the host's, as the pan is.
+          if (f.alone && ![...this.fingers.values()].some((o) => o.mode === "drag")) {
             const claimed = this.host.claim(f.x0 - x, f.y0 - y, e, f.begin, f.slot, f.at);
-            if (!claimed) {
-              this.fingers.delete(f.id);
-              this.over = true; // the browser's
-              return;
-            }
             if (claimed === "drag") {
               f.mode = "drag";
               if (e.cancelable) e.preventDefault();
               break;
+            }
+            if (!claimed || this.fingers.size > 1) {
+              if (this.fingers.size > 1 && e.cancelable) e.preventDefault();
+              this.fingers.clear();
+              this.over = true; // the browser's, or the host's with every finger
+              return;
             }
             f.mode = "pan";
             this.pan(f, t, e);
@@ -282,19 +298,18 @@ export class Fingers {
       const g = this.gesture;
       if (g?.ids.includes(f.id)) {
         if (e.cancelable) e.preventDefault();
-        if (g.pending) {
-          this.gesture = null;
-          if (f.id !== g.ids[0]) {
-            if (f.mode === "wait") this.host.tap(f.slot, f.at, e, f.begin);
-          } else if (f.mode === "drag") this.host.dragEnd(f.slot, f.at, e);
+        // Before it started, each finger lifts as it would have: a quick
+        // second finger is a tap, and the first goes on as it was.
+        if (g.pending) this.gesture = null;
+        else {
+          g.ids = g.ids.filter((id) => id !== f.id);
+          if (g.ids.length < 2) {
+            this.gesture = null;
+            this.host.gestureEnd();
+            this.spent = true;
+          } else this.host.gestureMove(this.points(), e);
           continue;
         }
-        g.ids = g.ids.filter((id) => id !== f.id);
-        if (g.ids.length < 2) {
-          this.gesture = null;
-          this.host.gestureEnd();
-        } else this.host.gestureMove(this.points(), e);
-        continue;
       }
       switch (f.mode) {
         case "drag":
@@ -316,6 +331,7 @@ export class Fingers {
           break;
       }
     }
+    if (!this.fingers.size) this.spent = false;
   }
 
   private cancel() {
@@ -324,6 +340,7 @@ export class Fingers {
     if ([...this.fingers.values()].some((f) => f.mode === "drag")) this.host.dragCancel();
     this.fingers.clear();
     this.over = false;
+    this.spent = false;
   }
 
   private startFling(vx: number, vy: number, x: number, y: number) {

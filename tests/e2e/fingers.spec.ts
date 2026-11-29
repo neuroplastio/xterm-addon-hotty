@@ -171,6 +171,58 @@ test.describe("a 0.10 session's touch", () => {
     expect(got.some(([e, t]) => e === "click" && t === "g")).toBe(true);
   });
 
+  test("a first finger that pans beside an undecided one makes the touch the host's: the other drags nothing", async ({ page }) => {
+    await place(page, `<style>body{margin:0}#d{position:absolute;right:0;top:0;width:120px;bottom:0;touch-action:none}</style><p>plain</p><div id=d data-on=drag></div>`);
+    const d = await box(page, "d");
+    const h = await hand(page);
+    await h.down(1, { x: d.x - 200, y: d.y + 40 });
+    await h.down(2, { x: d.x + 40, y: d.y + 40 });
+    await h.move({ 1: [0, 40] });
+    await h.move({ 2: [30, 30] });
+    await h.up(2);
+    await h.up(1);
+    expect(evs((await take(page)).msgs).filter(([e]) => e !== "pointer")).toEqual([]);
+  });
+
+  test("a gesture is the nearest element with gesture: one without an id makes none, and each finger is its own", async ({ page }) => {
+    await place(page, `<style>body{margin:0}#o{position:absolute;inset:0;touch-action:none}#i{position:absolute;inset:20px}</style><div id=o data-on=gesture><div data-on="gesture"><div id=i data-on=drag></div></div></div>`, "18");
+    const r = await box(page, "i");
+    const h = await hand(page);
+    await h.down(1, { x: r.x + 60, y: r.y + 100 });
+    await h.down(2, { x: r.x + 200, y: r.y + 100 });
+    await h.move({ 1: [-30, 0], 2: [30, 0] });
+    await h.up(2);
+    await h.up(1);
+    const got = evs((await take(page)).msgs).map(([e]) => e);
+    expect(got.some((e) => e.startsWith("gesture"))).toBe(false);
+    expect(got.filter((e) => e === "dragstart")).toHaveLength(2);
+  });
+
+  test("a third finger outside the element joins no gesture; after a gesture, the finger left and new ones do nothing until every finger lifts", async ({ page }) => {
+    await place(page, `<style>body{margin:0}#g{position:absolute;left:0;top:0;width:300px;bottom:0;touch-action:none}#o{position:absolute;left:320px;right:0;top:0;bottom:0;touch-action:none}</style><div id=g data-on=gesture></div><div id=o data-on=drag></div>`, "18");
+    const g = await box(page, "g");
+    const o = await box(page, "o");
+    const h = await hand(page);
+    await h.down(1, { x: g.x + 60, y: g.y + 100 });
+    await h.down(2, { x: g.x + 200, y: g.y + 100 });
+    await h.move({ 1: [-20, 0], 2: [20, 0] });
+    await h.down(3, { x: o.x + 40, y: o.y + 40 });
+    await h.move({ 3: [30, 0], 2: [10, 0] });
+    await page.waitForTimeout(50);
+    const during = evs((await take(page)).msgs).filter(([e]) => e !== "pointer");
+    expect(during.map(([e]) => e)).not.toContain("dragstart");
+    expect(during.filter(([e]) => e.startsWith("gesture")).every(([, , d]) => (d as { fingers: number }).fingers === 2)).toBe(true);
+    await h.up(3);
+    await h.up(2);
+    expect(evs((await take(page)).msgs).map(([e]) => e)).toEqual(["gestureend"]);
+    // One finger left: a new second one on the element makes no gesture.
+    await h.down(4, { x: g.x + 200, y: g.y + 100 });
+    await h.move({ 1: [-20, 0], 4: [20, 0] });
+    await h.up(4);
+    await h.up(1);
+    expect(evs((await take(page)).msgs).filter(([e]) => e !== "pointer")).toEqual([]);
+  });
+
   test("the pointer event says the kind when it changes, before what the input sends, and clicks carry it", async ({ page }) => {
     await place(page, `<button id=b style="width:200px;height:60px">b</button>`, "4");
     const b = await box(page, "b");
@@ -216,6 +268,33 @@ test.describe("a 0.10 session's wheel", () => {
     await page.waitForTimeout(100);
     const zoom = evs((await take(page)).msgs).filter(([e]) => e === "wheel");
     expect(zoom.map(([, , d]) => (d as { mods: number }).mods)).toEqual([4]);
+  });
+
+  test("a wheel gesture keeps its element: one begun elsewhere does not become its, and one without an id is taken and reports nothing", async ({ page }) => {
+    await place(page, `<style>body{margin:0}div{position:absolute;top:0;bottom:0;width:100px}#w{left:0}#n{left:120px}</style><div id=w data-on="wheel"></div><div data-on=wheel id=n2 style="left:240px"><i></i></div><div style="left:360px" data-on=wheel></div><p style="position:absolute;left:480px">plain</p>`);
+    const w = await box(page, "w");
+    // Begun over plain text, then over #w: not #w's.
+    await page.mouse.move(w.x + 500, w.y + 20);
+    await page.mouse.wheel(0, 10);
+    await page.mouse.move(w.x + 50, w.y + 20);
+    await page.mouse.wheel(0, 10);
+    await page.waitForTimeout(250);
+    expect(evs((await take(page)).msgs).filter(([e]) => e === "wheel")).toEqual([]);
+    // Begun over #w, then on past it: #w's to the end.
+    await page.mouse.wheel(0, 10);
+    await page.mouse.move(w.x + 250, w.y + 20);
+    await page.mouse.wheel(0, 10);
+    await page.waitForTimeout(250);
+    const got = evs((await take(page)).msgs).filter(([e]) => e === "wheel");
+    expect(new Set(got.map(([, t]) => t))).toEqual(new Set(["w"]));
+    expect(got.reduce((a, [, , d]) => a + (d as { dy: { value: number } }).dy.value, 0)).toBe(20);
+    // An element with wheel and no id: nothing scrolls, nothing is heard.
+    await page.mouse.move(w.x + 400, w.y + 20);
+    await page.mouse.wheel(0, 10);
+    await page.waitForTimeout(250);
+    const { msgs, raw } = await take(page);
+    expect(evs(msgs).filter(([e]) => e === "wheel")).toEqual([]);
+    expect(raw).toBe("");
   });
 
   test("a wheel says whether it scrolls by pixels, as a touchpad does, or by a wheel's notches", async ({ page }) => {

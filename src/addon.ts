@@ -320,7 +320,7 @@ export class HottyAddon implements ITerminalAddon {
   private focusAfter = false;
   /** The wheel gesture under way: the surface its last wheel was over ("" for
    * the cells), where it goes, and when that wheel came. */
-  private gesture: { surface: string; routes: Partial<Record<"x" | "y", Route>>; at: number } | null = null;
+  private gesture: { surface: string; routes: Partial<Record<"x" | "y", Route>>; at: number; taken?: boolean } | null = null;
   /** How keys are read (SPEC §10.4): `mod` is `super` on a Mac, `ctrl` elsewhere. */
   private readonly keys: KeySettings;
   /** The edit commands the program takes on each screen (SPEC §10.6). */
@@ -1040,6 +1040,17 @@ export class HottyAddon implements ITerminalAddon {
         routes[axis] = route;
         this.gesture = { surface, routes, at: now };
         return route;
+      },
+      wheelTaken: (surface, decide) => {
+        const now = performance.now();
+        const g = this.gesture;
+        if (g !== null && now - g.at < GESTURE_MS) {
+          g.at = now;
+          return g.surface === surface && g.taken === true;
+        }
+        const taken = decide();
+        this.gesture = { surface, routes: {}, at: now, taken };
+        return taken;
       },
       // A hyperlink (SPEC §9) goes where xterm.js sends an OSC 8 one: the
       // terminal's linkHandler, or its confirm-then-open default, and only

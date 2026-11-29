@@ -130,6 +130,11 @@ export interface SurfaceHost {
    *  a gesture's first wheel), as a browser latches scrolling to what it
    *  began on. A gesture begun over the cells stays the terminal's. */
   wheelGesture(surface: string, axis: Axis, decide: () => Route): Route;
+  /** Whether this wheel is an element's (SPEC §9.9): `decide`, for a
+   *  gesture's first wheel, says whether one under the pointer takes it;
+   *  the rest of the gesture keeps the answer, and one begun on another
+   *  surface or the cells is no element's. */
+  wheelTaken(surface: string, decide: () => boolean): boolean;
   stopEdgeScroll(): boolean;
   /** Scrolls the page by dx, dy pixels, where the page scrolls: for a
    *  gesture the browser would give an element of the document instead. */
@@ -418,6 +423,8 @@ export class Surface {
   private via = "";
   /** The wheel an element with `wheel` takes: its pixels summed
    * since the last `wheel` sent, and the frame that sends them. */
+  /** The element the wheel gesture under way is for (`wheelFor`). */
+  private wheelEl: Element | null = null;
   private wheelIn: { el: Element; id: string; dx: number; dy: number; mods: number | undefined; precise: boolean; x: number; y: number; raf: number } | null = null;
   /** Whether the wheel gesture under way is a touchpad's (or another
    * device's that scrolls by pixels), and when its last event came. */
@@ -2342,14 +2349,13 @@ export class Surface {
 
   // --- Gestures (SPEC §9) ------------------------------------------------
 
-  /** The element two fingers make a gesture on: the nearest with `gesture`
-   * in its `data-on` and an id, from where the first touched outward, if the
-   * second touched inside it too. */
+  /** The element two fingers make a gesture on (SPEC §9.8): the nearest
+   * with `gesture` in its `data-on`, from where the first touched outward,
+   * if it has an id and the second touched inside it too. */
   private gestureFor(a: TouchBegin, b: TouchBegin): Element | null {
     if (this.detachedState || a.altKey) return null;
-    let n = a.target && isElement(a.target) ? a.target : null;
-    for (; n; n = n.parentElement) if (listens(n, "gesture") && n.getAttribute("id")) break;
-    if (!n || !b.target || !isElement(b.target) || !n.contains(b.target)) return null;
+    const n = nearestWith(a.target, "gesture");
+    if (!n?.getAttribute("id") || !b.target || !isElement(b.target) || !n.contains(b.target)) return null;
     return n;
   }
 
@@ -3167,21 +3173,25 @@ export class Surface {
   }
 
   /**
-   * A wheel over an element with `wheel` in its `data-on` and an id
-   * is the program's: nothing scrolls, Ctrl and the wheel (a touchpad's
-   * pinch) included, and the program hears `wheel` with the pixels it
-   * would have scrolled, summed and sent at most once a frame, with the
-   * pointer's cell and step, and whether the device scrolls by pixels
-   * (`precise`: a touchpad) or by a wheel's notches.
+   * A wheel over an element with `wheel` in its `data-on` (SPEC §9.9), the
+   * nearest from the one under the pointer, is the program's: nothing
+   * scrolls, Ctrl and the wheel (a touchpad's pinch) included. A gesture
+   * that began over it stays its own, and one that began elsewhere does
+   * not become its. Where it has an id, the program hears `wheel` with the
+   * pixels it would have scrolled, summed and sent at most once a frame,
+   * with the pointer's cell and step, and whether the device scrolls by
+   * pixels (`precise`: a touchpad) or by a wheel's notches.
    */
   private wheelFor(e: WheelEvent): boolean {
     if (this.host.legacySession() || this.detachedState) return false;
-    let el = e.target && isElement(e.target) ? e.target : null;
-    for (; el; el = el.parentElement) if (listens(el, "wheel") && el.getAttribute("id")) break;
-    if (!el) return false;
+    if (!this.host.wheelTaken(this.name, () => (this.wheelEl = nearestWith(e.target, "wheel")) !== null)) return false;
     e.preventDefault();
-    const unit = e.deltaMode === WheelEvent.DOM_DELTA_PIXEL ? 1 : e.deltaMode === WheelEvent.DOM_DELTA_LINE ? this.cellH : el.getBoundingClientRect().height;
-    const id = el.getAttribute("id")!;
+    const el = this.wheelEl;
+    const id = el?.isConnected ? el.getAttribute("id") : null;
+    if (!el || !id) return true;
+    const box = e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? el.getBoundingClientRect() : null;
+    const ux = box ? box.width : e.deltaMode === WheelEvent.DOM_DELTA_LINE ? this.cellW : 1;
+    const uy = box ? box.height : e.deltaMode === WheelEvent.DOM_DELTA_LINE ? this.cellH : 1;
     // A gesture keeps the kind its first event had: a touchpad's fling can
     // end in deltas that look like a wheel's.
     const now = e.timeStamp;
@@ -3197,8 +3207,8 @@ export class Surface {
       w = { el, id, dx: 0, dy: 0, mods: modsOf(e), precise: kind, x: 0, y: 0, raf: 0 };
       this.wheelIn = w;
     }
-    w.dx += e.deltaX * unit;
-    w.dy += e.deltaY * unit;
+    w.dx += e.deltaX * ux;
+    w.dy += e.deltaY * uy;
     w.x = e.clientX;
     w.y = e.clientY;
     const win = this.frame.contentWindow;
@@ -4015,6 +4025,12 @@ function precise(e: WheelEvent): boolean {
   const legacy = (e as WheelEvent & { wheelDeltaY?: number }).wheelDeltaY;
   if (typeof legacy === "number" && legacy !== 0) return legacy % 120 !== 0;
   return Math.abs(e.deltaY) < 50;
+}
+
+/** The nearest element from `target` outward whose `data-on` lists `what`. */
+function nearestWith(target: EventTarget | null, what: string): Element | null {
+  for (let n = target && isElement(target) ? target : null; n; n = n.parentElement) if (listens(n, what)) return n;
+  return null;
 }
 
 /** Whether `el`'s `data-on` lists `what`. */
