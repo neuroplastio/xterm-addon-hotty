@@ -2192,7 +2192,7 @@ export class Surface {
   private claimTouch(dx: number, dy: number, e: TouchEvent, begin: TouchBegin, finger: number, at: Point): boolean | "drag" {
     const el = begin.target && isElement(begin.target) ? begin.target : null;
     const pans = this.allowedPans(el);
-    if (panBlocked(pans, dx, dy) && this.touchDragStart(e, begin, finger, at)) return "drag";
+    if (this.blocks(pans, dx, dy) && this.touchDragStart(e, begin, finger, at)) return "drag";
     this.touchTarget = el;
     this.touchRoutes = {};
     // A page that scrolls can keep the browser's native pan and momentum.
@@ -2204,7 +2204,14 @@ export class Surface {
    * it never pans. */
   private claimTouchDrag(dx: number, dy: number, e: TouchEvent, begin: TouchBegin, finger: number, at: Point): boolean {
     const el = begin.target && isElement(begin.target) ? begin.target : null;
-    return panBlocked(this.allowedPans(el), dx, dy) && this.touchDragStart(e, begin, finger, at);
+    return this.blocks(this.allowedPans(el), dx, dy) && this.touchDragStart(e, begin, finger, at);
+  }
+
+  /** Whether a first move of dx, dy goes no way the touch-action pans: a
+   * tie pans, but in a session of the 0.10 draft only where a pan is
+   * allowed at all, so a touch-action that allows none drags every way. */
+  private blocks(pans: { x: boolean; y: boolean }, dx: number, dy: number): boolean {
+    return panBlocked(pans, dx, dy) || (this.host.v010() && !pans.x && !pans.y);
   }
 
   /** Whether the touch-action that counts at `target` allows every pan. */

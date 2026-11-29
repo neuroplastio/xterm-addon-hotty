@@ -90,6 +90,18 @@ test.describe("0.10 touch", () => {
     expect(new Set(f1.map(([, , d]) => d.x)).size).toBe(1);
   });
 
+  test("under touch-action none, a first move that goes as far across as down drags", async ({ page }) => {
+    await place(page, FIELD);
+    const r = await box(page, "f");
+    const h = await hand(page);
+    await h.down(1, { x: r.x + 40, y: r.y + 20 });
+    await h.move({ 1: [60, 60] });
+    await h.up(1);
+    const got = evs((await take(page)).msgs).map(([e]) => e);
+    expect(got).toContain("dragstart");
+    expect(got.at(-1)).toBe("dragend");
+  });
+
   test("a tap beside a drag is a click of what it touched, and the drag goes on", async ({ page }) => {
     await place(page, FIELD);
     const r = await box(page, "f");
