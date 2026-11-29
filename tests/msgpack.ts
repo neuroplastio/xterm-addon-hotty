@@ -196,7 +196,7 @@ export const DETAIL: Record<string, Type> = {
   pointer: { pointer: "str" },
   drag: DRAG,
   dragend: { ...DRAG, cut: "bool" },
-  wheel: { dx: "float", dy: "float", c: "int", r: "int", x: "int", y: "int", mods: "int", pointer: "str" },
+  wheel: { dx: "float", dy: "float", c: "int", r: "int", x: "int", y: "int", mods: "int", pointer: "str", precise: "bool" },
   fit: { r: "int" },
   hover: { c: "int", r: "int", out: "bool" },
   view: { in: { "*": AREA }, end: "bool" },

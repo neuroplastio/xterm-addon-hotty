@@ -419,7 +419,10 @@ export class Surface {
   private via = "";
   /** The wheel an element with `wheel` takes (0.10): its pixels summed
    * since the last `wheel` sent, and the frame that sends them. */
-  private wheelIn: { el: Element; id: string; dx: number; dy: number; mods: number | undefined; x: number; y: number; raf: number } | null = null;
+  private wheelIn: { el: Element; id: string; dx: number; dy: number; mods: number | undefined; precise: boolean; x: number; y: number; raf: number } | null = null;
+  /** Whether the wheel gesture under way is a touchpad's (or another
+   * device's that scrolls by pixels), and when its last event came. */
+  private wheelKind = { precise: false, at: -Infinity };
   /** A touch that may become a long press on an element that takes it
    * (SPEC §9.1): where and when it began, and the timer that makes it one.
    * `done` once it has: the touch is the surface's to its lift. */
@@ -3231,7 +3234,8 @@ export class Surface {
    * is the program's: nothing scrolls, Ctrl and the wheel (a touchpad's
    * pinch) included, and the program hears `wheel` with the pixels it
    * would have scrolled, summed and sent at most once a frame, with the
-   * pointer's cell and step.
+   * pointer's cell and step, and whether the device scrolls by pixels
+   * (`precise`: a touchpad) or by a wheel's notches.
    */
   private wheelFor(e: WheelEvent): boolean {
     if (!this.host.v010() || this.detachedState) return false;
@@ -3241,13 +3245,19 @@ export class Surface {
     e.preventDefault();
     const unit = e.deltaMode === WheelEvent.DOM_DELTA_PIXEL ? 1 : e.deltaMode === WheelEvent.DOM_DELTA_LINE ? this.cellH : el.getBoundingClientRect().height;
     const id = el.getAttribute("id")!;
+    // A gesture keeps the kind its first event had: a touchpad's fling can
+    // end in deltas that look like a wheel's.
+    const now = e.timeStamp;
+    if (now - this.wheelKind.at > WHEEL_GESTURE_MS) this.wheelKind.precise = precise(e);
+    this.wheelKind.at = now;
+    const kind = this.wheelKind.precise;
     let w = this.wheelIn;
-    if (w && (w.el !== el || w.mods !== modsOf(e))) {
+    if (w && (w.el !== el || w.mods !== modsOf(e) || w.precise !== kind)) {
       this.sendWheel();
       w = null;
     }
     if (!w) {
-      w = { el, id, dx: 0, dy: 0, mods: modsOf(e), x: 0, y: 0, raf: 0 };
+      w = { el, id, dx: 0, dy: 0, mods: modsOf(e), precise: kind, x: 0, y: 0, raf: 0 };
       this.wheelIn = w;
     }
     w.dx += e.deltaX * unit;
@@ -3274,7 +3284,7 @@ export class Surface {
       if (s.y) at.y = stepAt(w.y - box.top, box.height, s.y);
     }
     this.via = "mouse";
-    this.emit("wheel", w.id, { dx: float(Math.round(w.dx * 100) / 100), dy: float(Math.round(w.dy * 100) / 100), ...at, mods: w.mods });
+    this.emit("wheel", w.id, { dx: float(Math.round(w.dx * 100) / 100), dy: float(Math.round(w.dy * 100) / 100), ...at, mods: w.mods, precise: w.precise });
   }
 
   /** Whether a wheel or a touch at target would scroll an element of the
@@ -4052,6 +4062,24 @@ export function buttonMask(button: number): number {
 /** The events whose detail says the kind of pointer that made them
  * (0.10). */
 const POINTER_KINDS = new Set(["click", "press", "contextmenu", "dragstart", "gesturestart", "wheel"]);
+
+/** Wheel events further apart than this, in milliseconds, are two gestures. */
+const WHEEL_GESTURE_MS = 150;
+
+/**
+ * Whether a wheel event comes from a device that scrolls by pixels, a
+ * touchpad, rather than a wheel's notches. A browser does not say, so this
+ * guesses as pages do: lines or pages are a wheel's; a move across, or a
+ * legacy `wheelDeltaY` that is no multiple of a notch's 120, a touchpad's;
+ * and without `wheelDeltaY` (Firefox in pixels), a delta under a notch's.
+ */
+function precise(e: WheelEvent): boolean {
+  if (e.deltaMode !== WheelEvent.DOM_DELTA_PIXEL) return false;
+  if (e.deltaX !== 0) return true;
+  const legacy = (e as WheelEvent & { wheelDeltaY?: number }).wheelDeltaY;
+  if (typeof legacy === "number" && legacy !== 0) return legacy % 120 !== 0;
+  return Math.abs(e.deltaY) < 50;
+}
 
 function listens(el: Element, what: string): boolean {
   return (el.getAttribute("data-on") ?? "").split(/\s+/).includes(what);

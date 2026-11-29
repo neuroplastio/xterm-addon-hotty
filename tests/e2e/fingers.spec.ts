@@ -216,6 +216,20 @@ test.describe("0.10 wheel", () => {
     const zoom = evs((await take(page)).msgs).filter(([e]) => e === "wheel");
     expect(zoom.map(([, , d]) => (d as { mods: number }).mods)).toEqual([4]);
   });
+
+  test("a wheel says whether it scrolls by pixels, as a touchpad does, or by a wheel's notches", async ({ page }) => {
+    await place(page, `<style>body{margin:0}#w{position:absolute;inset:0}</style><div id=w data-on="wheel"></div>`);
+    const r = await box(page, "w");
+    await page.mouse.move(r.x + 50, r.y + 20);
+    const kinds: boolean[] = [];
+    for (const [dx, dy] of [[3, 7], [0, 120], [0, -240]]) {
+      await page.mouse.wheel(dx, dy);
+      await page.waitForTimeout(250);
+      const got = evs((await take(page)).msgs).filter(([e]) => e === "wheel");
+      kinds.push(...got.map(([, , d]) => (d as { precise: boolean }).precise));
+    }
+    expect(kinds).toEqual([true, false, false]);
+  });
 });
 
 test("without v010, a session hears no pointer and no finger", async ({ page }) => {
