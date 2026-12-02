@@ -1,8 +1,7 @@
 // A 0.10 session's touch (SPEC §9, §9.1): a drag per finger, a tap beside
 // a drag, gestures on an element with `gesture`, the kind of pointer on
 // events, the terminal's `pointer` event, and the wheel an element takes.
-// A 0.9 session hears none of it. Several fingers come from CDP, so
-// Chromium only.
+// Several fingers come from CDP, so Chromium only.
 
 import { expect, test, type Page } from "@playwright/test";
 import { open, sansArea, send, surface, take } from "./helpers.ts";
@@ -45,8 +44,8 @@ async function hand(page: Page) {
   };
 }
 
-async function place(page: Page, html: string, rows = "8", v = "0.10") {
-  await send(page, { a: "q", n: "0", v });
+async function place(page: Page, html: string, rows = "8") {
+  await send(page, { a: "q", n: "0", v: "0.10,0.11" });
   await send(page, { a: "doc", s: "x", q: "2" }, html);
   await send(page, { a: "place", s: "x", c: "40", r: rows, q: "2" });
   await take(page);
@@ -309,81 +308,5 @@ test.describe("a 0.10 session's wheel", () => {
       kinds.push(...got.map(([, , d]) => (d as { precise: boolean }).precise));
     }
     expect(kinds).toEqual([true, false, false]);
-  });
-});
-
-// A 0.9 session is as 0.9 had it (HOST.md §5): none of the above leaks.
-test.describe("a 0.9 session", () => {
-  test.use({ hasTouch: true });
-  test.beforeEach(async ({ page }) => {
-    await open(page, "?pty=0");
-  });
-
-  test("hears no pointer event and no pointer on a click, from a mouse or a touch", async ({ page }) => {
-    await place(page, `<button id=b style="width:200px;height:60px">b</button>`, "4", "0.9");
-    const b = await box(page, "b");
-    await page.mouse.click(b.x + 20, b.y + 20);
-    await page.touchscreen.tap(b.x + 30, b.y + 20);
-    // Over the cells too: a press there is no `pointer` event.
-    const screen = (await page.locator(".xterm-screen").boundingBox())!;
-    await page.mouse.click(screen.x + screen.width - 20, screen.y + screen.height - 20);
-    await page.touchscreen.tap(screen.x + screen.width - 20, screen.y + screen.height - 20);
-    const got = (await take(page)).msgs.filter((m) => m.get("a") === "ev" && m.get("e") !== "focus" && m.get("e") !== "blur").map((m) => [m.get("e"), (m.body as { pointer?: string } | null)?.pointer]);
-    expect(got).toEqual([["click", undefined], ["click", undefined]]);
-  });
-
-  test("a drag has no finger and no pointer, a second finger ends it with no cut, and nothing more is heard", async ({ page, browserName }) => {
-    test.skip(browserName !== "chromium", "several fingers come from CDP");
-    await place(page, FIELD, "8", "0.9");
-    const r = await box(page, "f");
-    const h = await hand(page);
-    await h.down(1, { x: r.x + 40, y: r.y + 40 });
-    await h.move({ 1: [30, 0] });
-    await h.down(2, { x: r.x + 200, y: r.y + 40 });
-    await h.move({ 1: [20, 0], 2: [0, 30] });
-    await h.up(2);
-    await h.up(1);
-    const got = evs((await take(page)).msgs);
-    expect(got.map(([e]) => e).filter((e) => e !== "drag")).toEqual(["dragstart", "dragend"]);
-    for (const [, , d] of got) {
-      expect(d).not.toHaveProperty("finger");
-      expect(d).not.toHaveProperty("pointer");
-      expect(d).not.toHaveProperty("cut");
-    }
-    expect(got.at(-1)![1]).toBe("");
-  });
-
-  test("under touch-action none, a tie pans as 0.9 has it: no drag", async ({ page, browserName }) => {
-    test.skip(browserName !== "chromium", "several fingers come from CDP");
-    await place(page, FIELD, "8", "0.9");
-    const r = await box(page, "f");
-    const h = await hand(page);
-    await h.down(1, { x: r.x + 40, y: r.y + 20 });
-    await h.move({ 1: [60, 60] });
-    await h.up(1);
-    expect(evs((await take(page)).msgs).map(([e]) => e)).not.toContain("dragstart");
-  });
-
-  test("two fingers on an element with gesture make no gesture", async ({ page, browserName }) => {
-    test.skip(browserName !== "chromium", "several fingers come from CDP");
-    await place(page, FIELD.replace(`data-on="drag"`, `data-on="drag gesture"`), "18", "0.9");
-    const r = await box(page, "f");
-    const h = await hand(page);
-    await h.down(1, { x: r.x + 100, y: r.y + 150 });
-    await h.down(2, { x: r.x + 200, y: r.y + 150 });
-    await h.move({ 1: [-40, 0], 2: [40, 0] });
-    await h.up(2);
-    await h.up(1);
-    await page.waitForTimeout(50);
-    expect(evs((await take(page)).msgs).filter(([e]) => e.startsWith("gesture"))).toEqual([]);
-  });
-
-  test("a wheel over an element with wheel is no event: the terminal's, as 0.9 has it", async ({ page }) => {
-    await place(page, `<style>body{margin:0}#w{position:absolute;inset:0}</style><div id=w data-on="wheel"></div>`, "8", "0.9");
-    const r = await box(page, "w");
-    await page.mouse.move(r.x + 50, r.y + 20);
-    await page.mouse.wheel(0, 120);
-    await page.waitForTimeout(100);
-    expect(evs((await take(page)).msgs).filter(([e]) => e === "wheel")).toEqual([]);
   });
 });

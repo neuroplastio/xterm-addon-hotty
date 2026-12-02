@@ -16,20 +16,20 @@ The package is an ES module with its TypeScript declarations, for xterm.js
 released by its hash (`#<commit>`): npm builds it as it installs it
 (`prepare`).
 
-It implements hotty 0.10 and speaks 0.9 as well (SPEC §15, HOST.md §5).
-A query lists the program's versions (`a=q:n=1:v=0.9,0.10`, SPEC §4), and
+It implements hotty 0.11 and speaks 0.10 as well (SPEC §15, HOST.md §5).
+A query lists the program's versions (`a=q:n=1:v=0.10,0.11`, SPEC §4), and
 gets the highest shared version's capabilities (`v`, `cellcss`, `scale`,
 `scheme`, `mod`, `features`, `limits`, `net`, `edit`, `host`, `version`).
-A query sharing neither gets `EVERSION`, with detail `0.9,0.10`, so the
+A query sharing neither gets `EVERSION`, with detail `0.10,0.11`, so the
 program falls back to text. The session speaks the version last answered
-until RIS ends it. A 0.9 session has 0.9's touch: one finger at a time, no
-gestures, no `wheel` for an element, no `pointer` kind on events and no
-`pointer` event, no `finger` or `cut` in a drag's events, and a first move
-as far across as down pans under any `touch-action` (HOST.md §5).
+until RIS ends it. A 0.10 session paces nothing: `pace` and `ack` are
+ignored and `a=ready` is `EINVAL`. It reads no `path` or `move` in
+`data-on`, its clicks, presses, auxclicks and context menus carry no
+steps, and its commands no `times` (HOST.md §5).
 A query (`a=q` or `a=hit`) is always answered unless `q` says otherwise;
 other commands are quiet unless they carry `n` or `q=0`.
 
-0.10.x speaks hotty 0.10 and 0.9; the patch number is this repository's own.
+0.11.x speaks hotty 0.11 and 0.10; the patch number is this repository's own.
 
 ```ts
 import { Terminal } from "@xterm/xterm";
@@ -284,6 +284,40 @@ runs programs for whoever connects.
   when the drag starts; once the element has left the document, the step
   stays as it last was, as it does in a `dragend` that ends a drag early.
   The capabilities report `steps: true`.
+
+  With `path` in its `data-on` too (hotty 0.11, SPEC §9.1), each `drag`
+  and the `dragend` carry `pts`, every point since the event before as
+  `[x, y, ms]`: the steps (0 on an axis without), and the whole
+  milliseconds since the press on the browser's event clock
+  (`timeStamp`). A mouse's or a pen's move gives each point the browser
+  coalesced into it (`getCoalescedEvents`), a finger's each `touchmove`.
+  A release where the pointer moved since the last point adds it, so the
+  last point is the event's `x` and `y`. A pen's points carry `pressure`,
+  one float each.
+- **Steps on clicks** (hotty 0.11, SPEC §9). A pointer's `click`, `press`,
+  `auxclick` and `contextmenu` on an element with `data-steps` carry `x`
+  and `y`, the pointer's step in it, measured as a drag's are: a press's
+  and a context menu's where the button went down, a click's and an
+  auxclick's where it came up. The keyboard's carry none.
+- **Hover** (SPEC §9.4, `v=1` on `a=place`; `features` lists `hover`).
+  On each move of a mouse or a pen with no button held, the window that
+  takes the pointer (as for `passthrough`, below) hears `hover` when the
+  nearest element with an id under it differs from what the program last
+  heard, and the window it left hears `out` first. It loses the pointer to
+  the cells, another window, a part that lets it through, the page outside
+  the terminal, or a press with Alt. From a press on a surface to its
+  release no window hears any; after the release's own events, the
+  window pressed reports where the pointer is. `v` holds across
+  placements until `v=0`, and turned on starts from out; a hidden or
+  detached surface sends none and goes on from what the program heard.
+- **Move** (hotty 0.11, SPEC §9.4). Over an element with `move` in its
+  `data-on` and an id, or one inside it, with no button held, each move
+  of a mouse or a pen sends `move` with the cell, the keys held, the kind
+  of pointer and, with `data-steps`, the step. A modifier key down or up
+  sends it again with the new keys. Leaving the element (onto another, the
+  cells, another window or out of the terminal), or a press, sends `move`
+  with `out`. It needs no `v`. The browser sends at most one `pointermove`
+  a frame, and so one `move`.
 - **Gestures** (hotty 0.10, SPEC §9). Two fingers that touch inside an
   element with `gesture` in its `data-on` and an id, once one moves past
   the slop, are a gesture: `gesturestart`, `gesture` at most once a frame,
@@ -509,7 +543,27 @@ runs programs for whoever connects.
   cells' selection is copied (`copyKeys`). A paste brings the text of the
   browser's own paste where the key makes one, as on the cells; from a
   surface it reads `navigator.clipboard`, and keys typed while that reads
-  can reach the program first.
+  can reach the program first. With `pace=1` on `a=edit` (hotty 0.11), the
+  terminal's stream is paced as a surface is (below): a held key's
+  repeats (`keydown` with `repeat`) are held while a round is out and
+  merged into one `command` with `times`; any other press goes at once.
+- **Pacing** (hotty 0.11, SPEC §9.10, `pace=1` on `a=place`). A paced
+  surface counts the events it sends from the `a=doc` that creates it;
+  the terminal's stream counts from each query's reply. The program
+  answers with `ack`, on `a=ready` or on any command, and the addon
+  pairs each answer with the round it sent, as HOST.md §6 estimates the
+  window: from the last 32 round trips and the program's last 8 paces, at
+  most 16 rounds out, and one a frame once another is out. While the
+  window is full, a drag, `move`, `wheel`, gesture, `hover`, `caret`,
+  view, `fit` or `input` is held and merged into the newest held event of
+  its kind, element and keys (a drag's points concatenated, a wheel's
+  deltas summed, a caret folded into a held input's `sel`); a `hover` or
+  a `move` with `out` is never held. Anything else the addon sends, its
+  replies and the terminal's keys, pastes and mouse reports included,
+  sends what is held first. Frames are the browser's
+  (`requestAnimationFrame`). `pace=0` sends what is held at once. The
+  `paceWindow` option keeps the window at that many rounds, as a test
+  needs (SPEC §16; the demo's `?pace-window=1`).
 - **Nothing in a surface scrolls unless its document asks** (SPEC §5.3, §9):
   - It shows no scrollbars, and pans nothing on a touch
     (`touch-action: none`). Any scroll offset the browser sets goes back to
@@ -724,11 +778,6 @@ img-src 'self' data: blob:; font-src 'self' data: blob:; media-src 'self' data: 
     surface);
   - following content that scrolls on the alternate screen;
   - the embedder's web fonts inside surfaces (system fonts work);
-  - `hover` (§9.4, `v=1` on `a=place`): `features` does not list it, so a
-    program never asks, and the vectors that require it are skipped. The
-    frame would report the nearest id on `pointerover` with no button
-    down, and out on leaving the frame, an Alt press, or a release
-    outside it.
   - backdrops (§5.2, `b=1` on `a=place`): `features` does not list
     `backdrop`, so the addon ignores `b` and draws the surface above the
     cells, as SPEC §4 says of a host without it, and the vectors that
@@ -751,20 +800,21 @@ Measured 2026-09-29 in headless Chromium 153 (`bench/`):
 
 ## Tests
 
-By default, the vectors come from the hotty checkout at tag `v0.10.0`.
+By default, the vectors come from the hotty checkout at tag `v0.11.0`.
 Set `HOTTY_DIR` explicitly to test the vectors, examples and reference
 client from a specific checkout, including an untagged development
 checkout. `npm run check` runs:
 
 - the typecheck, the build and the declarations (what `npm pack` ships);
-- the unit tests (`node --test`: the wire, keys, the keys any focused
+- the unit tests (`node --test`: the wire, the pacer, keys, the keys any focused
   element gives the program, decoding the reference Python client, the
   msgpack bodies, as the reference client reads them, the tests' reader
   against the SDKs' decode vectors, and the conformance vectors' wire,
   keys, keymap and edit sections);
 - the Playwright tests, against Chromium (and Firefox once installed:
   `npx playwright install firefox`):
-  - the protocol and the conformance vectors. Every body the addon sends
+  - the protocol and the conformance vectors, with a paced surface's
+    window kept at one round (`?pace-window=1`, SPEC §16). Every body the addon sends
     is read as an SDK reads it, so a nil, a key that is not a string or is
     given twice in one map, or an int past 2^53 − 1 anywhere fails the test
     (SDK.md §3.9), and with its fields' types (`tests/msgpack.ts`); the

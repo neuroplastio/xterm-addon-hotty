@@ -8,6 +8,7 @@
 
 import { expect, test, type Page } from "@playwright/test";
 import { delta, open, sansArea, send, surface, take, write } from "./helpers.ts";
+import { Float } from "../../src/msgpack.ts";
 
 const evs = (msgs: Awaited<ReturnType<typeof take>>["msgs"]) =>
   msgs.filter((m) => m.get("a") === "ev").map((m) => [m.get("s"), m.get("e"), m.get("t") ?? "", sansArea(m.body)]);
@@ -322,25 +323,6 @@ test.describe("§9.1: a touch drags where touch-action allows no pan its way", (
     expect(await drags(page, "a", 0, 30)).toBe(true);
   });
 
-  test("in a 0.9 session, a second finger ends the drag with no target, and the surface hears nothing more until every finger lifts", async ({ page, browserName }) => {
-    test.skip(browserName !== "chromium", "touch input comes from CDP");
-    await send(page, { a: "q", v: "0.9", q: "2" });
-    await place(page, "x", ROWS, "4");
-    const f = await finger(page);
-    const r = (await surface(page, "x").locator("#nn").boundingBox())!;
-    await f.down(r.x + 10, r.y + r.height / 2);
-    await f.move(30, 0);
-    expect(evs((await take(page)).msgs).map((e) => [e[1], e[2]])).toEqual([["dragstart", "nn"]]);
-    const other = { x: r.x + 100, y: r.y + r.height / 2 };
-    await f.second(other.x, other.y);
-    const ended = (await take(page)).msgs.filter((m) => m.get("a") === "ev");
-    expect(ended.map((m) => [m.get("e"), m.get("t") ?? ""])).toEqual([["dragend", ""]]);
-    expect((ended[0]!.body as { r: number }).r).toBe(2);
-    await f.both(20, 0, other);
-    await f.up();
-    expect(evs((await take(page)).msgs)).toEqual([]);
-  });
-
   test("steps: a finger that leaves the element it drags moves its step on, clamped, until it lifts", async ({ page, browserName }) => {
     test.skip(browserName !== "chromium", "touch input comes from CDP");
     await place(
@@ -565,4 +547,29 @@ test.describe("§9.2: a press with Alt is the program's", () => {
     await page.keyboard.type("q");
     expect((await take(page)).raw).toBe("q");
   });
+});
+
+test("a pen's precise drag carries its pressure at each point, a float, and points that count the milliseconds from the press", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "a pen comes from CDP");
+  await send(page, { a: "q", v: "0.10,0.11" });
+  await place(page, "x", `<style>body{margin:0}#p{position:absolute;inset:0}</style><div id=p data-on="drag path" data-steps="20 2"></div>`);
+  const r = (await surface(page, "x").locator("#p").boundingBox())!;
+  const cdp = await page.context().newCDPSession(page);
+  const pen = (type: "mouseMoved" | "mousePressed" | "mouseReleased", x: number, force: number) =>
+    cdp.send("Input.dispatchMouseEvent", { type, x: r.x + x, y: r.y + r.height / 8, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1, pointerType: "pen", force });
+  await pen("mouseMoved", 5, 0);
+  await pen("mousePressed", 5, 0.25);
+  await page.waitForTimeout(30);
+  await pen("mouseMoved", r.width / 2, 0.5);
+  await page.waitForTimeout(30);
+  await pen("mouseMoved", r.width * 0.75, 0.75);
+  await pen("mouseReleased", r.width * 0.75, 0);
+  const got = (await take(page)).msgs.filter((m) => m.get("a") === "ev" && (m.get("e") === "drag" || m.get("e") === "dragend"));
+  const pts = got.flatMap((m) => (m.body as { pts: number[][] }).pts);
+  const pressure = got.flatMap((m) => (m.body as { pressure?: Float[] }).pressure ?? []);
+  expect(pts.map(([x, y]) => [x, y])).toEqual([[10, 0], [15, 0]]);
+  expect(pts[0]![2]).toBeGreaterThanOrEqual(20);
+  expect(pts[1]![2]).toBeGreaterThanOrEqual(pts[0]![2]!);
+  for (const p of pressure) expect(p).toBeInstanceOf(Float);
+  expect(pressure.map((p) => p.value)).toEqual([0.5, 0.75]);
 });

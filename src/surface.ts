@@ -70,9 +70,9 @@ export interface Window {
 
 export interface SurfaceHost {
   layer: HTMLElement;
-  /** Whether the session speaks 0.9 (HOST.md §5): one finger at a time,
-   *  and no gesture, wheel, pointer kind or `cut`. */
-  legacySession(): boolean;
+  /** Whether the session speaks 0.11 (HOST.md §5): a 0.10 session reads
+   *  no `path` or `move` in `data-on`, and hears no steps on clicks. */
+  speaks011(): boolean;
   /** The user pressed, touched or scrolled with a kind of pointer: the
    *  terminal tells the program when it changes (SPEC §9). */
   pointerKind(kind: string): void;
@@ -157,8 +157,18 @@ export interface SurfaceHost {
   tracksMouse(): boolean;
   cellPointer(e: PointerEvent, frame: HTMLIFrameElement): boolean;
   /** A mouse's or a pen's pointer moved with no button held, at a point in
-   *  the page: which window takes it there is decided again (SPEC §9.3). */
-  routePointer(pageX: number, pageY: number): void;
+   *  the page: which window takes it there is decided again (SPEC §9.3),
+   *  and that window hears where it is (§9.4). */
+  pointerMove(pageX: number, pageY: number, e: PointerEvent): void;
+  /** A mouse's or a pen's press on the surface: no `hover` or `move` until
+   *  its release (SPEC §9.4); one with Alt takes the pointer from the
+   *  window. */
+  pointerPress(s: Surface, alt: boolean): void;
+  /** The release of every button held, at a point in the page, or a
+   *  cancelled press (no point). */
+  pointerRelease(pageX: number | null, pageY: number | null, e: PointerEvent): void;
+  /** A key down or up, which may change the modifiers held (SPEC §9.4). */
+  modsKey(e: KeyboardEvent): void;
   /** A touch on the surface where it takes no pointer (SPEC §9.3), each of
    *  its events: the cells', as if it had landed on them. */
   touchCells(e: TouchEvent, frame: HTMLIFrameElement): void;
@@ -191,6 +201,21 @@ interface Drag {
    * (its mousedown's `detail`): the click the drag reports where it began
    * carries it (SPEC §9). */
   clicks: number;
+  /** A precise drag's (`path`, SPEC §9.1). */
+  path?: DragPath;
+}
+
+/** A precise drag's points since the event before (SPEC §9.1): each `[x,
+ * y, ms]`, its steps and the whole milliseconds since the press, all on the
+ * platform's clock (event `timeStamp`s), and a pen's pressure at each; the
+ * press's time; and the last point, which a release where it was adds
+ * nothing to. */
+interface DragPath {
+  t0: number;
+  pts: [number, number, number][];
+  pressure: number[] | null;
+  ms: number;
+  last: [number, number] | null;
 }
 
 interface ButtonHold {
@@ -398,6 +423,16 @@ export class Surface {
   /** The program asked for presses (`p=1`, SPEC §5.2): the surface's, held
    * until it sends `p=0`. */
   presses = false;
+  /** `v` (SPEC §5.2, §9.4): the program hears `hover`. */
+  private hoverOn = false;
+  /** The hover the program last heard: the element's id, "" for none with
+   *  one, null for out. */
+  private hoverHeard: string | null = null;
+  /** The element with `move` the pointer is over, which heard it. */
+  private moveIn: Element | null = null;
+  /** Where the last `move` was, in the document, with its pointer's kind
+   *  and the modifiers then: a change of the modifiers sends it again. */
+  private lastMove: { x: number; y: number; pointer: string; mods: number } | null = null;
   /** And for `fit` (`f=1`), held in the same way. */
   fits = false;
   /** A mouse's or a pen's pointerdown came first: the mousedown that
@@ -2015,6 +2050,7 @@ export class Surface {
     const mods = modsOf(e);
     const d: Drag = { pointer: e.pointerId, button, start: id, steps: stepsOf(start), target: id, c, r, mods, step: {}, tstep: {}, clicks: 1 };
     d.step = this.stepIn(d, e.clientX, e.clientY);
+    d.path = this.pathFor(start, d, e.timeStamp, e.pointerType === "pen");
     this.drag = d;
     this.emit("dragstart", id, { c, r, mods, button, ...d.step });
     this.capture(e);
@@ -2028,11 +2064,57 @@ export class Surface {
     }
   }
 
-  /** A move during a drag (`moveDrag`). */
+  /** A move during a drag (`moveDrag`): a precise one keeps every point
+   * the browser coalesced into it. */
   private onDragMove(e: PointerEvent) {
     const d = this.drag;
     if (!d || e.pointerId !== d.pointer) return;
+    if (d.path) {
+      const all = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [];
+      for (const p of all.length ? all : [e]) this.addPoint(d, p.clientX, p.clientY, p.timeStamp, p.pressure);
+    }
     this.moveDrag(d, e.clientX, e.clientY, modsOf(e));
+  }
+
+  /** A drag of `start` is precise where it has `path` in its `data-on`
+   * and steps, in a 0.11 session (SPEC §9.1): its points count from the
+   * press at `t0`, and a pen's carry its pressure. */
+  private pathFor(start: Element, d: Drag, t0: number, pen: boolean): DragPath | undefined {
+    if (!d.steps || !this.host.speaks011() || !listens(start, "path")) return undefined;
+    return { t0, pts: [], pressure: pen ? [] : null, ms: 0, last: null };
+  }
+
+  /** A point of a precise drag, at (x, y) of the document, at time `t` on
+   * the press's clock: its step, 0 on an axis without steps. */
+  private addPoint(d: Drag, x: number, y: number, t: number, pressure?: number) {
+    const p = d.path;
+    if (!p) return;
+    const step = this.stepIn(d, x, y);
+    p.ms = Math.max(Math.round(t - p.t0), p.ms, 0);
+    p.pts.push([step.x ?? 0, step.y ?? 0, p.ms]);
+    p.pressure?.push(Math.min(Math.max(pressure ?? 0, 0), 1));
+    p.last = [step.x ?? 0, step.y ?? 0];
+  }
+
+  /** A release at (x, y) at time `t`: a point where it moved since the
+   * last one. */
+  private releasePoint(d: Drag, x: number, y: number, t: number, pressure?: number) {
+    const p = d.path;
+    if (!p) return;
+    const step = this.stepIn(d, x, y);
+    if (p.last && p.last[0] === (step.x ?? 0) && p.last[1] === (step.y ?? 0)) return;
+    this.addPoint(d, x, y, t, pressure);
+  }
+
+  /** The points a precise drag's event carries, those since the event
+   * before, which it takes. */
+  private takePath(d: Drag): { pts?: [number, number, number][]; pressure?: Float[] } {
+    const p = d.path;
+    if (!p) return {};
+    const out = { pts: p.pts, pressure: p.pressure?.length === p.pts.length && p.pts.length ? p.pressure.map(float) : undefined };
+    p.pts = [];
+    if (p.pressure) p.pressure = [];
+    return out;
   }
 
   /** The pointer or the finger of a drag moved to (x, y) of the document:
@@ -2053,7 +2135,7 @@ export class Surface {
       tstep.tx !== d.tstep.tx ||
       tstep.ty !== d.tstep.ty
     ) {
-      this.emit("drag", target, { c, r, mods, finger: this.fingerOf(d), ...step, ...tstep });
+      this.emit("drag", target, { c, r, mods, finger: this.fingerOf(d), ...step, ...tstep, ...this.takePath(d) });
     }
     Object.assign(d, { target, c, r, mods, step, tstep });
   }
@@ -2082,6 +2164,7 @@ export class Surface {
     if (!d || e.pointerId !== d.pointer || e.button !== (d.button ?? 0)) return;
     this.drag = null;
     const [c, r] = this.cellOf(e);
+    this.releasePoint(d, e.clientX, e.clientY, e.timeStamp, e.pressure);
     // The browser's click goes where the capture was (the root), or to
     // where the press and the release meet: the drag reports its own.
     this.endDrag(d, e.clientX, e.clientY, c, r, this.elementAt(e, c, r), modsOf(e));
@@ -2093,10 +2176,10 @@ export class Surface {
    * its target, a drop-only element inside it included. */
   private endDrag(d: Drag, x: number, y: number, c: number, r: number, at: Element | null, mods: number | undefined) {
     const t = this.dragTarget(at);
-    this.emit("dragend", t?.getAttribute("id") ?? "", { c, r, mods, finger: this.fingerOf(d), ...this.stepIn(d, x, y), ...stepInTarget(t, x, y) });
+    this.emit("dragend", t?.getAttribute("id") ?? "", { c, r, mods, finger: this.fingerOf(d), ...this.stepIn(d, x, y), ...stepInTarget(t, x, y), ...this.takePath(d) });
     this.dragReleased = true;
     setTimeout(() => (this.dragReleased = false), 0);
-    if (d.button === undefined && at && this.draggedAt(at) === d.start) this.reportClick(ancestry(at), d.clicks, mods);
+    if (d.button === undefined && at && this.draggedAt(at) === d.start) this.reportClick(ancestry(at), d.clicks, mods, [x, y]);
   }
 
   /** The browser took the pointer away before the release. */
@@ -2123,7 +2206,7 @@ export class Surface {
     const d = this.drag;
     if (!d) return;
     this.dropDrag();
-    this.emit("dragend", "", { c: d.c, r: d.r, mods: d.mods, ...d.step, ...this.cutShort() });
+    this.emit("dragend", "", { c: d.c, r: d.r, mods: d.mods, ...d.step, ...this.cutShort(), ...this.takePath(d) });
   }
 
   /** Ends a drag under way, silently (a detached or deleted surface). */
@@ -2213,10 +2296,9 @@ export class Surface {
 
   /** Whether a first move of dx, dy goes no way the touch-action pans: a
    * tie pans, but only where a pan is allowed at all, so a touch-action
-   * that allows none drags every way (SPEC §9.1). A 0.9 session pans a tie
-   * whatever the value. */
+   * that allows none drags every way (SPEC §9.1). */
   private blocks(pans: { x: boolean; y: boolean }, dx: number, dy: number): boolean {
-    return panBlocked(pans, dx, dy) || (!this.host.legacySession() && !pans.x && !pans.y);
+    return panBlocked(pans, dx, dy) || (!pans.x && !pans.y);
   }
 
   /** Whether the touch-action that counts at `target` allows every pan. */
@@ -2281,12 +2363,14 @@ export class Surface {
     this.via = "touch";
     // The touch's own events have its start as their target, so the
     // press's path is the touched element's.
-    this.reportPress(e, el);
+    this.reportPress(e, el, [begin.x, begin.y]);
     const d: Drag = { pointer: NaN, finger, start: id, steps: stepsOf(start!), target: id, c, r, mods, step: {}, tstep: {}, clicks: 1 };
     d.step = this.stepIn(d, begin.x, begin.y);
+    d.path = this.pathFor(start!, d, begin.time, false);
     this.touchDrags.set(finger, d);
     this.emit("dragstart", id, { c, r, mods, finger: this.fingerOf(d), ...d.step });
     this.pressAt(e);
+    this.addPoint(d, at.x, at.y, e.timeStamp);
     this.moveDrag(d, at.x, at.y, modsOf(e));
     return true;
   }
@@ -2295,7 +2379,9 @@ export class Surface {
    * move (`moveDrag`). */
   private touchDragMove(finger: number, at: Point, e: TouchEvent) {
     const d = this.touchDrags.get(finger);
-    if (d) this.moveDrag(d, at.x, at.y, modsOf(e));
+    if (!d) return;
+    this.addPoint(d, at.x, at.y, e.timeStamp);
+    this.moveDrag(d, at.x, at.y, modsOf(e));
   }
 
   /** A touch drag's finger lifted at (x, y): as a pointer's release
@@ -2305,19 +2391,20 @@ export class Surface {
     if (!d) return;
     this.touchDrags.delete(finger);
     const [c, r] = this.cellAt(at.x, at.y);
+    this.releasePoint(d, at.x, at.y, e.timeStamp);
     this.via = "touch";
     this.endDrag(d, at.x, at.y, c, r, this.elementAtPoint(at.x, at.y, c, r), modsOf(e));
   }
 
   /** A dragend that no release made: `cut`, so a program can tell it from
-   * a release off every element (SPEC §9.1). None in a 0.9 session. */
-  private cutShort(): { cut?: boolean } {
-    return this.host.legacySession() ? {} : { cut: true };
+   * a release off every element (SPEC §9.1). */
+  private cutShort(): { cut: boolean } {
+    return { cut: true };
   }
 
-  /** A touch drag's finger; none in a 0.9 session. */
+  /** A touch drag's finger; none for a mouse's or a pen's. */
   private fingerOf(d: Drag): number | undefined {
-    return this.host.legacySession() ? undefined : d.finger;
+    return d.finger;
   }
 
   /** A touch drag ends early: `dragend` with no target, at the last cell
@@ -2326,7 +2413,7 @@ export class Surface {
     for (const [f, d] of [...this.touchDrags]) {
       if (finger !== undefined && f !== finger) continue;
       this.touchDrags.delete(f);
-      this.emit("dragend", "", { c: d.c, r: d.r, mods: d.mods, finger: this.fingerOf(d), ...d.step, ...this.cutShort() });
+      this.emit("dragend", "", { c: d.c, r: d.r, mods: d.mods, finger: this.fingerOf(d), ...d.step, ...this.cutShort(), ...this.takePath(d) });
     }
   }
 
@@ -2343,8 +2430,8 @@ export class Surface {
     const el = this.elementAtPoint(at.x, at.y, c, r);
     if (!el) return;
     this.via = "touch";
-    this.reportPress(e, el);
-    this.reportClick(ancestry(el), 1, modsOf(begin));
+    this.reportPress(e, el, [at.x, at.y]);
+    this.reportClick(ancestry(el), 1, modsOf(begin), [at.x, at.y]);
   }
 
   // --- Gestures (SPEC §9) ------------------------------------------------
@@ -2444,6 +2531,93 @@ export class Surface {
     const w = this.win;
     if (c < w.x || c >= w.x + w.w || r < w.y || r >= w.y + w.h) return null;
     return this.doc.elementFromPoint(x, y);
+  }
+
+  // --- Hover and move (SPEC §9.4) -------------------------------------------
+
+  /** `v` from a placement: turned on, the surface starts from out. */
+  setHover(on: boolean) {
+    if (on && !this.hoverOn) this.hoverHeard = null;
+    this.hoverOn = on;
+  }
+
+  /**
+   * The pointer, a mouse's or a pen's with no button held, is in the window
+   * at (x, y) of the page: `hover` where the nearest element with an id
+   * under it differs from what the program last heard (with `v`), and
+   * `move` over an element with `move` in its `data-on` (a 0.11 session),
+   * after `out` for the one it left. A release reports hover only: the
+   * next move sends `move`.
+   */
+  pointerOver(pageX: number, pageY: number, e: PointerEvent, release = false) {
+    const box = this.frame.getBoundingClientRect();
+    const x = pageX - box.left, y = pageY - box.top;
+    const [c, r] = this.cellAt(x, y);
+    const el = this.elementAtPoint(x, y, c, r);
+    if (this.hoverOn && this.shown && !this.detachedState) {
+      let t = "";
+      for (let n: Element | null = el; n; n = n.parentElement) {
+        const id = n.getAttribute("id");
+        if (id) {
+          t = id;
+          break;
+        }
+      }
+      if (this.hoverHeard !== t) {
+        this.hoverHeard = t;
+        this.emit("hover", t, { c, r });
+      }
+    }
+    if (release || !this.host.speaks011()) return;
+    const m = el && nearestWith(el, "move");
+    const to = m?.getAttribute("id") ? m : null;
+    if (this.moveIn && this.moveIn !== to) this.moveOut();
+    this.moveIn = to;
+    if (!to) return;
+    this.lastMove = { x, y, pointer: e.pointerType || "mouse", mods: modsOf(e) ?? 0 };
+    this.sendMove();
+  }
+
+  /** `move` on the element the pointer is over, from `lastMove`. */
+  private sendMove() {
+    const m = this.moveIn, at = this.lastMove;
+    if (!m || !at) return;
+    const [c, r] = this.cellAt(at.x, at.y);
+    this.emit("move", m.getAttribute("id") ?? "", { c, r, mods: at.mods || undefined, ...this.stepOn(m, at.x, at.y), pointer: at.pointer });
+  }
+
+  /** `move` with `out` on the element the pointer was over. */
+  private moveOut() {
+    const m = this.moveIn;
+    this.moveIn = null;
+    this.lastMove = null;
+    if (m) this.emit("move", m.getAttribute("id") ?? "", { out: true });
+  }
+
+  /** The window lost the pointer: `hover` out, if the program heard it in,
+   * and `move` out. Hidden, or detached, it sends no hover, and the
+   * program's view stays as it was. */
+  pointerOut() {
+    if (this.hoverOn && this.hoverHeard !== null && this.shown && !this.detachedState) {
+      this.hoverHeard = null;
+      this.emit("hover", "", { out: true });
+    }
+    this.moveOut();
+  }
+
+  /** A press on the window: `move` out, and with Alt, which takes the
+   * pointer from it, `hover` out too. */
+  pressedOn(alt: boolean) {
+    if (alt) this.pointerOut();
+    else this.moveOut();
+  }
+
+  /** The modifiers held changed to `mods` while the pointer is over an
+   * element with `move`: it hears them. */
+  modsChanged(mods: number) {
+    if (!this.moveIn || !this.lastMove || this.lastMove.mods === mods) return;
+    this.lastMove.mods = mods;
+    this.sendMove();
   }
 
   // --- Where the pointer passes through (SPEC §9.3) -------------------------
@@ -2753,6 +2927,7 @@ export class Surface {
       href: link ? this.resolver.get(el, "href") ?? "" : undefined,
       url: link ? this.urlOf(el) || undefined : undefined,
       value: el.getAttribute("value") ?? undefined,
+      ...this.clickStep(el, [e.clientX, e.clientY]),
     });
   }
 
@@ -2766,7 +2941,7 @@ export class Surface {
     if (!shared) return;
     // Native controls still use the browser click if one arrives. Only the
     // protocol event is coalesced with this report.
-    this.reportClick(ancestry(shared), hold.down.detail || 1, modsOf(e));
+    this.reportClick(ancestry(shared), hold.down.detail || 1, modsOf(e), [e.clientX, e.clientY]);
     this.primaryClickEmitted = true;
   }
 
@@ -2780,9 +2955,36 @@ export class Surface {
     return true;
   }
 
-  private reportContext(el: Element, detail: { c?: number; r?: number; mods?: number }) {
+  /** `contextmenu` on `el`, with the pointer's step in it where a pointer
+   * made it at (x, y) of the document; none from the menu key. */
+  private reportContext(el: Element, detail: { c?: number; r?: number; mods?: number }, at?: [number, number]) {
     const id = el.getAttribute("id") ?? "";
-    this.emit("contextmenu", id, { ...detail, area: id ? this.areaOf(el) : undefined });
+    this.emit("contextmenu", id, { ...detail, area: id ? this.areaOf(el) : undefined, ...this.clickStep(el, at) });
+  }
+
+  /**
+   * Where a pointer's click, press, auxclick or contextmenu at (x, y) of the
+   * document is in `el`, the element `t` names, in its steps (SPEC §9,
+   * *Steps*): measured against its box as a drag's are. None without a
+   * point (the keyboard's), where it has no id or no steps, and in a 0.10
+   * session.
+   */
+  private clickStep(el: Element, at?: [number, number]): Step {
+    if (!at || !this.host.speaks011() || !el.getAttribute("id")) return {};
+    return this.stepOn(el, at[0], at[1]);
+  }
+
+  /** Where (x, y) of the document is in `el`, in its `data-steps`,
+   * measured against its box as a drag's are (SPEC §9.1); none without
+   * steps. */
+  private stepOn(el: Element, x: number, y: number): Step {
+    const s = stepsOf(el);
+    if (!s) return {};
+    const box = el.getBoundingClientRect();
+    const step: Step = {};
+    if (s.x) step.x = stepAt(x - box.left, box.width, s.x);
+    if (s.y) step.y = stepAt(y - box.top, box.height, s.y);
+    return step;
   }
 
   /**
@@ -2809,7 +3011,7 @@ export class Surface {
         const [c, r] = this.cellOf(e);
         const mods = modsOf(hold.down.button === 0
           ? { shiftKey: e.shiftKey, ctrlKey: false, altKey: e.altKey, metaKey: e.metaKey } : e);
-        this.reportContext(hold.element, { c, r, mods });
+        this.reportContext(hold.element, { c, r, mods }, [e.clientX, e.clientY]);
       }
       return;
     }
@@ -2833,7 +3035,7 @@ export class Surface {
     this.finger?.take(); // the touch is the surface's to its lift
     this.longPress = { id: -1, x: e.clientX, y: e.clientY, el, mods: undefined, timer: null, done: true };
     const [c, r] = this.cellOf(e);
-    this.reportContext(el, { c, r, mods: modsOf(e) });
+    this.reportContext(el, { c, r, mods: modsOf(e) }, [e.clientX, e.clientY]);
   }
 
   /**
@@ -2858,7 +3060,7 @@ export class Surface {
       lp.done = true;
       this.finger?.take();
       const [c, r] = this.cellAt(lp.x, lp.y);
-      this.reportContext(el, { c, r, mods: lp.mods });
+      this.reportContext(el, { c, r, mods: lp.mods }, [lp.x, lp.y]);
     }, LONG_PRESS_MS);
     this.longPress = lp;
   }
@@ -2889,17 +3091,20 @@ export class Surface {
   }
 
   /** `press` (SPEC §9), if the surface asked for it (`p`, §5.2): `t` is the
-   * nearest element with an id, and the detail its cells and the modifier
-   * keys held. A press on a hyperlink is the terminal's. */
-  private reportPress(e: Event, at?: Element | null) {
+   * nearest element with an id, and the detail its cells, the modifier
+   * keys held, and the step in it of `point` of the document, a mouse
+   * event's own where none is given. A press on a hyperlink is the
+   * terminal's. */
+  private reportPress(e: Event, at?: Element | null, point?: [number, number]) {
     if (!this.presses) return;
     const path: EventTarget[] = at ? ancestry(at) : e.composedPath();
     const link = path.find((n) => isElement(n) && n.localName === "a" && n.hasAttribute("href")) as Element | undefined;
     if (link && this.isHyperlink(link)) return;
+    const p = point ?? ("clientX" in e ? [(e as MouseEvent).clientX, (e as MouseEvent).clientY] as [number, number] : undefined);
     for (const n of path) {
       const id = isElement(n) ? n.getAttribute("id") : null;
       if (id) {
-        this.emit("press", id, { area: this.areaOf(n as Element), mods: modsOf(e as MouseEvent) });
+        this.emit("press", id, { area: this.areaOf(n as Element), mods: modsOf(e as MouseEvent), ...this.clickStep(n as Element, p) });
         return;
       }
     }
@@ -2930,6 +3135,8 @@ export class Surface {
     // The kind of pointer of what comes next, and the terminal's
     // `pointer` event, before anything the input itself sends.
     d.addEventListener("pointerdown", (e) => {
+      // A press ends a move before its own events (SPEC §9.4).
+      if (e.pointerType !== "touch") this.host.pointerPress(this, e.altKey && e.button === 0 && e.isPrimary);
       this.via = e.pointerType || "mouse";
       this.host.pointerKind(this.via);
     }, true);
@@ -2943,8 +3150,19 @@ export class Surface {
     d.addEventListener("pointermove", (e) => {
       if (e.pointerType === "touch" || e.buttons) return;
       const [x, y] = this.toPage(e);
-      this.host.routePointer(x, y);
+      this.host.pointerMove(x, y, e);
     }, true);
+    // A held button holds hover and move to its release (SPEC §9.4).
+    d.addEventListener("pointerup", (e) => {
+      if (e.pointerType === "touch" || e.buttons) return;
+      const [x, y] = this.toPage(e);
+      this.host.pointerRelease(x, y, e);
+    }, true);
+    d.addEventListener("pointercancel", (e) => {
+      if (e.pointerType !== "touch") this.host.pointerRelease(null, null, e);
+    }, true);
+    d.addEventListener("keydown", (e) => this.host.modsKey(e), true);
+    d.addEventListener("keyup", (e) => this.host.modsKey(e), true);
     // A drag's start comes before what the press causes (SPEC §9.1).
     d.addEventListener(
       "pointerdown",
@@ -3123,7 +3341,6 @@ export class Surface {
       // Where the page scrolls, the browser pans it from a touch the
       // surface leaves alone.
       this.host.pageScrolls ? (e) => (!this.axes && this.inScroller(e.target)) || !this.pansFreely(e.target) : undefined,
-      () => !this.host.legacySession(),
     );
     // The frame's own focus gives no keyboard: an element in it that takes
     // focus does (`onFocusIn`), or the program (SPEC §10.1).
@@ -3183,7 +3400,7 @@ export class Surface {
    * pixels (`precise`: a touchpad) or by a wheel's notches.
    */
   private wheelFor(e: WheelEvent): boolean {
-    if (this.host.legacySession() || this.detachedState) return false;
+    if (this.detachedState) return false;
     if (!this.host.wheelTaken(this.name, () => (this.wheelEl = nearestWith(e.target, "wheel")) !== null)) return false;
     e.preventDefault();
     const el = this.wheelEl;
@@ -3405,7 +3622,7 @@ export class Surface {
   /** An event for the program (SPEC §9); a detached surface sends none (§5.5). */
   private emit(kind: string, target: string, detail?: Body) {
     if (this.detachedState) return;
-    if (this.via && POINTER_KINDS.has(kind) && !this.host.legacySession()) detail = { ...detail, pointer: this.via };
+    if (this.via && POINTER_KINDS.has(kind)) detail = { ...detail, pointer: this.via };
     this.host.event(this.name, kind, target, detail);
   }
 
@@ -3461,6 +3678,7 @@ export class Surface {
     detail.mods = modsOf(e);
     const n = this.host.clickCount(this.name, link, e.detail);
     if (n > 1) detail.count = n;
+    Object.assign(detail, this.clickStep(link, e.detail > 0 ? [e.clientX, e.clientY] : undefined));
     this.emit("click", link.getAttribute("id") ?? "", detail);
   }
 
@@ -3531,14 +3749,15 @@ export class Surface {
     // browser gives it one.
     if (e.detail === 0) this.via = "";
     else if ((e as PointerEvent).pointerType) this.via = (e as PointerEvent).pointerType;
-    this.reportClick(e.composedPath(), e.detail, modsOf(e));
+    this.reportClick(e.composedPath(), e.detail, modsOf(e), e.detail > 0 ? [e.clientX, e.clientY] : undefined);
   }
 
   /** The click of the nearest element on `path` that reports one (SPEC §9),
    * the `count`th of its run as the platform counts clicks (`detail`; a
    * drag's release is the first), with the modifier keys held at its
-   * release. */
-  private reportClick(path: EventTarget[], count = 1, mods?: number) {
+   * release, and its step where a pointer released it at (x, y) of the
+   * document. */
+  private reportClick(path: EventTarget[], count = 1, mods?: number, at?: [number, number]) {
     for (const n of path) {
       if (!isElement(n)) continue;
       if (n.localName === "a" && n.hasAttribute("href")) {
@@ -3552,6 +3771,7 @@ export class Surface {
         detail.mods = mods;
         const c = this.host.clickCount(this.name, n, count);
         if (c > 1) detail.count = c;
+        Object.assign(detail, this.clickStep(n, at));
         this.emit("click", n.getAttribute("id") ?? "", detail);
         return;
       }
@@ -3572,6 +3792,7 @@ export class Surface {
         detail.mods = mods;
         const c = this.host.clickCount(this.name, el, count);
         if (c > 1) detail.count = c;
+        Object.assign(detail, this.clickStep(el, at));
         this.emit("click", id, detail);
       }
       break;

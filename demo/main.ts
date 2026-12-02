@@ -73,6 +73,9 @@ const hotty = new HottyAddon({
   copyKeys: noCopy ? () => false : undefined,
   // The font hosts ship, which the build copies into dist/fonts/.
   fonts: "fonts/",
+  // `?pace-window=1`: a paced surface keeps one round out, as a test needs
+  // (SPEC §16).
+  paceWindow: params.has("pace-window") ? Number(params.get("pace-window")) : undefined,
 });
 const fit = new FitAddon();
 term.loadAddon(fit);

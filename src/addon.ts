@@ -26,6 +26,7 @@ import { buttonMask, type KeySettings, type Route, type Scheme, Surface, type Su
 import { areaAt, areaDrags, LONG_PRESS_MS, readTouchAreas, Touch, type TouchArea, type TouchBegin } from "./touch.ts";
 import { HOST, VERSION } from "./version.ts";
 import { Assembler, Control, encode, MAX_COMMAND, OSC, strictText, type Command, type Decoded } from "./wire.ts";
+import { DEFAULT_FRAME, Pacer, readAck, type PaceEvent } from "./pace.ts";
 
 export interface HottyOptions {
   /** Most surfaces at once (reported under `limits`). Default 64. */
@@ -90,6 +91,13 @@ export interface HottyOptions {
    * the spec: a document can't count on it. Default: none.
    */
   fonts?: string;
+  /**
+   * The most rounds of a paced surface's events out at once (SPEC §9.10):
+   * a test keeps it at 1 (SPEC §16), so that what a paced surface holds
+   * does not depend on the estimate. Default: the estimate (HOST.md §6),
+   * from how long answers take and how often they come.
+   */
+  paceWindow?: number;
 }
 
 const mac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
@@ -148,7 +156,7 @@ const GESTURE_MS = 150;
 
 /** The hotty versions the addon speaks (SPEC §4), highest first. The first
  * is VERSION's MAJOR.MINOR (gov P-5 rule 6). */
-export const SPEAKS = ["0.10", "0.9"];
+export const SPEAKS = ["0.11", "0.10"];
 
 /**
  * The version a query is answered in (SPEC §4): the highest the addon
@@ -156,7 +164,7 @@ export const SPEAKS = ["0.10", "0.9"];
  * spelling (`major.minor`, no leading zeros), so an entry is one only
  * exactly: `0.20` is not 0.2. None, as with no `v` at all, is `EVERSION`,
  * its detail the versions the addon speaks (§3.6), lowest first as a query
- * lists them (`0.9,0.10`).
+ * lists them (`0.10,0.11`).
  */
 function answerIn(v: string | undefined): string {
   const listed = (v ?? "").split(",");
@@ -213,7 +221,7 @@ class Failure extends Error {
  * `hover` (§9.4), and draws no backdrop (`backdrop`, §5.2): it ignores `b`,
  * so a program that asks for one gets a surface above the cells, as SPEC
  * §4 says. */
-const FEATURES = ["passthrough", "count", "menu"];
+const FEATURES = ["passthrough", "count", "menu", "hover"];
 
 type Reply = { extra?: [string, string][]; body?: Body };
 
@@ -346,6 +354,21 @@ export class HottyAddon implements ITerminalAddon {
   private menuEl: HTMLDivElement | null = null;
   /** The terminal's element, whose paste a `paste` command takes. */
   private pasteOn: HTMLElement | null = null;
+  /** Paces the events of the surfaces placed with `pace=1`, and of the
+   * terminal's stream on a screen whose `a=edit` has it (SPEC §9.10), and
+   * counts every event the program is sent, which its acks count. */
+  private pacer = new Pacer();
+  /** Whether each screen's `a=edit` asked for `pace=1` (SPEC §10.6). */
+  private readonly editPace = { normal: false, alternate: false };
+  /** The frame that sends what a paced surface may send without an
+   * answer, and when the last one came (`paceFrame`). */
+  private paceRaf = 0;
+  private lastFrameAt = 0;
+  /** The latest frames' lengths, in ms, of which the pacer takes the median. */
+  private frames: number[] = [];
+  /** The addon is writing to the program: what it writes goes through the
+   * terminal's input, which sends what is held before anything else. */
+  private writing = 0;
 
   constructor(options: HottyOptions = {}) {
     this.opts = { maxSurfaces: 64, resourceQuota: 64 << 20, ...options };
@@ -354,6 +377,7 @@ export class HottyAddon implements ITerminalAddon {
     this.policy = clean(options.network);
     this.fonts = fontsUrl(options.fonts);
     this.store = new Store(this.opts.resourceQuota);
+    this.pacer.limit = options.paceWindow ?? 0;
     this.store.onChange = (names) => {
       for (const s of this.surfaces.values()) s.refresh(names);
     };
@@ -367,6 +391,7 @@ export class HottyAddon implements ITerminalAddon {
 
   activate(term: Terminal): void {
     this.term = term;
+    this.orderInput();
     // xterm.js turns a wheel into arrow keys on the alternate screen when
     // the program takes no mouse reports; this handler lets it only while
     // alternate scroll is on. It also gates wheel reports, which it lets
@@ -420,6 +445,9 @@ export class HottyAddon implements ITerminalAddon {
         this.version = SPEAKS[0]!; // the session ends with the reset
         this.taken.normal.clear();
         this.taken.alternate.clear();
+        this.editPace.normal = this.editPace.alternate = false;
+        this.pacer = new Pacer();
+        this.pacer.limit = this.opts.paceWindow ?? 0;
         this.touchAreas.normal = [];
         this.touchAreas.alternate = [];
         this.menus.clear();
@@ -456,6 +484,8 @@ export class HottyAddon implements ITerminalAddon {
   }
 
   dispose(): void {
+    if (this.paceRaf) cancelAnimationFrame(this.paceRaf);
+    this.paceRaf = 0;
     this.clearPaste();
     this.pasteOn?.removeEventListener("paste", this.onPaste, true);
     this.pasteOn = null;
@@ -588,13 +618,44 @@ export class HottyAddon implements ITerminalAddon {
       const extra: [string, string][] = e instanceof DeltaError && e.i !== undefined ? [["i", String(e.i)]] : [];
       if (quiet < 2) this.reply("err", cmd, { extra, body: { code, detail } });
     };
+    // In a 0.11 session a command's `ack` answers its surface's rounds, or
+    // the stream's without `s` (SPEC §9.10), whether the command succeeds or
+    // fails; one that is not a whole number is EINVAL, and the command is
+    // not applied. A 0.10 session knows no `ack`, and ignores it.
+    const given = action !== "q" && this.paces() ? cmd.control.get("ack") : undefined;
+    const ack = given === undefined ? null : readAck(given);
+    if (given !== undefined && ack === null) {
+      fail(new Failure("EINVAL", "ack is a whole number from 0 to 2^53 - 1"));
+      return;
+    }
+    const answer = () => {
+      if (ack !== null) this.answer(cmd.control.get("s") ?? "", ack);
+    };
     try {
       const r = this.dispatch(action, cmd, at);
-      if (r instanceof Promise) return r.then(ok, fail);
+      if (r instanceof Promise) {
+        return r.then(
+          (v) => {
+            answer();
+            ok(v);
+          },
+          (e) => {
+            answer();
+            fail(e);
+          },
+        );
+      }
+      answer();
       ok(r);
     } catch (e) {
+      answer();
       fail(e);
     }
+  }
+
+  /** Whether the session paces (SPEC §9.10): one of 0.11. */
+  private paces(): boolean {
+    return this.version !== "0.10";
   }
 
   private reply(kind: "ok" | "err", cmd: Command, r: Reply) {
@@ -605,11 +666,122 @@ export class HottyAddon implements ITerminalAddon {
     }
     c.set("re", cmd.control.get("a") ?? "");
     for (const [k, v] of r.extra ?? []) c.set(k, v);
-    this.send(encode(c, r.body ? this.writer.body(r.body) : ""));
+    const message = encode(c, r.body ? this.writer.body(r.body) : "");
+    // What is held goes before the reply (SPEC §9.10). The stream counts
+    // from each reply to a query.
+    this.flushHeld();
+    if (kind === "ok" && c.get("re") === "q") this.pacer.restart("");
+    this.write(message);
   }
 
-  private send(message: string) {
-    this.term.input(message, false);
+  // --- Pacing (SPEC §9.10) ----------------------------------------------------
+
+  /** Writes to the program's input, as typing does. */
+  private write(message: string) {
+    this.writing++;
+    try {
+      this.term.input(message, false);
+    } finally {
+      this.writing--;
+    }
+  }
+
+  /** An event for the program (SPEC §9): paced, so that it may be held, or
+   * send what is held before it. */
+  private sendEvent(e: PaceEvent) {
+    this.writeEvents(this.pacer.pace(performance.now(), [e]));
+  }
+
+  private writeEvents(events: PaceEvent[]) {
+    if (events.length) this.write(events.map((e) => this.encodeEvent(e)).join(""));
+    this.schedulePace();
+  }
+
+  /** `a=ev` with its surface, kind and element; a detail with no field is no
+   * payload (SPEC §9). */
+  private encodeEvent(e: PaceEvent): string {
+    const c = new Control().set("a", "ev");
+    if (e.s !== "") c.set("s", e.s);
+    c.set("e", e.e);
+    if (e.t !== "") c.set("t", e.t);
+    const d = e.detail;
+    const fields = d !== undefined && Object.values(d).some((v) => v != null);
+    return encode(c, fields ? this.writer.body(d) : "");
+  }
+
+  /** Everything held goes now, before what the host writes next. */
+  private flushHeld() {
+    if (this.pacer.any()) this.writeEvents(this.pacer.flush(performance.now()));
+  }
+
+  /** An answer, `ack`, to surface `s` or "" the stream: what it releases
+   * goes now. */
+  private answer(s: string, ack: number) {
+    const now = performance.now();
+    this.pacer.answer(now, s, ack);
+    this.writeEvents(this.pacer.pace(now, []));
+  }
+
+  /** Pacing on or off for surface `s`, or "" the stream; off, what it held
+   * goes now. */
+  private setPaced(s: string, on: boolean) {
+    const now = performance.now();
+    this.pacer.setPaced(now, s, on && this.paces());
+    this.writeEvents(this.pacer.pace(now, []));
+  }
+
+  /** The stream is paced while the screen in use asked for it (SPEC
+   * §10.6). */
+  private paceStream() {
+    this.setPaced("", this.editPace[this.term.buffer.active.type]);
+  }
+
+  /**
+   * Frames are the browser's: while a paced surface holds what its window
+   * may send without an answer, each frame sends what is due, and measures
+   * how long a frame is, the median of the latest, a 60 Hz frame at most
+   * (HOST.md §6).
+   */
+  private schedulePace() {
+    if (this.paceRaf || typeof requestAnimationFrame !== "function") return;
+    if (this.pacer.next(performance.now()) === null) {
+      this.lastFrameAt = 0;
+      return;
+    }
+    this.paceRaf = requestAnimationFrame((t) => this.paceFrame(t));
+  }
+
+  private paceFrame(t: number) {
+    this.paceRaf = 0;
+    if (this.lastFrameAt && t > this.lastFrameAt) {
+      this.frames = [...this.frames, t - this.lastFrameAt].slice(-15);
+      const sorted = [...this.frames].sort((a, b) => a - b);
+      this.pacer.frame = Math.min(sorted[sorted.length >> 1]!, DEFAULT_FRAME);
+    }
+    this.lastFrameAt = t;
+    this.writeEvents(this.pacer.pace(performance.now(), []));
+  }
+
+  /**
+   * Whatever the program reads from the terminal, a key's bytes, a paste or
+   * a mouse report, goes after what is held (SPEC §9.10): the core service
+   * that sends it (private in xterm.js) sends what is held first.
+   */
+  private orderInput() {
+    const cs = (this.term as unknown as { _core?: { coreService?: DataSink & { triggerBinaryEvent?(data: string): void } } })._core?.coreService;
+    if (!cs || typeof cs.triggerDataEvent !== "function") return;
+    const data = cs.triggerDataEvent;
+    cs.triggerDataEvent = (d: string, user?: boolean) => {
+      if (!this.writing) this.flushHeld();
+      data.call(cs, d, user);
+    };
+    const binary = cs.triggerBinaryEvent;
+    if (typeof binary === "function") {
+      cs.triggerBinaryEvent = (d: string) => {
+        if (!this.writing) this.flushHeld();
+        binary.call(cs, d);
+      };
+    }
   }
 
   // --- Commands (PROTOCOL §3-§6) -------------------------------------------
@@ -643,6 +815,8 @@ export class HottyAddon implements ITerminalAddon {
           if (this.surfaces.size >= this.opts.maxSurfaces) throw new Failure("EQUOTA", `at most ${this.opts.maxSurfaces} surfaces`);
           s = new Surface(name, this.host(), this.hostCss(), this.scheme());
           this.surfaces.set(name, s);
+          // Its events count from here (SPEC §9.10).
+          this.pacer.restart(name);
         }
         // A new document ends a drag under way (SPEC §9.1); d=1 ends it
         // silently, detaching the surface.
@@ -735,11 +909,25 @@ export class HottyAddon implements ITerminalAddon {
         return;
       case "edit": {
         // The commands the program on this screen takes (SPEC §10.6); a
-        // name the addon does not know is ignored.
-        const take = (c.get("take") ?? "").split(",").filter((n) => (EDIT_ACTIONS as readonly string[]).includes(n));
-        this.taken[this.term.buffer.active.type] = new Set(take);
+        // name the addon does not know is ignored. `pace` belongs to the
+        // screen too: a held key's repeats are paced while it has it, and
+        // a change of what it takes, or pacing turned off, sends a repeat
+        // held first.
+        const screen = this.term.buffer.active.type;
+        const take = new Set((c.get("take") ?? "").split(",").filter((n) => (EDIT_ACTIONS as readonly string[]).includes(n)));
+        const was = this.taken[screen];
+        if (take.size !== was.size || [...take].some((n) => !was.has(n))) this.releaseStream();
+        this.taken[screen] = take;
+        this.editPace[screen] = this.paces() && c.get("pace") === "1";
+        this.paceStream();
         return;
       }
+      case "ready":
+        // An answer, which changes nothing (SPEC §9.10): its `ack` answers.
+        // 0.10 has no such action.
+        if (!this.paces()) throw new Failure("EINVAL", "unknown action a=ready");
+        if (c.get("s") !== undefined) this.existing(c);
+        return;
       case "touch":
         // The cells where a finger drags as the mouse (SPEC §9.6), on this
         // screen; no body leaves none. A drag under way goes on.
@@ -814,10 +1002,15 @@ export class HottyAddon implements ITerminalAddon {
     this.unplace(s.name);
     // What the program hears (SPEC §5.2): `p`, `f` and `v` belong to the
     // surface, 1 on and 0 off, held until sent again; anything else is as
-    // if absent. (Hover is not sent: `v` has nothing to turn on.)
+    // if absent.
     const flag = (k: string) => (c.get(k) === "1" ? true : c.get(k) === "0" ? false : undefined);
     s.presses = flag("p") ?? s.presses;
     s.fits = flag("f") ?? s.fits;
+    const hover = flag("v");
+    if (hover !== undefined) s.setHover(hover);
+    // `pace` (SPEC §9.10), in a 0.11 session.
+    const pace = flag("pace");
+    if (pace !== undefined && this.paces()) this.setPaced(s.name, pace);
     // Fit counts from the placement's own rows. The placement keeps its
     // size: re-placing is the program's to do.
     s.setFit(s.fits ? rows : null);
@@ -934,8 +1127,12 @@ export class HottyAddon implements ITerminalAddon {
 
   private remove(name: string) {
     this.unplace(name);
-    this.surfaces.get(name)?.destroy();
+    const s = this.surfaces.get(name);
+    if (s && this.pointerIn === s) this.pointerIn = null;
+    if (s && this.holding?.s === s) this.holding.s = null;
+    s?.destroy();
     this.surfaces.delete(name);
+    this.pacer.forget(name);
   }
 
   private reset() {
@@ -955,8 +1152,13 @@ export class HottyAddon implements ITerminalAddon {
     // §9.6, §10.6, §10.7).
     if (type === "normal") {
       this.taken.alternate.clear();
+      this.editPace.alternate = false;
       this.touchAreas.alternate = [];
     }
+    // A switch of screen sends a repeat held first, and the stream is
+    // paced as the screen now in use asks (SPEC §9.10).
+    this.releaseStream();
+    this.paceStream();
     this.menus.change(type);
     this.shownSeq = null;
     this.drawMenu();
@@ -972,15 +1174,11 @@ export class HottyAddon implements ITerminalAddon {
     return {
       layer: this.ensureLayer(),
       store: this.store,
-      legacySession: () => this.version === "0.9",
+      speaks011: () => this.paces(),
       pointerKind: (kind) => this.pointerKind(kind),
       event: (surface, kind, target, detail) => {
-        // `t` is absent where no element is meant, and a detail with no
-        // field is no payload (SPEC §9).
-        const c = new Control().set("a", "ev").set("s", surface).set("e", kind);
-        if (target !== "") c.set("t", target);
-        const fields = detail !== undefined && Object.values(detail).some((v) => v != null);
-        this.send(encode(c, fields ? this.writer.body(detail!) : ""));
+        const finger = detail?.finger;
+        this.sendEvent({ s: surface, e: kind, t: target, detail, finger: typeof finger === "number" ? finger : -1 });
       },
       browserKey: (e) => this.browserKey(e),
       copyKey: (e) => this.copyKey(e),
@@ -1088,7 +1286,10 @@ export class HottyAddon implements ITerminalAddon {
       cells: (kind, e, x, y, button) => this.pressCells(kind, e, x, y, button),
       tracksMouse: () => this.term.modes.mouseTrackingMode !== "none",
       cellPointer: (e, frame) => this.relayCellPointer(e, frame),
-      routePointer: (x, y) => this.routePointer(x, y),
+      pointerMove: (x, y, e) => this.pointerMove(x, y, e),
+      pointerPress: (s, alt) => this.pointerPress(s, alt),
+      pointerRelease: (x, y, e) => this.pointerRelease(x, y, e),
+      modsKey: (e) => this.modsKey(e),
       touchCells: (e, frame) => this.touchCells(e, frame),
       reportMouse: (kind, e, x, y, button, giveKeyboard) => this.reportMouse(kind, e, x, y, button, giveKeyboard),
     };
@@ -1241,12 +1442,11 @@ export class HottyAddon implements ITerminalAddon {
     });
   }
 
-  /** The terminal's `pointer` event (SPEC §9), when the kind changes; none
-   * in a 0.9 session. */
+  /** The terminal's `pointer` event (SPEC §9), when the kind changes. */
   private pointerKind(kind: string) {
-    if (this.version === "0.9" || !this.heard || kind === this.lastPointer) return;
+    if (!this.heard || kind === this.lastPointer) return;
     this.lastPointer = kind;
-    this.send(encode(new Control().set("a", "ev").set("e", "pointer"), this.writer.body({ pointer: kind })));
+    this.sendEvent({ s: "", e: "pointer", t: "", detail: { pointer: kind }, finger: -1 });
   }
 
   /** Touch on the cells (the `touch` option), once the terminal is open. */
@@ -1441,36 +1641,123 @@ export class HottyAddon implements ITerminalAddon {
    * has no move before its press. Decided with no button held only, so a
    * gesture stays where its press was.
    */
-  private routePointer(x: number, y: number) {
+  private routePointer(x: number, y: number): Surface | null {
     const under: Surface[] = [];
     for (const s of this.surfaces.values()) {
       if (s.under(x, y)) under.push(s);
       else s.passThrough(false);
     }
-    if (!under.length) return;
+    if (!under.length) return null;
     // The layer stacks windows by z, then by their order in it.
     const order = (s: Surface) => Array.prototype.indexOf.call(this.layer?.children ?? [], s.box);
     under.sort((a, b) => b.stackZ - a.stackZ || order(b) - order(a));
-    let taken = false;
+    let taker: Surface | null = null;
     for (const s of under) {
-      const takes: boolean = !taken && s.takesPointerAt(x, y);
-      s.passThrough(!taken && !takes);
-      taken ||= takes;
+      const takes: boolean = !taker && s.takesPointerAt(x, y);
+      s.passThrough(!taker && !takes);
+      if (takes) taker = s;
     }
+    return taker;
+  }
+
+  // --- Hover and move (SPEC §9.4) --------------------------------------------
+
+  /** The window that has the pointer: null on the cells, or out of the
+   * terminal's element. */
+  private pointerIn: Surface | null = null;
+  /** A press on a surface holds hover and move to its release: the surface
+   * that reports where the pointer is then, null after a press with Alt,
+   * which reports nothing. */
+  private holding: { s: Surface | null } | null = null;
+
+  /** A mouse's or a pen's move with no button held, at a point in the page:
+   * the window that takes the pointer there (SPEC §9.3) has it, after the
+   * one that had it hears it leave. */
+  private pointerMove(x: number, y: number, e: PointerEvent) {
+    const taker = this.routePointer(x, y);
+    if (this.holding) return;
+    this.pointerTo(taker);
+    taker?.pointerOver(x, y, e);
+  }
+
+  /** `s` has the pointer now: the window that had it loses it first. */
+  private pointerTo(s: Surface | null) {
+    if (this.pointerIn && this.pointerIn !== s) this.pointerIn.pointerOut();
+    this.pointerIn = s;
+  }
+
+  private pointerPress(s: Surface, alt: boolean) {
+    if (this.holding) return;
+    this.holding = { s: alt ? null : s };
+    this.pointerIn?.pressedOn(alt);
+    if (alt) this.pointerIn = null;
+  }
+
+  /**
+   * Every button is up: the surface pressed reports where the pointer is
+   * now, after the release's other events (`dragend`, `click`), which the
+   * browser sends in the same task; another window the pointer is in hears
+   * it at the next move. A cancelled press (no point) reports nothing.
+   */
+  private pointerRelease(x: number | null, y: number | null, e: PointerEvent) {
+    const h = this.holding;
+    if (!h) return;
+    this.holding = null;
+    if (x === null || y === null) {
+      this.pointerIn = null;
+      return;
+    }
+    setTimeout(() => {
+      if (this.holding) return;
+      const taker = this.routePointer(x, y);
+      const s = h.s && this.surfaces.get(h.s.name) === h.s ? h.s : null;
+      if (s && taker === s) s.pointerOver(x, y, e, true);
+      else if (s) s.pointerOut();
+      this.pointerIn = s && taker === s ? s : null;
+    });
+  }
+
+  /** A modifier key down or up: the window with the pointer hears the
+   * modifiers held where it has an element with `move` under it. */
+  private modsKey(e: KeyboardEvent) {
+    if (!["Shift", "Control", "Alt", "Meta"].includes(e.key) || !this.pointerIn || this.holding) return;
+    const mods = (e.shiftKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.ctrlKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+    this.pointerIn.modsChanged(mods);
   }
 
   /** The pointer moves over the cells, or over a window that lets it
    * through: which window takes it is decided again. */
   private readonly cellsMoved = (e: PointerEvent) => {
     if (e.pointerType === "touch" || e.buttons || !this.surfaces.size) return;
-    this.routePointer(e.clientX, e.clientY);
+    this.pointerMove(e.clientX, e.clientY, e);
   };
 
   /** The pointer leaves the terminal: every window takes it again, for a
-   * touch that may come next. */
+   * touch that may come next, and none has the pointer. */
   private readonly cellsLeft = () => {
     for (const s of this.surfaces.values()) s.passThrough(false);
+    if (!this.holding) this.pointerTo(null);
   };
+
+  /** A move in the page outside the terminal's element, or out of the
+   * browser's window: no window has the pointer. */
+  private readonly pageMoved = (e: PointerEvent) => {
+    if (e.pointerType === "touch" || e.buttons || this.holding || !this.pointerIn) return;
+    const el = this.term.element;
+    if (el && e.target instanceof Node && el.contains(e.target)) return;
+    this.pointerTo(null);
+  };
+
+  private readonly pageOut = (e: MouseEvent) => {
+    if (!e.relatedTarget && !this.holding) this.pointerTo(null);
+  };
+
+  /** A release in the page, outside every surface. */
+  private readonly pageUp = (e: PointerEvent) => {
+    if (e.pointerType !== "touch" && !e.buttons) this.pointerRelease(e.clientX, e.clientY, e);
+  };
+
+  private readonly pageKey = (e: KeyboardEvent) => this.modsKey(e);
 
   /**
    * A touch's event on a surface where it takes no pointer (SPEC §9.3),
@@ -1564,6 +1851,12 @@ export class HottyAddon implements ITerminalAddon {
     el.addEventListener("pointermove", this.cellsMoved, true);
     el.addEventListener("pointerleave", this.cellsLeft);
     el.addEventListener("focusin", this.focusIn, true);
+    const doc = el.ownerDocument;
+    doc.addEventListener("pointermove", this.pageMoved, true);
+    doc.addEventListener("mouseout", this.pageOut, true);
+    doc.addEventListener("pointerup", this.pageUp, true);
+    doc.addEventListener("keydown", this.pageKey, true);
+    doc.addEventListener("keyup", this.pageKey, true);
     this.pressed = el;
   }
 
@@ -1575,6 +1868,12 @@ export class HottyAddon implements ITerminalAddon {
     }
     this.pressed?.removeEventListener("pointermove", this.cellsMoved, true);
     this.pressed?.removeEventListener("pointerleave", this.cellsLeft);
+    const doc = this.pressed?.ownerDocument;
+    doc?.removeEventListener("pointermove", this.pageMoved, true);
+    doc?.removeEventListener("mouseout", this.pageOut, true);
+    doc?.removeEventListener("pointerup", this.pageUp, true);
+    doc?.removeEventListener("keydown", this.pageKey, true);
+    doc?.removeEventListener("keyup", this.pageKey, true);
     this.cellHold = null;
     this.pressed?.removeEventListener("focusin", this.focusIn, true);
     this.pressed = null;
@@ -1637,7 +1936,7 @@ export class HottyAddon implements ITerminalAddon {
     this.commandCodes.add(e.code);
     if (name !== "paste") {
       e.preventDefault();
-      this.sendCommand(name, k);
+      this.sendCommand(name, k, undefined, e.repeat);
       return true;
     }
     // Native paste supplies text on the cells. A surface's cancelled
@@ -1707,14 +2006,27 @@ export class HottyAddon implements ITerminalAddon {
 
   /** The event `command` (SPEC §10.6): of no surface and no element, with
    * the key that made it where one did. A paste's text is left out where
-   * the clipboard holds none. */
-  private sendCommand(name: string, key?: string, text?: string) {
-    this.send(this.commandMessage(name, key, text));
+   * the clipboard holds none. A held key's repeat may be held, on a screen
+   * that paces them, and merged with others into one with `times`. */
+  private sendCommand(name: string, key?: string, text?: string, repeat = false) {
+    this.sendEvent(this.commandEvent(name, key, text, repeat));
   }
 
+  private commandEvent(name: string, key?: string, text?: string, repeat = false): PaceEvent {
+    return { s: "", e: "command", t: "", detail: { name, key, text: text || undefined }, finger: -1, repeat };
+  }
+
+  /** A command, written where the input queue keeps its place: with what
+   * is held before it, all counted as they go. */
   private commandMessage(name: string, key?: string, text?: string): string {
-    const c = new Control().set("a", "ev").set("e", "command");
-    return encode(c, this.writer.body({ name, key, text: text || undefined }));
+    return this.pacer.pace(performance.now(), [this.commandEvent(name, key, text)]).map((e) => this.encodeEvent(e)).join("");
+  }
+
+  /** What the stream holds goes now, as a round. */
+  private releaseStream() {
+    const now = performance.now();
+    this.pacer.release(now, "");
+    this.writeEvents(this.pacer.pace(now, []));
   }
 
   // --- The program's menu (SPEC §10.7) --------------------------------------
@@ -1975,6 +2287,11 @@ export class HottyAddon implements ITerminalAddon {
     this.heard = caps;
     this.lastPointer = "";
     this.version = String(caps.v);
+    // A 0.10 session paces nothing (SPEC §9.10): what was held goes now.
+    if (!this.paces()) {
+      for (const s of [...this.surfaces.keys(), ""]) this.setPaced(s, false);
+      this.editPace.normal = this.editPace.alternate = false;
+    }
     this.told = { cellW, cellH, font: this.font() };
     return caps;
   }
@@ -2013,7 +2330,7 @@ export class HottyAddon implements ITerminalAddon {
     }
     if (Object.keys(changed).every((k) => k === "scale")) return;
     this.heard = { ...heard, ...changed };
-    this.send(encode(new Control().set("a", "ev").set("e", "caps"), this.writer.body(changed)));
+    this.sendEvent({ s: "", e: "caps", t: "", detail: changed, finger: -1 });
   }
 }
 

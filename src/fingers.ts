@@ -90,15 +90,11 @@ export class Fingers {
   private readonly win: Window;
   private readonly host: FingersHost;
   private readonly engage?: (e: TouchEvent) => boolean;
-  /** Several fingers; otherwise, as in a 0.9 session, a second finger ends
-   * what the first began. */
-  private readonly multi: () => boolean;
 
-  constructor(target: EventTarget, win: Window, host: FingersHost, engage?: (e: TouchEvent) => boolean, multi: () => boolean = () => true) {
+  constructor(target: EventTarget, win: Window, host: FingersHost, engage?: (e: TouchEvent) => boolean) {
     this.win = win;
     this.host = host;
     this.engage = engage;
-    this.multi = multi;
     const on = (type: string, f: (e: TouchEvent) => void, passive: boolean) => {
       const l = (e: Event) => f(e as TouchEvent);
       target.addEventListener(type, l, { capture: true, passive });
@@ -159,12 +155,6 @@ export class Fingers {
         continue;
       }
       if (f.alone) continue;
-      if (!this.multi()) {
-        this.host.dragCancel();
-        this.fingers.clear();
-        this.over = true;
-        return;
-      }
       const g = this.gesture;
       if (g && !g.pending) {
         // A finger outside the element does nothing until it lifts.
@@ -184,7 +174,7 @@ export class Fingers {
         continue;
       }
       if (others.some((o) => o.mode === "pan" || o.mode === "taken")) {
-        // A pan with a second finger: the host's, as in 0.9.
+        // A pan with a second finger: the host's.
         this.host.dragCancel();
         this.fingers.clear();
         this.gesture = null;

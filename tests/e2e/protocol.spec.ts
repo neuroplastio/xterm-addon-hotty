@@ -12,15 +12,15 @@ import { cell, cmd, delta, deltaCmd, open, send, surface, take, write } from "./
 
 test.beforeEach(async ({ page }) => open(page));
 
-test("a=q answers with capabilities: the fields of 0.10, and none of 0.2's", async ({ page }) => {
-  await send(page, { a: "q", v: "0.10" });
+test("a=q answers with capabilities: the fields of 0.11, and none of 0.2's", async ({ page }) => {
+  await send(page, { a: "q", v: "0.11" });
   const { msgs } = await take(page);
   // A query is answered without `n` or `q` (SPEC §3.5).
   expect(msgs).toHaveLength(1);
   expect(msgs[0]!.get("a")).toBe("ok");
   const caps = msgs[0]!.body as Record<string, unknown> & { cellcss: { w: Float; h: Float }; limits: Record<string, number> };
   expect(Object.keys(caps).sort()).toEqual(["cellcss", "edit", "features", "host", "limits", "mod", "net", "scale", "scheme", "v", "version"]);
-  expect(caps.v).toBe("0.10");
+  expect(caps.v).toBe("0.11");
   expect(caps.host).toBe(HOST);
   expect(caps.version).toBe(VERSION);
   // The cell in CSS pixels, and a float even when whole (SPEC §3.3, §4).
@@ -29,7 +29,7 @@ test("a=q answers with capabilities: the fields of 0.10, and none of 0.2's", asy
   expect(caps.scale).toStrictEqual(new Float(1));
   expect(caps.scheme).toBe("dark");
   // What the addon does of the optional features.
-  expect(caps.features).toEqual(["passthrough", "count", "menu"]);
+  expect(caps.features).toEqual(["passthrough", "count", "menu", "hover"]);
   // The limit it enforces on a message, decoded (SPEC §13).
   expect(caps.limits.message).toBe(MAX_COMMAND);
 });
@@ -70,7 +70,7 @@ for seq in sys.stdin.buffer.read().split(b"\\x1b\\\\"):
 print(json.dumps(out))
 `;
   const out = JSON.parse(execFileSync("python3", ["-c", script], { input: stream, encoding: "utf8" }));
-  expect(out).toEqual([{ v: "0.10", scale: "float", cell: ["float", "float"], features: ["passthrough", "count", "menu"] }, { code: "ENOENT" }, { code: "EVERSION" }]);
+  expect(out).toEqual([{ v: "0.10", scale: "float", cell: ["float", "float"], features: ["passthrough", "count", "menu", "hover"] }, { code: "ENOENT" }, { code: "EVERSION" }]);
 });
 
 test("a query lists the versions the program speaks: the addon answers in the highest it shares, and keeps both (SPEC §4, §15)", async ({ page }) => {
@@ -81,17 +81,17 @@ test("a query lists the versions the program speaks: the addon answers in the hi
     return msgs[0]!;
   };
   // 0.10 is not 0.1: versions compare as numbers, not as text.
-  for (const [v, in_] of [["0.9,0.10", "0.10"], ["0.10,0.9", "0.10"], ["0.9", "0.9"], ["0.10", "0.10"], ["0.1,0.9", "0.9"], ["0.8,0.9", "0.9"], ["0.9,99.0", "0.9"]] as const) {
+  for (const [v, in_] of [["0.10,0.11", "0.11"], ["0.11,0.10", "0.11"], ["0.10", "0.10"], ["0.11", "0.11"], ["0.1,0.10", "0.10"], ["0.9,0.10", "0.10"], ["0.10,99.0", "0.10"]] as const) {
     const m = await answers(v);
     expect(m.get("a"), v).toBe("ok");
     expect((m.body as { v: string }).v, v).toBe(in_);
   }
-  // A 0.8 program finds no host: this host speaks 0.9 and 0.10 (SPEC §15). The detail
+  // A 0.9 program finds no host: this host speaks 0.10 and 0.11 (SPEC §15). The detail
   // lists the versions the addon speaks, lowest first, as a query does.
-  for (const v of ["0.8", "0.7", "0.1", "0.2"]) {
+  for (const v of ["0.9", "0.8", "0.1", "0.2"]) {
     const m = await answers(v);
     expect(m.get("a"), v).toBe("err");
-    expect(m.body, v).toEqual({ code: "EVERSION", detail: "0.9,0.10" });
+    expect(m.body, v).toEqual({ code: "EVERSION", detail: "0.10,0.11" });
   }
 });
 
@@ -536,7 +536,7 @@ const cssCell = (page: Page) =>
 test("a font or theme change re-lays out every surface, and a program that asked for the capabilities hears `caps`", async ({ page }) => {
   await send(page, { a: "doc", s: "x", q: "2" }, "<p id=p>x</p>");
   await send(page, { a: "place", s: "x", c: "20", r: "3", q: "2" });
-  await send(page, { a: "q", n: "1", v: "0.9" });
+  await send(page, { a: "q", n: "1", v: "0.11" });
   await take(page);
   const box = page.locator('.hotty-surface[data-surface="x"]');
   const w0 = (await box.boundingBox())!.width;
@@ -561,7 +561,7 @@ test("a font or theme change re-lays out every surface, and a program that asked
   expect((caps as { get(k: string): string | undefined }).get("t")).toBeUndefined();
   // A reply to a later query is what the program now hears, and a change
   // that leaves it as it is sends nothing.
-  await send(page, { a: "q", v: "0.9" });
+  await send(page, { a: "q", v: "0.11" });
   const again = (await take(page)).msgs[0]!.body as { cellcss: { w: Float }; scheme: string };
   expect(again.scheme).toBe("light");
   expect(again.cellcss.w.value).toBe(w);
@@ -585,7 +585,7 @@ test("a browser's zoom keeps the font and sends nothing: the cell moves by devic
   // would, and draws again.
   await send(page, { a: "doc", s: "x", q: "2" }, "<p>x</p>");
   await send(page, { a: "place", s: "x", c: "20", r: "3", q: "2" });
-  await send(page, { a: "q", n: "1", v: "0.9" });
+  await send(page, { a: "q", n: "1", v: "0.11" });
   await take(page);
   await page.evaluate(() => {
     const t = window.hotty.term as unknown as {
@@ -615,7 +615,7 @@ test("a browser's zoom keeps the font and sends nothing: the cell moves by devic
   await expect.poll(() => root.evaluate((el) => getComputedStyle(el).getPropertyValue("--hotty-px"))).toBe("0.5px");
   await page.waitForTimeout(400);
   expect((await take(page)).msgs.filter((m) => m.get("e") === "caps")).toEqual([]);
-  await send(page, { a: "q", v: "0.9" });
+  await send(page, { a: "q", v: "0.11" });
   expect(((await take(page)).msgs[0]!.body as { scale: Float }).scale).toStrictEqual(new Float(2));
 });
 

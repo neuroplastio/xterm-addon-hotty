@@ -154,11 +154,15 @@ export function unpack(b: Uint8Array): unknown {
  * map with these fields. The same as a vector's `types`
  * (conformance/README.md). No field is bin, a timestamp or an extension.
  */
-export type Type = "int" | "float" | "str" | "bool" | [Type] | { [field: string]: Type };
+/** A field's type; `point` is a precise drag's point, an array of three
+ * ints (SPEC §9.1). */
+export type Type = "int" | "float" | "str" | "bool" | "point" | [Type] | { [field: string]: Type };
 
 const AREA: Type = { c: "int", r: "int", w: "int", h: "int" };
 const DRAG: Type = { c: "int", r: "int", mods: "int", x: "int", y: "int", tx: "int", ty: "int", finger: "int" };
-/** The 0.10 draft 0.10: a gesture's detail. */
+/** A precise drag's points and a pen's pressure at each (SPEC §9.1). */
+const PATH: Type = { pts: ["point"], pressure: ["float"] };
+/** A gesture's detail. */
 const GESTURE: Type = { c: "int", r: "int", x: "int", y: "int", fingers: "int", mods: "int", scale: "float", angle: "float" };
 
 /** SPEC §3.6: an error's body. */
@@ -181,10 +185,10 @@ export const CAPS: Type = {
 
 /** SPEC §9: each event kind's detail; the kinds not here carry none. */
 export const DETAIL: Record<string, Type> = {
-  click: { href: "str", url: "str", value: "str", area: AREA, mods: "int", count: "int", pointer: "str" },
-  contextmenu: { area: AREA, c: "int", r: "int", mods: "int", pointer: "str" },
-  auxclick: { button: "int", area: AREA, c: "int", r: "int", mods: "int", href: "str", url: "str", value: "str" },
-  press: { button: "int", area: AREA, c: "int", r: "int", mods: "int", pointer: "str" },
+  click: { href: "str", url: "str", value: "str", area: AREA, mods: "int", count: "int", pointer: "str", x: "int", y: "int" },
+  contextmenu: { area: AREA, c: "int", r: "int", mods: "int", pointer: "str", x: "int", y: "int" },
+  auxclick: { button: "int", area: AREA, c: "int", r: "int", mods: "int", href: "str", url: "str", value: "str", x: "int", y: "int" },
+  press: { button: "int", area: AREA, c: "int", r: "int", mods: "int", pointer: "str", x: "int", y: "int" },
   change: { checked: "bool", value: "str", rev: "int" },
   input: { value: "str", rev: "int", sel: ["int"] },
   caret: { sel: ["int"], rev: "int" },
@@ -194,13 +198,14 @@ export const DETAIL: Record<string, Type> = {
   gesture: GESTURE,
   gestureend: GESTURE,
   pointer: { pointer: "str" },
-  drag: DRAG,
-  dragend: { ...DRAG, cut: "bool" },
+  drag: { ...DRAG, ...PATH },
+  dragend: { ...DRAG, ...PATH, cut: "bool" },
   wheel: { dx: "float", dy: "float", c: "int", r: "int", x: "int", y: "int", mods: "int", pointer: "str", precise: "bool" },
   fit: { r: "int" },
   hover: { c: "int", r: "int", out: "bool" },
+  move: { c: "int", r: "int", x: "int", y: "int", mods: "int", pointer: "str", out: "bool" },
   view: { in: { "*": AREA }, end: "bool" },
-  command: { name: "str", key: "str", text: "str" },
+  command: { name: "str", key: "str", text: "str", times: "int" },
   caps: CAPS,
 };
 
@@ -219,6 +224,7 @@ export function mistyped(v: unknown, t: Type, others: "fail" | "skip" = "fail", 
   if (t === "float") return is(v instanceof Float);
   if (t === "str") return is(typeof v === "string");
   if (t === "bool") return is(typeof v === "boolean");
+  if (t === "point") return is(Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === "number" && Number.isSafeInteger(n)));
   if (Array.isArray(t)) {
     if (!Array.isArray(v)) return is(false);
     for (const [i, x] of v.entries()) {

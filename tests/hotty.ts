@@ -29,7 +29,7 @@ export function readVectors() {
   // released contract, independent of later work in the checkout.
   const src = process.env.HOTTY_DIR
     ? readFileSync(join(HOTTY_DIR, "conformance/vectors.json"), "utf8")
-    : execFileSync("git", ["-C", HOTTY_DIR, "show", "v0.10.0:conformance/vectors.json"], { encoding: "utf8", maxBuffer: 8 << 20 });
+    : execFileSync("git", ["-C", HOTTY_DIR, "show", "v0.11.0:conformance/vectors.json"], { encoding: "utf8", maxBuffer: 8 << 20 });
   return JSON.parse(src, (_key: string, v: unknown, context?: { source?: string }) => {
     if (typeof v !== "number") return v;
     if (context?.source === undefined) throw new Error("JSON.parse gives the reviver no source text: run the Node mise.toml pins");

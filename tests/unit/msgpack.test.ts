@@ -186,10 +186,15 @@ for (const v of vectors.decode.filter((v: { bodies?: unknown; requires?: string[
         fails = ["reader", (err as Error).message];
       }
       // What an SDK fills from a body (SDK.md §3.9): these from any event's,
-      // and a view's areas only from a view's. A message that lists none of
-      // them (a click's, read for a view) says nothing of the body.
-      const event = ["value", "checked", "rev", "sel", "fields", "link", "size", "fit_rows", "drag", "hover", "area", "c", "r", ...(e === "view" ? ["view"] : [])];
-      const listed = event.filter((k) => m.event !== undefined && k in m.event);
+      // a view's areas only from a view's, and a drag's, a hover's and a
+      // move's only from their kinds', which fill them whenever the body
+      // decodes. A step may be absent from a body that decodes, and so says
+      // nothing. A message that lists none of them (a click's, read for a
+      // view) says nothing of the body.
+      const own = { drag: ["dragstart", "drag", "dragend"], hover: ["hover"], move: ["move"] } as Record<string, string[]>;
+      const owned = Object.keys(own).filter((k) => own[k]!.includes(e) && m.event !== undefined && k in m.event);
+      const event = ["value", "checked", "rev", "sel", "fields", "link", "size", "fit_rows", "area", "c", "r", ...(e === "view" ? ["view"] : [])];
+      const listed = owned.length ? owned : event.filter((k) => m.event !== undefined && k in m.event);
       if (m.caps === undefined && m.reply === undefined && listed.length === 0) return;
       const filled = m.caps != null || m.reply?.code != null || m.reply?.detail != null || listed.some((k) => m.event[k] != null);
       const at = `message ${i + 1}: ${a} ${e}${fails ? ` (${fails[1]})` : ""}`;
@@ -229,7 +234,7 @@ print(json.dumps(out))
 `;
   const out = JSON.parse(execFileSync("python3", ["-c", script], { input: stream, encoding: "utf8" }));
   assert.deepEqual(out, [
-    [{ c: -2, r: 300, x: 3, y: null, tx: null, ty: null }, 5],
+    [{ c: -2, r: 300, x: 3, y: null, tx: null, ty: null, points: null, pressure: null }, 5],
     [["next", null], { c: 0, r: 1, w: 10, h: 2 }],
     [true, null],
     [["q", "hi"], ["q", "again"]],
