@@ -354,7 +354,10 @@ export class Window {
   private gap = 0;
   private gapAt = 0;
   private hasGap = false;
+  /** When the last answer came, and whether its round waited at the
+   * program. */
   private lastAt: number | null = null;
+  private waited = false;
 
   /** The rounds that may be out, at least 1. */
   get size(): number {
@@ -428,14 +431,18 @@ export class Window {
       this.latencies = push(this.latencies, since(now, r.at), LATENCY_COUNT);
       full ||= r.full;
     }
-    // An answer to a round that was out when the last answer came is to
-    // rounds out together: the time between the two is the program's pace,
-    // or the rate rounds went at, a frame or more, when it keeps up. The
-    // median of the latest needs a few, so one slow read, or a late answer
-    // on a jittery link, does not set the pace. A round that went after the
-    // last answer came says nothing of it.
-    if (this.lastAt !== null && answered[0]!.at < this.lastAt) {
-      this.paces = push(this.paces, Math.max(since(now, this.lastAt), frame), PACE_COUNT);
+    // A round waited at the program when its latency passes the base by
+    // more than half a frame. Between two answers whose rounds both
+    // waited, the program was busy: their gap is its pace. A round that
+    // went while the window was full and did not wait was read at once: 0.
+    // Any other gap is the host's own spacing, which says nothing of the
+    // program. The median of the latest needs a few, so one slow read, or
+    // a late answer on a jittery link, does not set the pace.
+    const waited = since(now, answered[0]!.at) > this.base() + frame / 2;
+    const sample = this.lastAt !== null && waited && this.waited ? since(now, this.lastAt) : full && !waited ? 0 : null;
+    this.waited = waited;
+    if (sample !== null) {
+      this.paces = push(this.paces, sample, PACE_COUNT);
       if (this.paces.length >= PACES_TRUSTED) {
         const sorted = [...this.paces].sort((x, y) => x - y);
         this.gap = sorted[Math.floor(sorted.length / 2)]!;
@@ -468,7 +475,9 @@ export class Window {
     };
     // A program that keeps up has a round waiting while it renders the
     // last, as it would unpaced: it never waits for the host.
-    if (this.hasGap && since(now, this.gapAt) < GAP_STALE && this.gap !== 0) return over(this.gap, this.gap <= frame ? 2 : 1);
+    // The pace counts as a frame at least: a program that keeps up reads
+    // each round as it comes.
+    if (this.hasGap && since(now, this.gapAt) < GAP_STALE) return over(Math.max(this.gap, frame), this.gap <= frame ? 2 : 1);
     return over(frame, 2);
   }
 }

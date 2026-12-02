@@ -8,10 +8,11 @@ import { Float, float } from "../../src/msgpack.ts";
 
 const frame = DEFAULT_FRAME;
 
-/** The window after `run` ms, rounds sent whenever there is room, at most
- * one a frame, to a program `oneway` ms away that reads every round arrived,
- * handles them in `service(at)` ms, and answers once; and the longest a
- * round waited in it. */
+/** The window over the last 2 s of `run` ms (its median: a window probes up
+ * and back), rounds sent whenever there is room, at most one a frame, to a
+ * program `oneway` ms away that reads every round arrived, handles them in
+ * `service(at)` ms, and answers once; and the longest a round waited in
+ * it. */
 function settle(oneway: number, run: number, service: (at: number) => number, jitter: (k: number) => number = () => 0): [number, number] {
   type Arrival = { at: number; count: number };
   const w = new Window();
@@ -21,6 +22,7 @@ function settle(oneway: number, run: number, service: (at: number) => number, ji
   let worst = 0;
   let count = 0;
   let reads = 0;
+  const windows: number[] = [];
   for (let now = 0; now < run; now++) {
     while (answers.length && answers[0]!.at <= now) {
       w.answer(now, frame, answers[0]!.count, count);
@@ -47,9 +49,14 @@ function settle(oneway: number, run: number, service: (at: number) => number, ji
       w.send(now, frame, 0, count);
       arriving.push({ at: now + oneway, count });
     }
+    if (now + 2000 >= run) windows.push(w.size);
   }
-  return [w.size, worst];
+  windows.sort((a, b) => a - b);
+  return [windows[Math.floor(windows.length / 2)]!, worst];
 }
+
+/** Up to `max` ms late each way back, the same lateness for the same read. */
+const late = (max: number) => (k: number) => Number((BigInt(k) * 2_654_435_761n) % BigInt(max + 1));
 
 test("one slow read does not hold a far window shut", () => {
   const [w] = settle(80, 2000, (at) => (at >= 300 && at < 310 ? 120 : 4));
@@ -57,8 +64,33 @@ test("one slow read does not hold a far window shut", () => {
 });
 
 test("a jittery far link is not the program's pace", () => {
-  const [w] = settle(80, 5000, () => 4, (k) => Number((BigInt(k) * 2_654_435_761n) % 21n));
+  const [w] = settle(80, 5000, () => 4, late(20));
   assert.ok(w >= 8, String(w));
+});
+
+test("a link jittering past two frames is not the program's pace", () => {
+  // Answers that come late together with the ones behind them are the
+  // link's, not the program's: the window still fills the link.
+  let [w] = settle(80, 8000, () => 4, late(40));
+  assert.ok(w >= 9 && w <= 11, String(w));
+  [w] = settle(20, 8000, () => 4, late(40));
+  assert.equal(w, 3);
+});
+
+test("a far window grows back once the program keeps up", () => {
+  // 50 ms a read for 2 s, then 3 ms: answers that no longer wait are the
+  // program keeping up, though they come as the host sent.
+  const service = (at: number) => (at < 2000 ? 50 : 3);
+  let [w] = settle(80, 5000, service);
+  assert.ok(w >= 9 && w <= 11, String(w));
+  [w] = settle(80, 5000, service, late(20));
+  assert.ok(w >= 9 && w <= 11, String(w));
+});
+
+test("a far window shrinks once the program slows", () => {
+  const [w, worst] = settle(80, 5000, (at) => (at < 2000 ? 3 : 50));
+  assert.ok(w >= 3 && w <= 5, String(w));
+  assert.ok(worst < 50 * 2 + 17, String(worst));
 });
 
 test("a near program is not held a frame", () => {
@@ -134,7 +166,7 @@ test("a far program that keeps up fills the link a round a frame", () => {
 
 test("a far slow program gets what the link holds at its pace", () => {
   const [w, worst] = settle(80, 5000, () => 50);
-  assert.ok(w >= 3 && w <= 8, String(w));
+  assert.ok(w >= 3 && w <= 5, String(w));
   assert.ok(worst < 50 * 2 + 17, String(worst));
 });
 
