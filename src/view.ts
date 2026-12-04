@@ -181,6 +181,25 @@ export function rendered(el: Element): boolean {
   return el.getClientRects().length > 0 && style(el).visibility === "visible";
 }
 
+/** `data-view-margin`: how far beyond each side of a box an element counts
+ * as in it, as `IntersectionObserver`'s `rootMargin` has it. */
+export type Margin = [top: Side, right: Side, bottom: Side, left: Side];
+type Side = { n: number; percent: boolean };
+
+/** One to four lengths in px or percentages, in CSS's `margin` order; null
+ * for anything else. */
+export function parseMargin(text: string | null): Margin | null {
+  const parts = text?.trim().split(/\s+/) ?? [];
+  if (!parts.length || parts.length > 4) return null;
+  const sides = parts.map((p) => {
+    const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(p);
+    return m && (m[2] || Number(m[1]) === 0) ? { n: Number(m[1]), percent: m[2] === "%" } : null;
+  });
+  if (!sides.every((s) => s !== null)) return null;
+  const [t, r = t!, b = t!, l = r] = sides as Side[];
+  return [t!, r, b, l];
+}
+
 /**
  * Whether some of `el`'s border box is shown (SPEC §9.5): inside `shown`,
  * the placement's window within the viewport, and inside the scrollport of
@@ -188,9 +207,19 @@ export function rendered(el: Element): boolean {
  * sees it. An element thinner than that along an axis, an empty one, is
  * shown along it where it lies inside, as a cell's top edge is the cell's.
  */
-export function shows(el: Element, shown: Rect, tol: (edge: number, axis: Axis) => number): boolean {
-  const clip = { ...shown };
-  for (const box of holders(el).boxes) {
+export function shows(el: Element, shown: Rect, tol: (edge: number, axis: Axis) => number, margin: Margin | null = null): boolean {
+  const boxes = holders(el).boxes;
+  // With a margin, in view is near the root: the nearest box that clips the
+  // element, else what is shown, grown by it, whatever holds the root.
+  const root = margin && boxes.find((box) => clips(style(box), "x") || clips(style(box), "y"));
+  let clip = { ...shown };
+  if (margin) {
+    const of = root ? port(root) : shown;
+    const [w, h] = [of.right - of.left, of.bottom - of.top];
+    const [t, r, b, l] = margin.map((s, i) => (s.percent ? (s.n / 100) * (i % 2 ? w : h) : s.n)) as [number, number, number, number];
+    clip = { left: of.left - l, top: of.top - t, right: of.right + r, bottom: of.bottom + b };
+  }
+  for (const box of margin ? [] : boxes) {
     const s = style(box);
     const [x, y] = [clips(s, "x"), clips(s, "y")];
     if (!x && !y) continue;

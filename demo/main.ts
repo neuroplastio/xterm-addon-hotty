@@ -63,7 +63,10 @@ const noCopy = params.get("copy") === "0";
 // `?scroll=page`: the page scrolls, not the terminal, which is as tall as
 // three windows.
 const pageScrolls = params.get("scroll") === "page";
-if (pageScrolls) Object.assign(document.getElementById("term")!.style, { position: "static", margin: "8px", height: "300vh" });
+if (pageScrolls) {
+  Object.assign(document.getElementById("term")!.style, { position: "static", margin: "8px", height: "300vh" });
+  for (const el of [document.documentElement, document.body]) Object.assign(el.style, { height: "auto", overflow: "visible", overscrollBehavior: "auto" });
+}
 const hotty = new HottyAddon({
   onFrame: (f) => frames.push(f),
   onInvalid: (r) => invalid.push(r),

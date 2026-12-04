@@ -163,7 +163,7 @@ const DRAG: Type = { c: "int", r: "int", mods: "int", x: "int", y: "int", tx: "i
 /** A precise drag's points and a pen's pressure at each (SPEC §9.1). */
 const PATH: Type = { pts: ["point"], pressure: ["float"] };
 /** A gesture's detail. */
-const GESTURE: Type = { c: "int", r: "int", x: "int", y: "int", fingers: "int", mods: "int", scale: "float", angle: "float" };
+const GESTURE: Type = { c: "int", r: "int", x: "int", y: "int", fingers: "int", mods: "int", scale: "float", rotation: "float" };
 
 /** SPEC §3.6: an error's body. */
 export const ERROR: Type = { code: "str", detail: "str" };
@@ -196,11 +196,13 @@ export const DETAIL: Record<string, Type> = {
   dragstart: { ...DRAG, button: "int", pointer: "str" },
   gesturestart: { ...GESTURE, pointer: "str" },
   gesture: GESTURE,
-  gestureend: GESTURE,
+  gestureend: { ...GESTURE, to: "str", translation: ["float"], origin: ["float"] },
   pointer: { pointer: "str" },
   drag: { ...DRAG, ...PATH },
-  dragend: { ...DRAG, ...PATH, cut: "bool" },
-  wheel: { dx: "float", dy: "float", c: "int", r: "int", x: "int", y: "int", mods: "int", pointer: "str", precise: "bool" },
+  coastend: { translation: ["float"] },
+  dragend: { ...DRAG, ...PATH, cut: "bool", translation: ["float"], velocity: ["float"], to: "str" },
+  scrollsnapchanging: { to: "str" },
+  wheel: { offset: ["float"], dx: "float", dy: "float", c: "int", r: "int", x: "int", y: "int", mods: "int", pointer: "str", precise: "bool" },
   fit: { r: "int" },
   hover: { c: "int", r: "int", out: "bool" },
   move: { c: "int", r: "int", x: "int", y: "int", mods: "int", pointer: "str", out: "bool" },

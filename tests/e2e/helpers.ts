@@ -105,6 +105,26 @@ export function sansArea(detail: unknown): unknown {
   return Object.keys(rest).length ? rest : null;
 }
 
+/**
+ * An event's detail without a `dragend`'s `translation` and `velocity`
+ * (SPEC §9.1), for tests of other things, which leave them to the
+ * conformance vectors and `feedback.spec.ts`. Both are still checked to be
+ * two floats.
+ */
+export function sansMotion(detail: unknown): unknown {
+  if (detail === null || typeof detail !== "object" || !("translation" in detail)) return detail;
+  // A gestureend's, which no speed comes with.
+  if ("origin" in detail) {
+    const { translation: _, origin: __, ...rest } = detail as { translation: unknown; origin: unknown };
+    return rest;
+  }
+  const { translation, velocity, ...rest } = detail as { translation: unknown; velocity: unknown };
+  for (const [k, v] of Object.entries({ translation, velocity })) {
+    if (!Array.isArray(v) || v.length !== 2) throw new Error(`${k} is not two floats: ${JSON.stringify(v)}`);
+  }
+  return Object.keys(rest).length ? rest : null;
+}
+
 /** The centre of the screen's cell `[c, r]`, from 0 at its top left, in the
  * page: where a touch step without `s` touches (SPEC §9.6). */
 export async function screenPoint(page: Page, at: [number, number]): Promise<[number, number]> {

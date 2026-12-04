@@ -16,8 +16,14 @@ import { DRAG_SLOP, LONG_PRESS_MS, panBlocked, type TouchBegin, touchPans } from
 import { parseSteps, stepAt } from "./steps.ts";
 import { CLIP, MEASURE, rootTouchAction, scrollCss, UNCLIPPED } from "./hostcss.ts";
 import { type DeltaError, Deltas, type Op, type Reveal } from "./delta.ts";
-import { atEnd, rendered, reveal, shows, slack } from "./view.ts";
+import { atEnd, rendered, reveal, shows, slack, parseMargin } from "./view.ts";
 import { Resolver } from "./resolver.ts";
+import { coastFor } from "./coast.ts";
+import { Hold, type Part } from "./hold.ts";
+import { Ink } from "./ink.ts";
+import { Live } from "./live.ts";
+import { Motion } from "./motion.ts";
+import { type Geometry, HEADING, parseRelease, parseZoom, type Release, settle, type Settled, settleZoom } from "./release.ts";
 import { type Body, type Float, float, type Value } from "./msgpack.ts";
 import { cspSources, intersect, parse, type Policy } from "./network.ts";
 import { NO_BASE, type Store } from "./resources.ts";
@@ -79,7 +85,9 @@ export interface SurfaceHost {
   store: Store;
   /** Sends a hotty message (an event) to the program, with its detail
    *  (SPEC §9), if it has one. */
-  event(surface: string, kind: string, target: string, detail?: Body): void;
+  event(surface: string, kind: string, target: string, detail?: Body, mark?: (count: number) => void, follows?: boolean): void;
+  /** Whether the surface is paced (SPEC §9.10). */
+  paced(surface: string): boolean;
   /** A key the surface does not use (a keydown or its keyup), for the
    *  terminal to send to the program as if typed there (SPEC §10.2). */
   key(e: KeyboardEvent): void;
@@ -203,6 +211,24 @@ interface Drag {
   clicks: number;
   /** A precise drag's (`path`, SPEC §9.1). */
   path?: DragPath;
+  motion: Motion;
+  /** What the host shows of it (SPEC §9.11), on a paced surface. */
+  part: Part | null;
+  /** Its element's `data-release`, on a paced surface, and where that
+   * measures from. */
+  release: Release | null;
+  geometry: Geometry | null;
+  /** The `to` last told, or the one it began with; null where nothing asks
+   * where it is heading. */
+  heading: string | null;
+}
+
+/** A touch's pointer, whose events have the moves the browser coalesced
+ * out of its touch events: where it was last, and those not yet taken. */
+interface Track {
+  x: number;
+  y: number;
+  queue: { x: number; y: number; t: number }[];
 }
 
 /** A precise drag's points since the event before (SPEC §9.1): each `[x,
@@ -448,9 +474,17 @@ export class Surface {
   private readonly touchDrags = new Map<number, Drag>();
   /** A gesture under way: its element, its steps, and the
    * transform at its start and as last sent. */
+  /** The press under way stopped a coast. */
+  private caught = false;
+  /** Drags a gesture took over: held until its end is answered. */
+  private takenOver: Part[] = [];
   private gest: {
     el: Element; id: string; steps: Steps | null; mods: number | undefined;
     d0: number; a0: number; scale0: number; angle0: number; fingers: number; lastAngle: number;
+    part: Part | null;
+    /** The centre's travel when the finger count last changed, and where
+     * the centre was then. */
+    origin: [number, number]; travel0: [number, number]; centre0: [number, number]; travel: [number, number];
     now: Record<string, Value | undefined>; sent: string; raf: number;
   } | null = null;
   /** The kind of pointer of the input under way: `mouse`, `pen` or
@@ -460,10 +494,13 @@ export class Surface {
    * since the last `wheel` sent, and the frame that sends them. */
   /** The element the wheel gesture under way is for (`wheelFor`). */
   private wheelEl: Element | null = null;
-  private wheelIn: { el: Element; id: string; dx: number; dy: number; mods: number | undefined; precise: boolean; x: number; y: number; raf: number } | null = null;
+  private wheelIn: { el: Element; id: string; dx: number; dy: number; mods: number | undefined; precise: boolean; x: number; y: number; raf: number;
+    /** With `data-wheel="move"`: the element's layout box, and what the
+     * host shows of this event's wheels. */
+    box: DOMRect | null; part: Part | null } | null = null;
   /** Whether the wheel gesture under way is a touchpad's (or another
    * device's that scrolls by pixels), and when its last event came. */
-  private wheelKind = { precise: false, at: -Infinity };
+  private wheelKind = { precise: false, ctrl: false, at: -Infinity };
   /** A touch that may become a long press on an element that takes it
    * (SPEC §9.1): where and when it began, and the timer that makes it one.
    * `done` once it has: the touch is the surface's to its lift. */
@@ -570,6 +607,8 @@ export class Surface {
    * SPEC §9.5), as `checkView` compares it, across placements; null when it
    * has heard nothing of this document. */
   private viewSent: string | null = null;
+  /** The elements it named in view. */
+  private viewIds: string | null = null;
   /** What is in view may have changed since the last check. */
   private viewDirty = false;
   /** The frame a check waits for. */
@@ -587,6 +626,10 @@ export class Surface {
    * not at the position the browser is drawing (SPEC §6.1). */
   private scrollDestinations = new Map<Element, { left: number; top: number }>();
   private restTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private readonly live: Live;
+  private readonly hold: Hold;
+  private readonly tracks = new Map<number, Track>();
 
   constructor(name: string, host: SurfaceHost, hostCss: string, scheme: Scheme) {
     this.name = name;
@@ -641,6 +684,11 @@ export class Surface {
     this.restyle();
     this.resolver = new Resolver(host.store);
     this.deltas = new Deltas(doc, this.resolver, (el, where) => this.reveal(el, where), (el) => this.valueSet(el), (el, action) => this.scrollAction(el, action));
+    this.live = new Live(this.resolver);
+    this.hold = new Hold(this.live, () => this.requestView(), {
+      now: () => performanceNow(this.doc),
+      frame: (f) => this.frame.ownerDocument.defaultView!.requestAnimationFrame(f),
+    });
     this.listen();
   }
 
@@ -664,6 +712,7 @@ export class Surface {
   setDocument(html: string, detached = false, axes = 0) {
     this.scrollDestinations.clear();
     if (detached) this.detach();
+    this.hold.clear();
     const scrolled = this.axes !== 0;
     this.axes = axes;
     const parsed = new DOMParser().parseFromString(html, "text/html");
@@ -706,12 +755,46 @@ export class Surface {
   delta(ops: Op[]): DeltaError | null {
     if (ops.some((o) => o.op !== "scroll")) this.scrollDestinations.clear();
     try {
-      return this.editDocument(() => this.deltas.apply(ops));
+      const error = this.asProgram(() => this.editDocument(() => this.deltas.apply(ops)));
+      this.hold.rebind(this.doc);
+      return error;
     } finally {
       if (this.detachedState) this.sync();
       else this.clip();
       this.relayout();
+      this.hold.redraw();
     }
+  }
+
+  /** Runs `f` with the document as the program has it, without what the
+   * host shows on it (SPEC §9.11). */
+  asProgram<T>(f: () => T): T {
+    return this.live.lifted(f);
+  }
+
+  /** The program answered this surface's events up to `ack`. */
+  answered(ack: number) {
+    this.hold.answered(ack);
+  }
+
+  /** The surface is paced no more: it shows nothing of its own. */
+  dropFeedback() {
+    this.hold.clear();
+  }
+
+  look(id: string, props: string[]): { props: Record<string, number | null>; attrs: Record<string, string | null>; active: boolean; ink: boolean } | null {
+    const el = this.doc.getElementById(id);
+    if (!el) return null;
+    const names = ["--hotty-translate-x", "--hotty-translate-y", "--hotty-scale", "--hotty-rotate", "--hotty-origin-x", "--hotty-origin-y", ...props];
+    return {
+      props: Object.fromEntries(names.map((name) => {
+        const v = this.live.prop(el, name);
+        return [name, v === null ? null : Number(v)];
+      })),
+      attrs: Object.fromEntries(["aria-busy", "data-hotty-drag"].map((name) => [name, el.getAttribute(name)])),
+      active: el.matches(":active"),
+      ink: this.hold.inked(el),
+    };
   }
 
   private editDocument<T>(edit: () => T): T {
@@ -738,6 +821,7 @@ export class Surface {
       this.detachedState = true; // from here on, emit() sends nothing
       this.buttonHold = null;
       this.dropDrag(); // it ends with nothing more reported (SPEC §9.1)
+      this.hold.clear();
       const had = (this.keyboard && this.waiting === null) || this.frameFocused();
       this.prefix = false;
       this.keyboard = false;
@@ -970,18 +1054,19 @@ export class Surface {
   private requestView() {
     if (!this.placed) return;
     this.viewDirty = true;
-    if (this.viewFrame || this.moving.size || !this.shown) return;
+    if (this.viewFrame || !this.shown) return;
     this.viewFrame = this.frame.ownerDocument.defaultView!.requestAnimationFrame(() => {
       this.viewFrame = 0;
       this.checkView();
     });
   }
 
-  /** A box scrolled (SPEC §9.5): what is in view waits for it to rest. */
+  /** A box scrolled (SPEC §9.5): what comes into view or leaves it is told
+   * at once, the rest once it rests. */
   private viewScrolled(e: Event) {
     if (!this.placed || !e.target) return;
     this.moving.add(e.target);
-    this.viewDirty = true;
+    this.requestView();
     if (this.restTimer) clearTimeout(this.restTimer);
     this.restTimer = setTimeout(() => {
       this.scrollDestinations.clear();
@@ -1013,18 +1098,22 @@ export class Surface {
 
   /**
    * `view` (SPEC §9.5), if what it would carry changed since the program
-   * last heard it: every element with `view` in its `data-on` and an id
+   * last heard it, and while something moves only if which elements are in
+   * view did: every element with `view` in its `data-on` and an id
    * that is in view, with its area, and `end`. A document with none that
    * asks sends none. A detached surface sends none (§5.5).
    */
   private checkView() {
-    if (!this.placed || !this.viewDirty || this.moving.size || !this.shown || this.stylesLoading()) return;
-    this.viewDirty = false;
+    if (!this.placed || !this.viewDirty || !this.shown || this.stylesLoading()) return;
+    const moving = this.moving.size > 0 || this.hold.moving();
+    // What moved is told again at the rest.
+    this.viewDirty = moving;
     if (this.detachedState) return;
     const asks = Array.from(this.doc.querySelectorAll("[data-on~=view][id]")).filter((el) => el.id !== "");
     this.watchViews(asks);
     if (!asks.length) {
       this.viewSent = null;
+      this.viewIds = null;
       return;
     }
     const inView: Record<string, Area> = Object.create(null);
@@ -1033,13 +1122,15 @@ export class Surface {
     const tol = (edge: number, axis: Axis) => slack(edge, axis === "x" ? this.cellW : this.cellH, dpr);
     for (const el of asks) {
       // Two elements of one id are one handle: the first in view stands.
-      if (el.id in inView || !el.id.isWellFormed() || !rendered(el) || !shows(el, shown, tol)) continue;
+      if (el.id in inView || !el.id.isWellFormed() || !rendered(el) || !shows(el, shown, tol, parseMargin(el.getAttribute("data-view-margin")))) continue;
       inView[el.id] = this.areaOf(el);
     }
     const end = atEnd(this.doc, this.axes);
     const key = JSON.stringify([end, Object.keys(inView).sort().map((id) => [id, inView[id]])]);
-    if (key === this.viewSent) return;
+    const ids = JSON.stringify(Object.keys(inView).sort());
+    if (key === this.viewSent || (moving && ids === this.viewIds)) return;
     this.viewSent = key;
+    this.viewIds = ids;
     this.emit("view", "", { in: inView, end });
   }
 
@@ -2048,12 +2139,70 @@ export class Surface {
     if (!id) return;
     const [c, r] = this.cellOf(e);
     const mods = modsOf(e);
-    const d: Drag = { pointer: e.pointerId, button, start: id, steps: stepsOf(start), target: id, c, r, mods, step: {}, tstep: {}, clicks: 1 };
+    const d: Drag = { pointer: e.pointerId, button, start: id, steps: stepsOf(start), target: id, c, r, mods, step: {}, tstep: {}, clicks: 1, ...this.feedbackFor(start, e.clientX, e.clientY, e.timeStamp) };
     d.step = this.stepIn(d, e.clientX, e.clientY);
     d.path = this.pathFor(start, d, e.timeStamp, e.pointerType === "pen");
     this.drag = d;
-    this.emit("dragstart", id, { c, r, mods, button, ...d.step });
+    this.emit("dragstart", id, { c, r, mods, button, ...d.step }, this.mark(d.part));
+    if (d.part) this.hold.move(d.part, 0, 0);
     this.capture(e);
+  }
+
+  /** What a drag of `el` that began at (x, y), time `t`, keeps for what
+   * the host shows of it (SPEC §9.11): nothing but its motion where the
+   * surface is not paced. */
+  private feedbackFor(el: Element, x: number, y: number, t: number): Pick<Drag, "motion" | "part" | "release" | "geometry" | "heading"> {
+    const motion = new Motion(x, y, t);
+    if (!this.host.paced(this.name)) return { motion, part: null, release: null, geometry: null, heading: null };
+    const release = parseRelease(el.getAttribute("data-release"));
+    const rect = el.getBoundingClientRect();
+    const root = this.doc.documentElement;
+    const geometry: Geometry = {
+      box: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+      surface: { width: root.clientWidth, height: root.clientHeight },
+      value: release?.kind === "notches" ? this.doc.defaultView!.getComputedStyle(el).getPropertyValue(release.prop) : "",
+    };
+    const ink = el.hasAttribute("data-ink") ? new Ink(el, this.frame) : null;
+    ink?.add(x, y);
+    const heads = (release?.kind === "dismiss" || release?.kind === "notches") && listens(el, HEADING);
+    return {
+      motion,
+      part: this.hold.start(el, "drag", release?.kind === "grid" ? release.n : 0, ink),
+      release,
+      geometry,
+      heading: heads ? settle(release, [0, 0], [0, 0], geometry).to! : null,
+    };
+  }
+
+  private mark(part: Part | null): ((count: number) => void) | undefined {
+    return part ? this.hold.mark(part) : undefined;
+  }
+
+  /** A position the platform reported of a drag under way. */
+  private follow(d: Drag, x: number, y: number, t: number) {
+    d.motion.add(x, y, t);
+    d.part?.ink?.add(x, y);
+  }
+
+  /** After the events of a move at time `t`: where the element shows, and
+   * where a release would take it, if that changed. */
+  private showDrag(d: Drag, t: number, dragged: boolean) {
+    const translation = d.motion.translation();
+    if (d.part) this.hold.move(d.part, ...translation);
+    if (d.heading === null) return;
+    const { to } = settle(d.release!, translation, d.motion.velocity(t), d.geometry!);
+    if (to === undefined || to === d.heading) return;
+    d.heading = to;
+    this.emit(HEADING, d.start, { to }, this.mark(d.part), dragged);
+  }
+
+  /** A drag let go at time `t`: what its `dragend` says of it, and where it
+   * settles. */
+  private letGo(d: Drag, t: number): { detail: Body; settled: Settled | undefined } {
+    const translation = d.motion.translation();
+    const velocity = d.motion.velocity(t);
+    const settled = d.release ? settle(d.release, translation, velocity, d.geometry!) : undefined;
+    return { detail: { translation: floats(translation), velocity: floats(velocity), to: settled?.to }, settled };
   }
 
   private capture(e: PointerEvent) {
@@ -2069,11 +2218,11 @@ export class Surface {
   private onDragMove(e: PointerEvent) {
     const d = this.drag;
     if (!d || e.pointerId !== d.pointer) return;
-    if (d.path) {
-      const all = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [];
-      for (const p of all.length ? all : [e]) this.addPoint(d, p.clientX, p.clientY, p.timeStamp, p.pressure);
+    for (const p of coalesced(e)) {
+      this.follow(d, p.clientX, p.clientY, p.timeStamp);
+      if (d.path) this.addPoint(d, p.clientX, p.clientY, p.timeStamp, p.pressure);
     }
-    this.moveDrag(d, e.clientX, e.clientY, modsOf(e));
+    this.showDrag(d, e.timeStamp, this.moveDrag(d, e.clientX, e.clientY, modsOf(e)));
   }
 
   /** A drag of `start` is precise where it has `path` in its `data-on`
@@ -2121,23 +2270,24 @@ export class Surface {
    * an event each time its target changes, while it has none each time its
    * cell does, and each time its step does (SPEC §9.1); one for a move that
    * changes more than one. */
-  private moveDrag(d: Drag, x: number, y: number, mods: number | undefined) {
+  private moveDrag(d: Drag, x: number, y: number, mods: number | undefined): boolean {
     const [c, r] = this.cellAt(x, y);
     const t = this.dragTarget(this.elementAtPoint(x, y, c, r));
     const target = t?.getAttribute("id") ?? "";
     const step = this.stepIn(d, x, y);
     const tstep = stepInTarget(t, x, y);
-    if (
+    const news =
       target !== d.target ||
       (target === "" && (c !== d.c || r !== d.r)) ||
       step.x !== d.step.x ||
       step.y !== d.step.y ||
       tstep.tx !== d.tstep.tx ||
-      tstep.ty !== d.tstep.ty
-    ) {
-      this.emit("drag", target, { c, r, mods, finger: this.fingerOf(d), ...step, ...tstep, ...this.takePath(d) });
+      tstep.ty !== d.tstep.ty;
+    if (news) {
+      this.emit("drag", target, { c, r, mods, finger: this.fingerOf(d), ...step, ...tstep, ...this.takePath(d) }, this.mark(d.part));
     }
     Object.assign(d, { target, c, r, mods, step, tstep });
+    return news;
   }
 
   /**
@@ -2165,18 +2315,25 @@ export class Surface {
     this.drag = null;
     const [c, r] = this.cellOf(e);
     this.releasePoint(d, e.clientX, e.clientY, e.timeStamp, e.pressure);
+    this.follow(d, e.clientX, e.clientY, e.timeStamp);
     // The browser's click goes where the capture was (the root), or to
     // where the press and the release meet: the drag reports its own.
-    this.endDrag(d, e.clientX, e.clientY, c, r, this.elementAt(e, c, r), modsOf(e));
+    this.endDrag(d, e.clientX, e.clientY, c, r, this.elementAt(e, c, r), modsOf(e), e.timeStamp);
   }
 
   /** A drag released at (x, y) of the document, cell (c, r), over `at`:
    * `dragend`, then the click it is where it began (SPEC §9.1): where the
    * nearest element that opts in to drags is the one it started on, whatever
    * its target, a drop-only element inside it included. */
-  private endDrag(d: Drag, x: number, y: number, c: number, r: number, at: Element | null, mods: number | undefined) {
+  private endDrag(d: Drag, x: number, y: number, c: number, r: number, at: Element | null, mods: number | undefined, time: number) {
     const t = this.dragTarget(at);
-    this.emit("dragend", t?.getAttribute("id") ?? "", { c, r, mods, finger: this.fingerOf(d), ...this.stepIn(d, x, y), ...stepInTarget(t, x, y), ...this.takePath(d) });
+    const { detail, settled } = this.letGo(d, time);
+    this.emit("dragend", t?.getAttribute("id") ?? "", { c, r, mods, finger: this.fingerOf(d), ...this.stepIn(d, x, y), ...stepInTarget(t, x, y), ...this.takePath(d), ...detail }, d.part ? this.hold.markEnd(d.part) : undefined);
+    if (d.part) {
+      const stays = !d.release || d.release.kind === "stay";
+      const coast = stays ? coastFor(d.part.el.getAttribute("data-coast"), d.motion.translation(), d.motion.velocity(time), time) : null;
+      this.hold.release(d.part, settled, coast);
+    }
     this.dragReleased = true;
     setTimeout(() => (this.dragReleased = false), 0);
     if (d.button === undefined && at && this.draggedAt(at) === d.start) this.reportClick(ancestry(at), d.clicks, mods, [x, y]);
@@ -2195,9 +2352,31 @@ export class Surface {
    * target, at the last cell and step the program heard of.
    */
   cancelDrag() {
+    this.cutCoasts();
     this.cancelPointerDrag();
     this.cancelTouchDrag();
-    this.endGesture();
+    this.endGesture(true);
+  }
+
+  /** Stops every coast where it is (SPEC §9.11): `coastend` says where.
+   * Whether one was stopped. */
+  private cutCoasts(): boolean {
+    const cut = this.hold.cut();
+    for (const { el, translation, mark } of cut) {
+      this.emit("coastend", el.getAttribute("id") ?? "", { translation: translation.map((n) => float(Math.round(n * 1000) / 1000)) }, mark);
+    }
+    return cut.length > 0;
+  }
+
+  /** `dragend` for a drag that ends with no release, which holds
+   * nothing. */
+  private cutDrag(d: Drag, taken = false) {
+    const { translation, velocity } = this.letGo(d, performanceNow(this.doc)).detail;
+    this.emit("dragend", "", { c: d.c, r: d.r, mods: d.mods, finger: this.fingerOf(d), ...d.step, ...this.cutShort(), ...this.takePath(d), translation, velocity });
+    if (!d.part) return;
+    if (!taken) return this.hold.drop(d.part);
+    this.hold.release(d.part);
+    this.takenOver.push(d.part);
   }
 
   /** Ends a mouse's or a pen's drag under way (`cancelDrag`). */
@@ -2205,15 +2384,22 @@ export class Surface {
     if (this.buttonHold) this.buttonHold.element = undefined;
     const d = this.drag;
     if (!d) return;
-    this.dropDrag();
-    this.emit("dragend", "", { c: d.c, r: d.r, mods: d.mods, ...d.step, ...this.cutShort(), ...this.takePath(d) });
+    this.releaseDrag();
+    this.cutDrag(d);
   }
 
   /** Ends a drag under way, silently (a detached or deleted surface). */
   private dropDrag() {
     this.dropTouchDrag();
     if (this.gest?.raf) this.frame.contentWindow?.cancelAnimationFrame(this.gest.raf);
+    if (this.gest?.part) this.hold.drop(this.gest.part);
     this.gest = null;
+    if (this.drag?.part) this.hold.drop(this.drag.part);
+    this.releaseDrag();
+  }
+
+  /** The pointer of a drag under way is let go of. */
+  private releaseDrag() {
     const d = this.drag;
     if (!d) return;
     this.drag = null;
@@ -2282,9 +2468,22 @@ export class Surface {
     if (this.blocks(pans, dx, dy) && this.touchDragStart(e, begin, finger, at)) return "drag";
     this.touchTarget = el;
     this.touchRoutes = {};
+    // The browser's own pan, for a scroll that snaps: panned step by step,
+    // it would jump from target to target ahead of the finger.
+    if (this.snapsNatively(el, ...mainAxis(dx, dy), pans)) return false;
     // A page that scrolls can keep the browser's native pan and momentum.
     return !this.host.pageScrolls || !this.axes || !pans.x || !pans.y ||
       typeof this.scroller(el, ...mainAxis(dx, dy)) === "string";
+  }
+
+  /** Whether a touch on `el` that first moves `delta` along `axis` pans a
+   * box that snaps, with room that way, where the browser may pan it. */
+  private snapsNatively(el: Element | null, axis: Axis, delta: number, pans: { x: boolean; y: boolean }): boolean {
+    if (!(this.axes & (axis === "y" ? 1 : 2)) || !pans[axis]) return false;
+    const box = this.scroller(el, axis, delta);
+    if (typeof box === "string") return false;
+    const type = box.ownerDocument.defaultView!.getComputedStyle(box).scrollSnapType;
+    return type !== "" && type !== "none";
   }
 
   /** A finger beside others drags where a first finger would;
@@ -2364,14 +2563,15 @@ export class Surface {
     // The touch's own events have its start as their target, so the
     // press's path is the touched element's.
     this.reportPress(e, el, [begin.x, begin.y]);
-    const d: Drag = { pointer: NaN, finger, start: id, steps: stepsOf(start!), target: id, c, r, mods, step: {}, tstep: {}, clicks: 1 };
+    const d: Drag = { pointer: NaN, finger, start: id, steps: stepsOf(start!), target: id, c, r, mods, step: {}, tstep: {}, clicks: 1, ...this.feedbackFor(start!, begin.x, begin.y, begin.time) };
     d.step = this.stepIn(d, begin.x, begin.y);
     d.path = this.pathFor(start!, d, begin.time, false);
     this.touchDrags.set(finger, d);
-    this.emit("dragstart", id, { c, r, mods, finger: this.fingerOf(d), ...d.step });
+    this.emit("dragstart", id, { c, r, mods, finger: this.fingerOf(d), ...d.step }, this.mark(d.part));
     this.pressAt(e);
+    this.followTouch(d, at, e.timeStamp);
     this.addPoint(d, at.x, at.y, e.timeStamp);
-    this.moveDrag(d, at.x, at.y, modsOf(e));
+    this.showDrag(d, e.timeStamp, this.moveDrag(d, at.x, at.y, modsOf(e)));
     return true;
   }
 
@@ -2380,8 +2580,20 @@ export class Surface {
   private touchDragMove(finger: number, at: Point, e: TouchEvent) {
     const d = this.touchDrags.get(finger);
     if (!d) return;
+    this.followTouch(d, at, e.timeStamp);
     this.addPoint(d, at.x, at.y, e.timeStamp);
-    this.moveDrag(d, at.x, at.y, modsOf(e));
+    this.showDrag(d, e.timeStamp, this.moveDrag(d, at.x, at.y, modsOf(e)));
+  }
+
+  /** `follow` for a finger at `at`: through what its pointer reported since
+   * last taken, where that is known. */
+  private followTouch(d: Drag, at: Point, t: number) {
+    for (const track of this.tracks.values()) {
+      if (Math.abs(track.x - at.x) > 1.5 || Math.abs(track.y - at.y) > 1.5) continue;
+      for (const p of track.queue.splice(0)) this.follow(d, p.x, p.y, p.t);
+      break;
+    }
+    this.follow(d, at.x, at.y, t);
   }
 
   /** A touch drag's finger lifted at (x, y): as a pointer's release
@@ -2392,8 +2604,9 @@ export class Surface {
     this.touchDrags.delete(finger);
     const [c, r] = this.cellAt(at.x, at.y);
     this.releasePoint(d, at.x, at.y, e.timeStamp);
+    this.follow(d, at.x, at.y, e.timeStamp);
     this.via = "touch";
-    this.endDrag(d, at.x, at.y, c, r, this.elementAtPoint(at.x, at.y, c, r), modsOf(e));
+    this.endDrag(d, at.x, at.y, c, r, this.elementAtPoint(at.x, at.y, c, r), modsOf(e), e.timeStamp);
   }
 
   /** A dragend that no release made: `cut`, so a program can tell it from
@@ -2409,17 +2622,21 @@ export class Surface {
 
   /** A touch drag ends early: `dragend` with no target, at the last cell
    * and step the program heard of; every one without a finger. */
-  private cancelTouchDrag(finger?: number) {
+  /** `gesture`: a gesture takes the drag over, and holds what it shows. */
+  private cancelTouchDrag(finger?: number, gesture = false) {
     for (const [f, d] of [...this.touchDrags]) {
       if (finger !== undefined && f !== finger) continue;
       this.touchDrags.delete(f);
-      this.emit("dragend", "", { c: d.c, r: d.r, mods: d.mods, finger: this.fingerOf(d), ...d.step, ...this.cutShort(), ...this.takePath(d) });
+      this.cutDrag(d, gesture);
     }
   }
 
   private dropTouchDrag(finger?: number) {
-    if (finger === undefined) this.touchDrags.clear();
-    else this.touchDrags.delete(finger);
+    for (const [f, d] of [...this.touchDrags]) {
+      if (finger !== undefined && f !== finger) continue;
+      this.touchDrags.delete(f);
+      if (d.part) this.hold.drop(d.part);
+    }
   }
 
   /** A finger beside others lifted before the slop: a tap, a press
@@ -2460,17 +2677,42 @@ export class Surface {
     return out;
   }
 
+  /** `el`'s border box as the document lays it out, before any transform of
+   * its own: the frame `transform-origin` counts in. */
+  private layoutRect(el: Element): DOMRect {
+    const style = (el as HTMLElement).style;
+    if (!style) return el.getBoundingClientRect();
+    return this.live.lifted(() => {
+      const saved = el.getAttribute("style");
+      style.setProperty("transition", "none", "important");
+      for (const p of ["transform", "translate", "scale", "rotate"]) style.setProperty(p, "none", "important");
+      const rect = el.getBoundingClientRect();
+      for (const p of ["transform", "translate", "scale", "rotate"]) style.removeProperty(p);
+      // Settled before transitions are on again.
+      el.getBoundingClientRect();
+      if (saved === null) el.removeAttribute("style");
+      else el.setAttribute("style", saved);
+      return rect;
+    });
+  }
+
   private gestureStart(el: Element, points: Point[], e: TouchEvent) {
-    this.endGesture();
+    this.endGesture(true);
     const id = el.getAttribute("id") ?? "";
     const tf = transform(points);
-    const g = { el, id, steps: stepsOf(el), mods: modsOf(e), d0: tf.spread || 1, a0: tf.angle, scale0: 1, angle0: 0, fingers: points.length, lastAngle: tf.angle, now: {}, sent: "", raf: 0 };
+    const travel: [number, number] = [0, 0];
+    const box = this.layoutRect(el);
+    const part = this.host.paced(this.name) ? this.hold.start(el, "gesture") : null;
+    const origin: [number, number] = [tf.cx - box.left, tf.cy - box.top];
+    if (part) part.origin = origin;
+    const g = { el, id, steps: stepsOf(el), mods: modsOf(e), d0: tf.spread || 1, a0: tf.angle, scale0: 1, angle0: 0, fingers: points.length, lastAngle: tf.angle, part, origin, travel0: travel, centre0: [tf.cx, tf.cy] as [number, number], travel, now: {}, sent: "", raf: 0 };
     this.gest = g;
     this.via = "touch";
     const at = this.gestureAt(g, tf.cx, tf.cy);
-    g.now = { scale: float(1), angle: float(0), fingers: points.length, ...at };
+    g.now = { scale: float(1), rotation: float(0), fingers: points.length, ...at };
+    if (g.part) this.hold.transform(g.part, 1, 0, ...travel);
     g.sent = JSON.stringify([1, 0, at]);
-    this.emit("gesturestart", id, { ...at, fingers: points.length, mods: g.mods });
+    this.emit("gesturestart", id, { ...at, fingers: points.length, mods: g.mods }, this.mark(g.part));
   }
 
   /** The fingers moved: the transform since the start, sent at most once a
@@ -2480,22 +2722,27 @@ export class Surface {
     const g = this.gest;
     if (!g) return;
     const tf = transform(points);
-    const now = g.now as { scale?: Float; angle?: Float };
+    const now = g.now as { scale?: Float; rotation?: Float };
     if (points.length !== g.fingers) {
       g.scale0 = now.scale?.value ?? 1;
-      g.angle0 = now.angle?.value ?? 0;
+      g.angle0 = now.rotation?.value ?? 0;
       g.d0 = tf.spread || 1;
       g.a0 = tf.angle;
       g.lastAngle = tf.angle;
       g.fingers = points.length;
+      // The centre jumps; the travel does not.
+      g.travel0 = g.travel;
+      g.centre0 = [tf.cx, tf.cy];
     }
+    g.travel = [g.travel0[0] + tf.cx - g.centre0[0], g.travel0[1] + tf.cy - g.centre0[1]];
     g.angle0 += turn(g.lastAngle, tf.angle);
     g.lastAngle = tf.angle;
     g.a0 = tf.angle;
     const scale = Math.round(g.scale0 * (tf.spread / g.d0) * 1000) / 1000;
     const angle = Math.round(g.angle0 * 10) / 10;
     const at = this.gestureAt(g, tf.cx, tf.cy);
-    g.now = { scale: float(scale), angle: float(angle), fingers: points.length, ...at };
+    g.now = { scale: float(scale), rotation: float(angle), fingers: points.length, ...at };
+    if (g.part) this.hold.transform(g.part, scale, angle, ...g.travel);
     const key = JSON.stringify([scale, angle, at, points.length]);
     if (key === g.sent || g.raf) return;
     const win = this.frame.contentWindow;
@@ -2503,20 +2750,47 @@ export class Surface {
     g.raf = win.requestAnimationFrame(() => {
       g.raf = 0;
       if (this.gest !== g) return;
-      const k = JSON.stringify([(g.now.scale as Float).value, (g.now.angle as Float).value, { c: g.now.c, r: g.now.r, x: g.now.x, y: g.now.y }, g.now.fingers]);
+      const k = JSON.stringify([(g.now.scale as Float).value, (g.now.rotation as Float).value, { c: g.now.c, r: g.now.r, x: g.now.x, y: g.now.y }, g.now.fingers]);
       if (k === g.sent) return;
       g.sent = k;
-      this.emit("gesture", g.id, g.now as Body);
+      this.emit("gesture", g.id, g.now as Body, this.mark(g.part));
     });
   }
 
+  /** What `gestureend` tells the pacer: it ends the gesture's part and the
+   * drags it took over. */
+  private markGesture(own: Part[]) {
+    const parts = [...this.takenOver, ...own];
+    if (!parts.length) return undefined;
+    const marks = parts.map((p) => this.hold.markEnd(p));
+    return (count: number) => marks.forEach((mark) => mark(count));
+  }
+
   /** The gesture ends: fewer than two fingers, or what ends a drag early. */
-  private endGesture() {
+  private endGesture(cut = false) {
     const g = this.gest;
     if (!g) return;
     this.gest = null;
     if (g.raf) this.frame.contentWindow?.cancelAnimationFrame(g.raf);
-    this.emit("gestureend", g.id, g.now as Body);
+    const pair = (v: [number, number]) => v.map((n) => float(Math.round(n * 100) / 100));
+    const zoom = g.part && !cut ? parseZoom(g.el.getAttribute("data-release")) : null;
+    let to: string | undefined;
+    let settled: Part | null = null;
+    if (zoom) {
+      const value = this.doc.defaultView!.getComputedStyle(g.el).getPropertyValue(zoom.prop);
+      settled = this.hold.zoom(g.el, (scale) => {
+        const notch = settleZoom(zoom, value, scale);
+        to = notch.to;
+        return notch.scale;
+      });
+    }
+    const held = [...(g.part ? [g.part] : []), ...(settled ? [settled] : [])];
+    this.emit("gestureend", g.id, { ...(g.now as Body), translation: pair(g.travel), origin: pair(g.origin), to }, this.markGesture(held));
+    const parts = [...this.takenOver.splice(0), ...held];
+    for (const part of parts) {
+      if (cut) this.hold.drop(part);
+      else this.hold.release(part);
+    }
   }
 
   /** The surface's cell at (x, y) of the document, counting on past its
@@ -3135,15 +3409,34 @@ export class Surface {
     // The kind of pointer of what comes next, and the terminal's
     // `pointer` event, before anything the input itself sends.
     d.addEventListener("pointerdown", (e) => {
+      // A press that stops a coast is taken by it: no click.
+      if (e.isPrimary) this.caught = this.cutCoasts();
       // A press ends a move before its own events (SPEC §9.4).
       if (e.pointerType !== "touch") this.host.pointerPress(this, e.altKey && e.button === 0 && e.isPrimary);
       this.via = e.pointerType || "mouse";
       this.host.pointerKind(this.via);
     }, true);
+    // A touch's pointer, for the moves its touch events leave out.
+    const track = (e: PointerEvent) => {
+      if (e.pointerType !== "touch") return;
+      let t = this.tracks.get(e.pointerId);
+      if (!t || e.type === "pointerdown") this.tracks.set(e.pointerId, (t = { x: 0, y: 0, queue: [] }));
+      for (const p of coalesced(e)) t.queue.push({ x: p.clientX, y: p.clientY, t: p.timeStamp });
+      // What no drag takes is kept no longer than a velocity looks back.
+      if (t.queue.length > 64) t.queue.splice(0, t.queue.length - 64);
+      t.x = e.clientX;
+      t.y = e.clientY;
+    };
+    d.addEventListener("pointerdown", track, true);
+    d.addEventListener("pointermove", track, true);
+    d.addEventListener("scroll", () => this.hold.redraw(), true);
     d.addEventListener("wheel", (e) => {
       if (e.isTrusted) this.host.pointerKind("mouse");
     }, { capture: true, passive: true });
-    d.addEventListener("keydown", () => (this.via = ""), true);
+    d.addEventListener("keydown", () => {
+      this.via = "";
+      this.cutCoasts();
+    }, true);
     this.passTouches(d);
     // A pointer that moves with no button held: the window lets it through
     // where the surface takes none (SPEC §9.3).
@@ -3331,7 +3624,7 @@ export class Surface {
         claimDrag: (dx, dy, e, begin, finger, at) => this.claimTouchDrag(dx, dy, e, begin, finger, at),
         dragMove: (finger, at, e) => this.touchDragMove(finger, at, e),
         dragEnd: (finger, at, e) => this.touchDragEnd(finger, at, e),
-        dragCancel: (finger) => this.cancelTouchDrag(finger),
+        dragCancel: (finger, gesture) => this.cancelTouchDrag(finger, gesture),
         tap: (_finger, at, e, begin) => this.touchTap(at, e, begin),
         gestureFor: (a, b) => this.gestureFor(a, b),
         gestureStart: (el, points, e) => this.gestureStart(el, points, e),
@@ -3371,6 +3664,7 @@ export class Surface {
    */
   private onWheel(e: WheelEvent) {
     this.scrollDestinations.clear();
+    this.cutCoasts();
     if (this.wheelFor(e)) return;
     if (e.ctrlKey) return;
     if (this.axes) {
@@ -3404,6 +3698,7 @@ export class Surface {
     if (!this.host.wheelTaken(this.name, () => (this.wheelEl = nearestWith(e.target, "wheel")) !== null)) return false;
     e.preventDefault();
     const el = this.wheelEl;
+    const moves = el?.getAttribute("data-wheel") === "move";
     const id = el?.isConnected ? el.getAttribute("id") : null;
     if (!el || !id) return true;
     const box = e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? el.getBoundingClientRect() : null;
@@ -3412,7 +3707,8 @@ export class Surface {
     // A gesture keeps the kind its first event had: a touchpad's fling can
     // end in deltas that look like a wheel's.
     const now = e.timeStamp;
-    if (now - this.wheelKind.at > WHEEL_GESTURE_MS) this.wheelKind.precise = precise(e);
+    if (now - this.wheelKind.at > WHEEL_GESTURE_MS || e.ctrlKey !== this.wheelKind.ctrl) this.wheelKind.precise = precise(e);
+    this.wheelKind.ctrl = e.ctrlKey;
     this.wheelKind.at = now;
     const kind = this.wheelKind.precise;
     let w = this.wheelIn;
@@ -3421,11 +3717,12 @@ export class Surface {
       w = null;
     }
     if (!w) {
-      w = { el, id, dx: 0, dy: 0, mods: modsOf(e), precise: kind, x: 0, y: 0, raf: 0 };
+      w = { el, id, dx: 0, dy: 0, mods: modsOf(e), precise: kind, x: 0, y: 0, raf: 0, box: moves ? this.layoutRect(el) : null, part: null };
       this.wheelIn = w;
     }
     w.dx += e.deltaX * ux;
     w.dy += e.deltaY * uy;
+    if (moves) this.wheelMove(w, e, e.deltaX * ux, e.deltaY * uy, kind);
     w.x = e.clientX;
     w.y = e.clientY;
     const win = this.frame.contentWindow;
@@ -3433,12 +3730,21 @@ export class Surface {
     return true;
   }
 
+  /** `data-wheel="move"` (SPEC §9.9): on a paced surface the wheel moves
+   * what the host shows, and Ctrl with it scales that about the pointer. */
+  private wheelMove(w: NonNullable<Surface["wheelIn"]>, e: WheelEvent, dx: number, dy: number, precise: boolean) {
+    if (!this.host.paced(this.name)) return;
+    const part = (w.part ??= this.hold.start(w.el, "wheel"));
+    if (!e.ctrlKey) return this.hold.scrolled(part, dx, dy);
+    this.hold.zoomed(part, Math.exp(-dy / (precise ? ZOOM_PRECISE : ZOOM_NOTCH)), [e.clientX - w.box!.left, e.clientY - w.box!.top]);
+  }
+
   private sendWheel() {
     const w = this.wheelIn;
     if (!w) return;
     this.wheelIn = null;
     if (w.raf) this.frame.contentWindow?.cancelAnimationFrame(w.raf);
-    if (!w.dx && !w.dy) return;
+    if (!w.dx && !w.dy) return w.part ? this.hold.drop(w.part) : undefined;
     const [c, r] = this.cellAt(w.x, w.y);
     const at: Record<string, number> = { c, r };
     const s = stepsOf(w.el);
@@ -3448,7 +3754,8 @@ export class Surface {
       if (s.y) at.y = stepAt(w.y - box.top, box.height, s.y);
     }
     this.via = "mouse";
-    this.emit("wheel", w.id, { dx: float(Math.round(w.dx * 100) / 100), dy: float(Math.round(w.dy * 100) / 100), ...at, mods: w.mods, precise: w.precise });
+    const offset = w.box ? [w.x - w.box.left, w.y - w.box.top].map((n) => float(Math.round(n * 100) / 100)) : undefined;
+    this.emit("wheel", w.id, { dx: float(Math.round(w.dx * 100) / 100), dy: float(Math.round(w.dy * 100) / 100), ...at, mods: w.mods, precise: w.precise, offset }, w.part ? this.hold.markEnd(w.part) : undefined);
   }
 
   /** Whether a wheel or a touch at target would scroll an element of the
@@ -3620,10 +3927,10 @@ export class Surface {
 
 
   /** An event for the program (SPEC §9); a detached surface sends none (§5.5). */
-  private emit(kind: string, target: string, detail?: Body) {
+  private emit(kind: string, target: string, detail?: Body, mark?: (count: number) => void, follows?: boolean) {
     if (this.detachedState) return;
     if (this.via && POINTER_KINDS.has(kind)) detail = { ...detail, pointer: this.via };
-    this.host.event(this.name, kind, target, detail);
+    this.host.event(this.name, kind, target, detail, mark, follows);
   }
 
   private linkIn(e: Event): Element | null {
@@ -3758,6 +4065,7 @@ export class Surface {
    * release, and its step where a pointer released it at (x, y) of the
    * document. */
   private reportClick(path: EventTarget[], count = 1, mods?: number, at?: [number, number]) {
+    if (this.caught) return;
     for (const n of path) {
       if (!isElement(n)) continue;
       if (n.localName === "a" && n.hasAttribute("href")) {
@@ -4228,6 +4536,13 @@ export function buttonMask(button: number): number {
 
 /** The events whose detail says the kind of pointer that made them
  * (SPEC §9). */
+/** The most one event of a touchpad's pinch moves. */
+const PINCH_MAX_PX = 40;
+
+/** The wheel's pixels that scale by e with Ctrl: a touchpad's, a notch's. */
+const ZOOM_PRECISE = 100;
+const ZOOM_NOTCH = 500;
+
 const POINTER_KINDS = new Set(["click", "press", "contextmenu", "dragstart", "gesturestart", "wheel"]);
 
 /** Wheel events further apart than this, in milliseconds, are two gestures. */
@@ -4242,9 +4557,16 @@ const WHEEL_GESTURE_MS = 150;
  */
 function precise(e: WheelEvent): boolean {
   if (e.deltaMode !== WheelEvent.DOM_DELTA_PIXEL) return false;
+  // A touchpad's pinch comes as Ctrl and small deltas, which Chromium gives
+  // a notch's legacy ticks; no notch is as small.
+  if (e.ctrlKey && Math.abs(e.deltaY) < PINCH_MAX_PX) return true;
   if (e.deltaX !== 0) return true;
   const legacy = (e as WheelEvent & { wheelDeltaY?: number }).wheelDeltaY;
-  if (typeof legacy === "number" && legacy !== 0) return legacy % 120 !== 0;
+  if (typeof legacy === "number" && legacy !== 0) {
+    // Chromium divides it by the device pixel ratio.
+    const dpr = e.view?.devicePixelRatio || 1;
+    return ![legacy, legacy * dpr].some((v) => Math.abs(v / 120 - Math.round(v / 120)) < 0.01);
+  }
   return Math.abs(e.deltaY) < 50;
 }
 
@@ -4279,6 +4601,19 @@ function stepInTarget(t: Element | null, x: number, y: number): TargetStep {
   if (n[1]) step.ty = stepAt(y - box.top, box.height, n[1]);
   return step;
 }
+
+/** The moves the browser coalesced into `e`, or `e` itself. */
+function coalesced(e: PointerEvent): PointerEvent[] {
+  const all = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [];
+  return all.length ? all : [e];
+}
+
+/** Now, on the clock of the document's events' `timeStamp`s. */
+function performanceNow(doc: Document): number {
+  return doc.defaultView!.performance.now();
+}
+
+const floats = ([x, y]: [number, number]): Float[] => [float(Math.round(x * 1000) / 1000 + 0), float(Math.round(y * 1000) / 1000 + 0)];
 
 /** `el` and its ancestors, as an event's path would have them. */
 function ancestry(el: Element): Element[] {

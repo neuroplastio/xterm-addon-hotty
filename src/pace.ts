@@ -20,6 +20,7 @@
 //
 // Times are milliseconds, always passed in: nothing here reads the clock.
 
+import { HEADING } from "./release.ts";
 import { Float, float, type Body, type Value } from "./msgpack.ts";
 
 /** A frame at 60 Hz: the frame of a pacer told none, and the longest it
@@ -39,11 +40,17 @@ export interface PaceEvent {
   finger: number;
   /** A `command` that is a held key's repeat (SPEC §10.6). */
   repeat?: boolean;
+  /** It goes in the round of the event before it, where that one just
+   * went. */
+  follows?: boolean;
+  /** Called with the surface's count when the event goes, a merged event's
+   * every one. */
+  marks?: ((count: number) => void)[];
 }
 
 /** The kinds a paced surface holds while its window is full. A hover and a
  * move with `out` are never held. */
-const HELD = new Set(["drag", "move", "wheel", "gesture", "hover", "caret", "view", "fit", "input"]);
+const HELD = new Set(["drag", "move", "wheel", "gesture", "hover", "caret", "view", "fit", "input", HEADING]);
 
 /** Whether `e` is of a held kind: on a surface, one of HELD; on the stream,
  * a repeated command. */
@@ -81,6 +88,8 @@ export class Pacer {
   /** The events sent each surface, and the stream under "": what an ack
    * counts. */
   private readonly counts = new Map<string, number>();
+  /** The surface whose event the last one to be paced was, where it went. */
+  private went: string | null = null;
   /** What answers released, to go out first at the next `pace`, counted. */
   private released: PaceEvent[] = [];
 
@@ -202,20 +211,25 @@ export class Pacer {
         this.emit(out, e);
         continue;
       }
-      if (held && (p.held.length || !p.win.room(now, this.frame, this.limit))) {
+      const along = e.follows === true && !p.held.length && this.went === e.s;
+      this.went = null;
+      if (held && !along && (p.held.length || !p.win.room(now, this.frame, this.limit))) {
         hold(p, e);
         continue;
       }
       this.emit(out, e);
       if (e.e === "hover") p.hovered = e.t;
+      this.went = e.s;
       p.win.send(now, this.frame, this.limit, this.sent(e.s));
     }
     return out;
   }
 
   private emit(out: PaceEvent[], e: PaceEvent) {
-    this.counts.set(e.s, this.sent(e.s) + 1);
+    const count = this.sent(e.s) + 1;
+    this.counts.set(e.s, count);
     out.push(e);
+    for (const mark of e.marks ?? []) mark(count);
   }
 
   private names(): string[] {
@@ -258,7 +272,9 @@ function hold(p: Paced, e: PaceEvent) {
     const h = p.held[i]!;
     if (h.event.finger !== e.finger) continue;
     if (mergeable(h.event, e)) {
+      const marks = [...(h.event.marks ?? []), ...(e.marks ?? [])];
       h.event = merge(h.event, e);
+      if (marks.length) h.event = { ...h.event, marks };
       h.merged++;
       return;
     }

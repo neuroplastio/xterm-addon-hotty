@@ -294,6 +294,38 @@ runs programs for whoever connects.
   A release where the pointer moved since the last point adds it, so the
   last point is the event's `x` and `y`. A pen's points carry `pressure`,
   one float each.
+- **Drag release** (hotty 0.12 draft, SPEC §9.1). Every `dragend` carries
+  `translation`, from where the drag began, and `velocity`, in CSS pixels
+  and CSS pixels per ms over the last 100 ms of moves.
+- **Local feedback** (hotty 0.12 draft, SPEC §9.11; `features` lists
+  `feedback`), on paced surfaces. A gesture also sets the translation (its
+  centre's travel) and `--hotty-origin-x` and `-y`, and `gestureend`
+  carries `translation` and `origin`. An element with `data-view-margin`
+  is in `view` that far beyond the box that clips it, and `view` is sent as
+  elements come and go while something moves. While an element is dragged, gestured or coasting, it has
+  `data-hotty-drag`, on which a document turns its transitions off, and the
+  addon sets `--hotty-translate-x` and `-y` on it, and `--hotty-scale` and
+  `--hotty-rotate` for a gesture, and keeps them, with `aria-busy`, until
+  the program answers the round that carried the end. With `data-ink` it
+  draws a provisional stroke over the element. None of it is in the
+  program's document. `:active` is the browser's own: it lasts to the
+  release, a drag cut short included.
+- **Coast** (`data-coast`, `normal` or `fast`): a moving release carries
+  on and slows to a rest point the program can work out from `dragend`. A
+  press, a wheel or a key stops it, and `coastend` says where.
+- **The wheel moves it** (`data-wheel="move"` beside `wheel`): scrolling
+  moves the element and Ctrl with the wheel, a touchpad's pinch, scales it
+  about the pointer, with `data-hotty-drag` on it; each round's is taken off when it is answered, and
+  `wheel` carries `offset`.
+- **Zoom bounds** (`data-zoom="--p minimum-scale=… maximum-scale=…"`): a pinch, Ctrl and the wheel
+  and a scale notch keep `--p` × `--hotty-scale` within them, the point
+  under the fingers staying put.
+- **Release policies** (`features` lists `release`): `data-release` of
+  `stay`, `return`, `grid(n)`, `dismiss(x|y d)` or
+  `notches(x|y --p: v, …)` (and for a pinch `notches(scale --p: v, …)`,
+  space-separated beside it) settles a release at once, projected 150 ms
+  ahead; `dragend` carries `to`, and `scrollsnapchanging` tells it during
+  the drag.
 - **Steps on clicks** (hotty 0.11, SPEC §9). A pointer's `click`, `press`,
   `auxclick` and `contextmenu` on an element with `data-steps` carry `x`
   and `y`, the pointer's step in it, measured as a drag's are: a press's
@@ -322,11 +354,11 @@ runs programs for whoever connects.
   element with `gesture` in its `data-on` and an id, once one moves past
   the slop, are a gesture: `gesturestart`, `gesture` at most once a frame,
   and `gestureend`, with `scale` (the first two fingers' spread over the
-  spread at the start), `angle` (their turn since the start, in degrees,
+  spread at the start), `rotation` (their turn since the start, in degrees,
   clockwise), `fingers`, and the cell of the fingers' centre (with
   `data-steps`, its `x` and `y`). A first finger's drag ends first, with
   `cut`. A second finger that lifts before the slop is a tap. A third
-  joins, and one that lifts leaves, with `scale` and `angle` going on from
+  joins, and one that lifts leaves, with `scale` and `rotation` going on from
   where they were.
 - **The wheel for an element** (hotty 0.10, SPEC §9). Over an element with
   `wheel` in its `data-on` and an id, nothing scrolls, Ctrl and the wheel

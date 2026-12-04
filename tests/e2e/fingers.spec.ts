@@ -4,12 +4,12 @@
 // Several fingers come from CDP, so Chromium only.
 
 import { expect, test, type Page } from "@playwright/test";
-import { open, sansArea, send, surface, take } from "./helpers.ts";
+import { open, sansArea, sansMotion, send, surface, take } from "./helpers.ts";
 
 type P = { x: number; y: number };
 
 const evs = (msgs: Awaited<ReturnType<typeof take>>["msgs"]) =>
-  msgs.filter((m) => m.get("a") === "ev").map((m) => [m.get("e"), m.get("t") ?? "", sansArea(m.body)] as [string, string, unknown]);
+  msgs.filter((m) => m.get("a") === "ev").map((m) => [m.get("e"), m.get("t") ?? "", sansMotion(sansArea(m.body))] as [string, string, unknown]);
 
 /** Fingers through one CDP session, each with its own id: `fingers` is
  * every finger down after the event. */
@@ -139,15 +139,15 @@ test.describe("a 0.10 session's touch", () => {
     expect(kinds[gs - 1]).toEqual(["dragend", ""]);
     expect(spread[gs - 1]![2]).toMatchObject({ cut: true, finger: 0 });
     expect(spread[gs]![2]).toMatchObject({ fingers: 2, pointer: "touch" });
-    const last = spread.filter(([e]) => e === "gesture").at(-1)![2] as { scale: { value: number }; angle: { value: number } };
+    const last = spread.filter(([e]) => e === "gesture").at(-1)![2] as { scale: { value: number }; rotation: { value: number } };
     expect(last.scale.value).toBeGreaterThan(1.5);
-    expect(Math.abs(last.angle.value)).toBeLessThan(5);
+    expect(Math.abs(last.rotation.value)).toBeLessThan(5);
     // A quarter turn, clockwise: the second finger goes down, the first up.
     const d = 90;
     await h.move({ 1: [d, -d], 2: [-d, d] });
     await page.waitForTimeout(50);
-    const turned = evs((await take(page)).msgs).filter(([e]) => e === "gesture").at(-1)![2] as { angle: { value: number } };
-    expect(turned.angle.value).toBeGreaterThan(60);
+    const turned = evs((await take(page)).msgs).filter(([e]) => e === "gesture").at(-1)![2] as { rotation: { value: number } };
+    expect(turned.rotation.value).toBeGreaterThan(60);
     await h.up(2);
     const end = evs((await take(page)).msgs).map(([e, t]) => [e, t]);
     expect(end).toEqual([["gestureend", "f"]]);

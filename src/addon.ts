@@ -143,6 +143,13 @@ export interface FrameStats {
   applyMs: number;
 }
 
+export interface Looked {
+  props: Record<string, number | null>;
+  attrs: Record<string, string | null>;
+  active: boolean;
+  ink: boolean;
+}
+
 export interface Inspected {
   tag: string;
   attrs: Record<string, string>;
@@ -221,7 +228,7 @@ class Failure extends Error {
  * `hover` (§9.4), and draws no backdrop (`backdrop`, §5.2): it ignores `b`,
  * so a program that asks for one gets a surface above the cells, as SPEC
  * §4 says. */
-const FEATURES = ["passthrough", "count", "menu", "hover"];
+const FEATURES = ["passthrough", "count", "menu", "hover", "feedback", "release"];
 
 type Reply = { extra?: [string, string][]; body?: Body };
 
@@ -516,12 +523,23 @@ export class HottyAddon implements ITerminalAddon {
     const s = this.surfaces.get(surface);
     const el = s?.doc.getElementById(id);
     if (!s || !el) return null;
-    return {
+    return s.asProgram(() => ({
       tag: el.localName,
       attrs: Object.fromEntries(s.resolver.attributes(el)),
       text: el.textContent ?? "",
       children: Array.from(el.children, (c): [string, string | null, string] => [c.localName, c.getAttribute("id"), c.textContent ?? ""]),
-    };
+    }));
+  }
+
+  /**
+   * What the addon shows of an element that its document does not have
+   * (SPEC §9.11), as the shared vectors' `look` steps check it: each of
+   * `props` as the number the addon set, `aria-busy` as shown, whether it
+   * is `:active`, and whether a provisional stroke is on it. `null` if
+   * there is no such surface or element.
+   */
+  look(surface: string, id: string, props: string[] = []): Looked | null {
+    return this.surfaces.get(surface)?.look(id, props) ?? null;
   }
 
   // --- Wire -----------------------------------------------------------------
@@ -720,6 +738,7 @@ export class HottyAddon implements ITerminalAddon {
     const now = performance.now();
     this.pacer.answer(now, s, ack);
     this.writeEvents(this.pacer.pace(now, []));
+    if (this.pacer.paced(s)) this.surfaces.get(s)?.answered(ack);
   }
 
   /** Pacing on or off for surface `s`, or "" the stream; off, what it held
@@ -727,6 +746,7 @@ export class HottyAddon implements ITerminalAddon {
   private setPaced(s: string, on: boolean) {
     const now = performance.now();
     this.pacer.setPaced(now, s, on && this.paces());
+    if (!this.pacer.paced(s)) this.surfaces.get(s)?.dropFeedback();
     this.writeEvents(this.pacer.pace(now, []));
   }
 
@@ -1176,10 +1196,11 @@ export class HottyAddon implements ITerminalAddon {
       store: this.store,
       speaks011: () => this.paces(),
       pointerKind: (kind) => this.pointerKind(kind),
-      event: (surface, kind, target, detail) => {
+      event: (surface, kind, target, detail, mark, follows) => {
         const finger = detail?.finger;
-        this.sendEvent({ s: surface, e: kind, t: target, detail, finger: typeof finger === "number" ? finger : -1 });
+        this.sendEvent({ s: surface, e: kind, t: target, detail, finger: typeof finger === "number" ? finger : -1, marks: mark && [mark], follows });
       },
+      paced: (surface) => this.pacer.paced(surface),
       browserKey: (e) => this.browserKey(e),
       copyKey: (e) => this.copyKey(e),
       writeClipboard: (text) => void navigator.clipboard?.writeText(text).catch(() => {}),

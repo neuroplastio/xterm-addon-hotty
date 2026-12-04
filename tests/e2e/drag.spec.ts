@@ -7,11 +7,11 @@
 // terminal's selection, and the keyboard back.
 
 import { expect, test, type Page } from "@playwright/test";
-import { delta, open, sansArea, send, surface, take, write } from "./helpers.ts";
+import { delta, open, sansArea, sansMotion, send, surface, take, write } from "./helpers.ts";
 import { Float } from "../../src/msgpack.ts";
 
 const evs = (msgs: Awaited<ReturnType<typeof take>>["msgs"]) =>
-  msgs.filter((m) => m.get("a") === "ev").map((m) => [m.get("s"), m.get("e"), m.get("t") ?? "", sansArea(m.body)]);
+  msgs.filter((m) => m.get("a") === "ev").map((m) => [m.get("s"), m.get("e"), m.get("t") ?? "", sansMotion(sansArea(m.body))]);
 
 /** Two cells, three columns wide each, the second with text to select. */
 const CELLS =

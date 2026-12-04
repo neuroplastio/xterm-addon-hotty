@@ -18,6 +18,9 @@ type Step = {
   body?: unknown;
   reply?: Record<string, string | Type | Expected> | null;
   inspect?: [string, string];
+  /** What the host shows of an element, which `inspect` never does
+   * (conformance/README.md, Look). */
+  look?: [string, string];
   expect?: Record<string, unknown> | null;
   pointer?: "move" | "down" | "up" | "wheel" | "leave";
   touch?: "down" | "move" | "hold" | "up";
@@ -163,6 +166,42 @@ function checkEvents(where: string, msgs: Msg[], want: Expected[] | undefined, c
       if (k === "detail") {
         let d = inPixels(w, cell) as Record<string, unknown> | null | undefined;
         let body = got[i]!.body as Record<string, unknown> | null;
+        // A drag's speed is the runner's own, and where it was let go is
+        // written in cells (conformance/README.md).
+        // What a vector leaves out of a gestureend is two floats all the same.
+        if (w.e === "gestureend" && body) {
+          for (const key of ["translation", "origin"]) {
+            if (!(key in body)) continue;
+            const v = body[key];
+            expect(Array.isArray(v) && v.length === 2 && v.every((n) => n instanceof Float), `${where}: ${key} is two floats, in ${show(body)}`).toBe(true);
+            const { [key]: _, ...rest } = body;
+            body = rest;
+          }
+        }
+        // Points in the element's box are written in cells too.
+        for (const [e, key] of [["gestureend", "translation"], ["gestureend", "origin"], ["coastend", "translation"], ["wheel", "offset"]] as const) {
+          const want = (w.e === e ? d?.[key] : undefined) as Float[] | undefined;
+          if (!want) continue;
+          const at = (body as Record<string, Float[]> | null)?.[key];
+          want.forEach((n, a) => expect(Math.abs((at?.[a]?.value ?? NaN) - n.value * cell[a]!), `${where}: ${key}, in ${show(body)}`).toBeLessThanOrEqual(1));
+          const { [key]: _, ...others } = d!;
+          const { [key]: __, ...rest } = body as Record<string, unknown>;
+          [d, body] = [others, rest];
+        }
+        if (w.e === "dragend" && body) {
+          const { velocity, translation, ...rest } = body;
+          for (const [name, v] of Object.entries({ velocity, translation })) {
+            expect(Array.isArray(v) && v.length === 2 && v.every((n) => n instanceof Float), `${where}: ${name} is two floats, in ${show(body)}`).toBe(true);
+          }
+          const want = d?.translation as Float[] | undefined;
+          if (want) {
+            const got = translation as Float[] | undefined;
+            want.forEach((n, a) => expect(Math.abs((got?.[a]?.value ?? NaN) - n.value * cell[a]!), `${where}: translation, in ${show(body)}`).toBeLessThanOrEqual(1));
+            const { translation: _, ...others } = d!;
+            d = others;
+          }
+          body = rest;
+        }
         if (d && Array.isArray(d.pts) && body && typeof body === "object") {
           const { pts: wantPts, ...rest } = d;
           const { pts: gotPts, ...gotRest } = body;
@@ -362,6 +401,7 @@ class Mouse {
     });
     try {
       for (const move of moves) {
+        const [w, h] = await cellOf(this.page, this.s);
         for (const [dx, dy] of await this.notches(move)) await this.page.mouse.wheel(dx, dy);
       }
       await frames(this.page, 2);
@@ -552,7 +592,7 @@ async function point(page: Page, s: string, at: string | [number, number]): Prom
 const primaryDisplay = process.platform === "linux" ? process.env.HOTTY_PRIMARY_DISPLAY : undefined;
 const reported = (browser: string) => new Set([
   "passthrough", "scroll", "steps", "drop", "view", "count", "menu", "hover", "undo", "commands",
-  "pressed", "mouse", "layout", "menu-key", "speaks-0.10",
+  "pressed", "mouse", "layout", "menu-key", "speaks-0.10", "feedback", "release",
   ...(browser === "chromium" ? ["touch"] : []),
   ...(primaryDisplay ? ["middle-paste"] : []),
 ]);
@@ -597,6 +637,9 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
     // goes to the cells until a surface takes it.
     await page.evaluate(() => window.hotty.term.focus());
     const mouse = new Mouse(page, browserName);
+    // The pointer's surface's cell, read while it is shown: a command may
+    // hide it, and cut a drag whose translation is written in cells.
+    let cell: [number, number] = [1, 1];
     const finger = new Finger(page);
     for (const [i, step] of vector.steps.entries()) {
       const where = `step ${i + 1}`;
@@ -621,7 +664,8 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
         if (step.pointer === "wheel") await settle(page);
         await frames(page, 2);
         const { msgs, raw } = await take(page);
-        checkEvents(where, msgs, step.events, mouse.s ? await cellOf(page, mouse.s) : [1, 1], ms);
+        if (mouse.s) cell = await cellOf(page, mouse.s);
+        checkEvents(where, msgs, step.events, mouse.s ? cell : [1, 1], ms);
         if (step.mouse !== undefined) expect(buttonReports(raw), `${where}: mouse reports (${JSON.stringify(raw)})`).toEqual(step.mouse);
         if (step.terminal !== undefined) expect((await terminalWheels(page)) > 0, `${where}: the terminal got the wheel`).toBe(step.terminal);
         if (step.through !== undefined) expect(await passedThrough(page, step, mouse.s, mouse.x, mouse.y), `${where}: passed through`).toBe(step.through);
@@ -649,7 +693,8 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
         await take(page);
         await write(page, cmd(step.send, payload(step)));
         const msgs = await sent(page, step.events);
-        checkEvents(where, msgs, step.events);
+        // A command can cut a drag, whose translation is written in cells.
+        checkEvents(where, msgs, step.events, step.events?.some((e) => e.e === "dragend") ? cell : [1, 1]);
         const replies = msgs.filter((m) => m.get("a") !== "ev");
         if (step.reply === undefined) continue;
         if (step.reply === null) {
@@ -689,6 +734,26 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
         const msgs = await sent(page, step.events);
         checkEvents(where, msgs, step.events);
         if (step.events !== undefined) expect(picked, `${where}: picked`).toBe(step.events.length > 0);
+      } else if (step.look) {
+        const [s, id] = step.look;
+        await frames(page, 2);
+        const want = step.expect as { props?: Record<string, unknown>; attrs?: Record<string, unknown>; active?: boolean; ink?: boolean };
+        const got = await page.evaluate(([s, id, props]) => (window as unknown as { hotty: { addon: { look(s: string, id: string, props: string[]): { props: Record<string, number | null>; attrs: Record<string, string | null>; active: boolean; ink: boolean } | null } } }).hotty.addon.look(s, id, props), [s, id, Object.keys(want.props ?? {}).filter((k) => !k.startsWith("--hotty-"))] as const);
+        expect(got, `${where}: #${id}`).not.toBeNull();
+        const [cw, ch] = await cellOf(page, s);
+        for (const [name, v] of Object.entries(want.props ?? {})) {
+          const at = got!.props[name];
+          if (v === null) expect(at, `${where}: ${name}`).toBeNull();
+          else {
+            const n = v instanceof Float ? v.value : (v as number);
+            const [times, within] = name === "--hotty-translate-x" ? [cw, 1] : name === "--hotty-translate-y" ? [ch, 1] : [1, 0.01];
+            expect(at, `${where}: ${name}`).not.toBeNull();
+            expect(Math.abs(at! - n * times), `${where}: ${name} is ${at}, want ${n * times}`).toBeLessThanOrEqual(within);
+          }
+        }
+        for (const [name, v] of Object.entries(want.attrs ?? {})) expect(got!.attrs[name], `${where}: ${name}`).toBe(v);
+        if (want.active !== undefined) expect(got!.active, `${where}: active`).toBe(want.active);
+        if (want.ink !== undefined) expect(got!.ink, `${where}: ink`).toBe(want.ink);
       } else if (step.inspect) {
         const [s, id] = step.inspect;
         const got = await page.evaluate(([s, id]) => (window as unknown as { hotty: { addon: { inspect(s: string, id: string): unknown } } }).hotty.addon.inspect(s, id), [s, id] as const);

@@ -40,7 +40,7 @@ export interface FingersHost {
   dragEnd(finger: number, at: Point, e: TouchEvent): void;
   /** A drag lost its finger before the lift; every drag when `finger` is
    *  undefined. */
-  dragCancel(finger?: number): void;
+  dragCancel(finger?: number, gesture?: boolean): void;
   /** A finger beside others lifted before the slop: a tap, which the
    *  browser makes no click of. */
   tap(finger: number, at: Point, e: TouchEvent, begin: TouchBegin): void;
@@ -86,6 +86,10 @@ export class Fingers {
   private spent = false;
   private fling = 0;
   private readonly off: (() => void)[] = [];
+  /** The nodes touches began on, listened to for once they are taken out of
+   * the document. */
+  private readonly touched = new WeakSet<EventTarget>();
+  private relay: (node: EventTarget) => void = () => {};
 
   private readonly win: Window;
   private readonly host: FingersHost;
@@ -106,6 +110,63 @@ export class Fingers {
     // tap's mouse events of it.
     on("touchend", (e) => this.end(e), false);
     on("touchcancel", () => this.cancel(), true);
+    // Gecko with touch events off tells of a touchscreen by pointer events
+    // alone.
+    if (typeof (win as Window & { TouchEvent?: unknown }).TouchEvent === "undefined") this.fromPointers(target, on);
+    // A touch's events go to the node it began on, and from one taken out of
+    // the document (a delta's) they reach nothing else.
+    this.relay = (node) => {
+      if (this.touched.has(node)) return;
+      this.touched.add(node);
+      const gone = (type: string, f: (e: TouchEvent) => void) => {
+        const l = (e: Event) => {
+          if (!(node as Node).isConnected) f(e as TouchEvent);
+        };
+        node.addEventListener(type, l, { passive: false });
+        this.off.push(() => node.removeEventListener(type, l));
+      };
+      gone("touchmove", (e) => this.move(e));
+      gone("touchend", (e) => this.end(e));
+      gone("touchcancel", () => this.cancel());
+    };
+  }
+
+  /** Touch pointers, taken as the touch events they stand for. The root
+   * captures each, so one whose node goes is still heard. */
+  private fromPointers(target: EventTarget, on: (type: string, f: (e: TouchEvent) => void, passive: boolean) => void) {
+    // Each pointer down, and the path it went down along.
+    const down = new Map<number, EventTarget[]>();
+    const as = (e: PointerEvent): TouchEvent => {
+      const path = down.get(e.pointerId)!;
+      const touch = { identifier: e.pointerId, clientX: e.clientX, clientY: e.clientY, target: path[0] };
+      // The fingers left down, as a TouchEvent's `touches` counts them.
+      const lifted = e.type === "pointerup" || e.type === "pointercancel";
+      return {
+        type: e.type.replace("pointer", "touch").replace("down", "start").replace("up", "end"),
+        changedTouches: [touch], touches: { length: down.size - (lifted ? 1 : 0) }, composedPath: () => path, timeStamp: e.timeStamp, shiftKey: e.shiftKey, ctrlKey: e.ctrlKey, altKey: e.altKey, metaKey: e.metaKey,
+        cancelable: e.cancelable, preventDefault: () => e.preventDefault(),
+      } as unknown as TouchEvent;
+    };
+    const pointer = (type: string, f: (e: TouchEvent) => void) =>
+      on(type, (event) => {
+        const e = event as unknown as PointerEvent;
+        if (e.pointerType !== "touch") return;
+        if (type === "pointerdown") {
+          down.set(e.pointerId, e.composedPath());
+          try {
+            (target as Document).documentElement.setPointerCapture(e.pointerId);
+          } catch {
+            /* the browser keeps it with the node */
+          }
+        }
+        if (!down.has(e.pointerId)) return;
+        f(as(e));
+        if (type === "pointerup" || type === "pointercancel") down.delete(e.pointerId);
+      }, false);
+    pointer("pointerdown", (e) => this.start(e));
+    pointer("pointermove", (e) => this.move(e));
+    pointer("pointerup", (e) => this.end(e));
+    pointer("pointercancel", () => this.cancel());
   }
 
   dispose() {
@@ -135,6 +196,7 @@ export class Fingers {
     }
     for (const t of Array.from(e.changedTouches)) {
       if (this.fingers.has(t.identifier)) continue;
+      this.relay(t.target);
       const [x, y] = this.host.toPage(t.clientX, t.clientY);
       const at = { x: t.clientX, y: t.clientY };
       const begin: TouchBegin = {
@@ -206,7 +268,7 @@ export class Fingers {
           // It takes over: a drag ends cut, a pan stops with no momentum.
           for (const id of g.ids) {
             const o = this.fingers.get(id)!;
-            if (o.mode === "drag") this.host.dragCancel(o.slot);
+            if (o.mode === "drag") this.host.dragCancel(o.slot, true);
             o.mode = "idle";
           }
           g.pending = false;

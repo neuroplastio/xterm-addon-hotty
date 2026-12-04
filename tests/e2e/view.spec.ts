@@ -1,7 +1,8 @@
 // Reveal and view (SPEC §6.1, §9.5). The shared vectors check where reveal
 // puts an element and what view reports (conformance.spec.ts); these check
 // what they cannot: that reveal scrolls nothing outside the document, that
-// a scroll sends one view once it comes to rest, and when views go out.
+// a scroll sends a view as elements come and go and where it rests, and when
+// views go out.
 import { expect, test, type Page } from "@playwright/test";
 import { delta, open, send, surface, take, write } from "./helpers.ts";
 
@@ -25,6 +26,10 @@ async function heard(page: Page, n: number): Promise<View[]> {
   got.push(...(await views(page)));
   return got;
 }
+
+/** Whether each of `got` but the last names other elements than the one
+ * before: a view mid-scroll is for what came or went. */
+const eachNews = (got: View[]) => got.slice(1, -1).every((v, i) => Object.keys(v.in).join() !== Object.keys(got[i]!.in).join());
 
 /** Each element in view, by its id, with the row it starts on. */
 const rows = (v: View) => Object.fromEntries(Object.entries(v.in).map(([id, a]) => [id, a.r]));
@@ -105,7 +110,7 @@ test("reveal scrolls neither an overflow: hidden box nor along an axis the docum
   expect(await surface(page, "s").locator("#clip").evaluate((el) => el.scrollTop)).toBe(0);
 });
 
-test("a wheel that scrolls the document sends one view, once the scroll has come to rest", async ({ page, browserName }) => {
+test("a wheel that scrolls the document sends views as elements come and go, and one where it rests", async ({ page, browserName }) => {
   await open(page, "?pty=0");
   await send(page, { a: "doc", s: "s", scroll: "1", q: "2" }, ROWS);
   await send(page, { a: "place", s: "s", c: "10", r: "4", q: "2" });
@@ -123,7 +128,7 @@ test("a wheel that scrolls the document sends one view, once the scroll has come
     await page.mouse.wheel(0, 5 * box.height);
   }
   const got = await heard(page, 1);
-  expect(got).toHaveLength(1);
+  expect(eachNews(got)).toBe(true);
   // The view says where the rows came to rest: each that shows some of
   // itself in the four rows, by the row it starts on.
   const top = await root(page).evaluate((el) => el.scrollTop);
@@ -133,20 +138,22 @@ test("a wheel that scrolls the document sends one view, once the scroll has come
     const y = i * box.height - top;
     if (y + box.height > 0.5 && y < 4 * box.height - 0.5) want[id] = Math.floor((y + 0.5) / box.height);
   }
-  expect(rows(got[0]!)).toEqual(want);
+  expect(rows(got.at(-1)!)).toEqual(want);
 });
 
-test("a smooth reveal sends one view, where the scroll comes to rest", async ({ page }) => {
+test("a smooth reveal ends with a view of where it comes to rest", async ({ page }) => {
   await open(page, "?pty=0");
   await send(page, { a: "doc", s: "s", scroll: "1", q: "2" }, `<style>html{scroll-behavior:smooth}</style>${ROWS}`);
   await send(page, { a: "place", s: "s", c: "10", r: "4", q: "2" });
   await heard(page, 1);
   await delta(page, { s: "s", q: "2" }, { op: "reveal", t: "h", v: "start" });
   const got = await heard(page, 1);
-  expect(got.map(rows)).toEqual([{ h: 0, i: 1, j: 2, k: 3 }]);
-  expect(got[0]!.end).toBe(false);
+  expect(eachNews(got)).toBe(true);
+  expect(rows(got.at(-1)!)).toEqual({ h: 0, i: 1, j: 2, k: 3 });
+  expect(got.at(-1)!.end).toBe(false);
   await delta(page, { s: "s", q: "2" }, { op: "reveal", t: "l" });
-  expect((await heard(page, 1)).map((v) => [rows(v), v.end])).toEqual([[{ i: 0, j: 1, k: 2, l: 3 }, true]]);
+  const last = (await heard(page, 1)).at(-1)!;
+  expect([rows(last), last.end]).toEqual([{ i: 0, j: 1, k: 2, l: 3 }, true]);
 });
 
 test("an element is out of view where a box clips it, but not past its containing block, and not while it is not rendered (a closed details' too)", async ({ page }) => {
