@@ -21,6 +21,11 @@ type Step = {
   /** What the host shows of an element, which `inspect` never does
    * (conformance/README.md, Look). */
   look?: [string, string];
+  /** A Look waits for what is shown to come to rest; a wheel step with
+   * false leaves its gesture going. */
+  rest?: boolean;
+  /** An `up` while the pointer still moves, or after holding still. */
+  moving?: boolean;
   expect?: Record<string, unknown> | null;
   pointer?: "move" | "down" | "up" | "wheel" | "leave";
   touch?: "down" | "move" | "hold" | "up";
@@ -166,6 +171,7 @@ function checkEvents(where: string, msgs: Msg[], want: Expected[] | undefined, c
       if (k === "detail") {
         let d = inPixels(w, cell) as Record<string, unknown> | null | undefined;
         let body = got[i]!.body as Record<string, unknown> | null;
+        if (w.e === "dragend" && body?.velocity) released = body as unknown as NonNullable<typeof released>;
         // A field the vector gives as null is one the event leaves out.
         for (const [key, v] of Object.entries(d ?? {})) {
           if (v !== null) continue;
@@ -176,7 +182,7 @@ function checkEvents(where: string, msgs: Msg[], want: Expected[] | undefined, c
         // A drag's speed is the runner's own, and where it was let go is
         // written in cells (conformance/README.md).
         // What a vector leaves out of a gestureend is two floats all the same.
-        if (w.e === "gestureend" && body) {
+        if ((w.e === "gestureend" || w.e === "wheelend" || w.e === "coastcancel") && body) {
           for (const key of ["translation", "origin"]) {
             if (!(key in body) || (d && key in d)) continue;
             const v = body[key];
@@ -186,7 +192,7 @@ function checkEvents(where: string, msgs: Msg[], want: Expected[] | undefined, c
           }
         }
         // Points in the element's box are written in cells too.
-        for (const [e, key] of [["gestureend", "translation"], ["gestureend", "origin"], ["coastcancel", "translation"], ["wheel", "offset"]] as const) {
+        for (const [e, key] of [["gestureend", "translation"], ["gestureend", "origin"], ["coastcancel", "translation"], ["wheelend", "translation"], ["wheel", "offset"]] as const) {
           const want = (w.e === e ? d?.[key] : undefined) as Float[] | undefined;
           if (!want) continue;
           const at = (body as Record<string, Float[]> | null)?.[key];
@@ -205,6 +211,13 @@ function checkEvents(where: string, msgs: Msg[], want: Expected[] | undefined, c
             const got = translation as Float[] | undefined;
             want.forEach((n, a) => expect(Math.abs((got?.[a]?.value ?? NaN) - n.value * cell[a]!), `${where}: translation, in ${show(body)}`).toBeLessThanOrEqual(1));
             const { translation: _, ...others } = d!;
+            d = others;
+          }
+          // A velocity the vector writes is a drag's held still.
+          if (d?.velocity) {
+            const still = d.velocity as Float[];
+            expect((velocity as Float[]).map((n) => n.value), `${where}: velocity, in ${show(got[i]!.body)}`).toEqual(still.map((n) => n.value));
+            const { velocity: _, ...others } = d;
             d = others;
           }
           body = rest;
@@ -480,6 +493,54 @@ class Finger {
   }
 }
 
+/** Long enough for a velocity to be nothing. */
+const HELD_STILL_MS = 150;
+
+const num = (v: unknown) => (v instanceof Float ? v.value : (v as number));
+
+/** Where and how fast the last `dragend` let go. */
+let released: { translation: Float[]; velocity: Float[] } | null = null;
+
+/** The driver can't make the steps of a gesture left going within the 150 ms
+ * a wheel rests after, so the page's timers of that length wait for
+ * `letRest`. */
+async function holdRests(page: Page) {
+  await page.evaluate(() => {
+    const w = window as unknown as { letRest?: () => void };
+    if (w.letRest) return;
+    const [set, clear] = [window.setTimeout, window.clearTimeout];
+    const held = new Map<number, () => void>();
+    let id = -1;
+    window.setTimeout = ((f: () => void, ms?: number) => {
+      if (ms !== 150) return set(f, ms);
+      held.set(--id, f);
+      return id;
+    }) as typeof window.setTimeout;
+    window.clearTimeout = ((i: number) => (held.delete(i) ? undefined : clear(i))) as typeof window.clearTimeout;
+    w.letRest = () => {
+      [window.setTimeout, window.clearTimeout] = [set, clear];
+      for (const f of held.values()) set(f, 150);
+      delete w.letRest;
+    };
+  });
+}
+
+async function letRest(page: Page) {
+  await page.evaluate(() => (window as unknown as { letRest?: () => void }).letRest?.());
+}
+
+/** Waits until what the host shows of an element has stayed the same longer
+ * than a wheel's rest or an ease takes. */
+async function comeToRest(page: Page, s: string, id: string) {
+  const shown = () => page.evaluate(([s, id]) => JSON.stringify((window as unknown as { hotty: { addon: { look(s: string, id: string, props: string[]): unknown } } }).hotty.addon.look(s, id, [])), [s, id] as const);
+  let last = await shown();
+  for (let since = Date.now(); Date.now() - since < 600;) {
+    await page.waitForTimeout(50);
+    const now = await shown();
+    if (now !== last) [last, since] = [now, Date.now()];
+  }
+}
+
 /** A surface's cell, in CSS pixels, from its host stylesheet. */
 async function cellOf(page: Page, s: string): Promise<[number, number]> {
   return page.evaluate((s) => {
@@ -655,6 +716,7 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
           input: step.primary, stdio: ["pipe", "ignore", "inherit"],
         });
       } else if (step.touch) {
+        if (step.moving === false) await page.waitForTimeout(HELD_STILL_MS);
         await take(page);
         await terminalWheels(page);
         await finger.step(step);
@@ -665,11 +727,13 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
         if (step.terminal !== undefined) expect((await terminalWheels(page)) > 0, `${where}: the terminal got the touch`).toBe(step.terminal);
         if (step.mouse !== undefined) expect(collapseMoves(mouseReports(raw)), `${where}: the mouse reported (${JSON.stringify(raw)})`).toEqual(collapseMoves(step.mouse as Report[]));
       } else if (step.pointer) {
+        if (step.moving === false) await page.waitForTimeout(HELD_STILL_MS);
         await take(page);
         await terminalWheels(page);
         if (has.has("passthrough")) await passedThrough(page, step, mouse.s, mouse.x, mouse.y);
+        if (step.rest === false) await holdRests(page);
         await mouse.step(step);
-        if (step.pointer === "wheel") await settle(page);
+        if (step.pointer === "wheel" && step.rest !== false) await settle(page);
         await frames(page, 2);
         const { msgs, raw } = await take(page);
         if (mouse.s) cell = await cellOf(page, mouse.s);
@@ -701,8 +765,9 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
         await take(page);
         await write(page, cmd(step.send, payload(step)));
         const msgs = await sent(page, step.events);
-        // A command can cut a drag, whose translation is written in cells.
-        checkEvents(where, msgs, step.events, step.events?.some((e) => e.e === "dragend") ? cell : [1, 1]);
+        // A command can cut a drag, or answer a wheel under way, whose pixels
+        // are written in cells.
+        checkEvents(where, msgs, step.events, cell);
         const replies = msgs.filter((m) => m.get("a") !== "ev");
         if (step.reply === undefined) continue;
         if (step.reply === null) {
@@ -745,16 +810,30 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
       } else if (step.look) {
         const [s, id] = step.look;
         await frames(page, 2);
+        if (step.rest) {
+          await letRest(page);
+          await comeToRest(page, s, id);
+        }
         const want = step.expect as { props?: Record<string, unknown>; attrs?: Record<string, unknown>; active?: boolean; ink?: boolean };
         const got = await page.evaluate(([s, id, props]) => (window as unknown as { hotty: { addon: { look(s: string, id: string, props: string[]): { props: Record<string, number | null>; attrs: Record<string, string | null>; active: boolean; ink: boolean } | null } } }).hotty.addon.look(s, id, props), [s, id, Object.keys(want.props ?? {}).filter((k) => !k.startsWith("--hotty-"))] as const);
         expect(got, `${where}: #${id}`).not.toBeNull();
         const [cw, ch] = await cellOf(page, s);
+        if (step.rest || step.events !== undefined) {
+          const { msgs } = await take(page);
+          checkEvents(where, msgs, step.events, [cw, ch], ms);
+        }
         for (const [name, v] of Object.entries(want.props ?? {})) {
           const at = got!.props[name];
           if (v === null) expect(at, `${where}: ${name}`).toBeNull();
-          else {
+          else if (v === true) expect(at, `${where}: ${name}`).not.toBeNull();
+          else if ((v as { rest?: unknown }).rest !== undefined) {
+            const axis = name.endsWith("-x") ? 0 : 1;
+            const k = -Math.log(num((v as { rest: unknown }).rest));
+            const to = num(released!.translation[axis]) + num(released!.velocity[axis]) / k;
+            expect(Math.abs(at! - to), `${where}: ${name} is ${at}, want the rest ${to}`).toBeLessThanOrEqual(1);
+          } else {
             const n = v instanceof Float ? v.value : (v as number);
-            const [times, within] = name === "--hotty-translate-x" ? [cw, 1] : name === "--hotty-translate-y" ? [ch, 1] : [1, 0.01];
+            const [times, within] = /^--hotty-(translate|origin)-x$/.test(name) ? [cw, 1] : /^--hotty-(translate|origin)-y$/.test(name) ? [ch, 1] : [1, 0.01];
             expect(at, `${where}: ${name}`).not.toBeNull();
             expect(Math.abs(at! - n * times), `${where}: ${name} is ${at}, want ${n * times}`).toBeLessThanOrEqual(within);
           }

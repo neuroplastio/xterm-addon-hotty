@@ -247,11 +247,18 @@ export class Hold {
     if (past.length || over) {
       const over = this.startOver(el);
       over.about = about;
+      over.released = true;
       over.transform = { scale: shown / compose(this.parts.filter((p) => p.el === el && !p.over)).scale, rotate: 0 };
       this.easeBack(over);
     }
     this.show(el);
     return settled;
+  }
+
+  /** The wheel over `el` rested: what it shows waits for the answers. */
+  rested(el: Element) {
+    for (const part of this.parts) if (part.el === el && part.wheel) part.released = true;
+    this.show(el);
   }
 
   /** What an event of `part` made now tells the pacer to call with its
@@ -400,7 +407,7 @@ export class Hold {
     for (const p of on) if (p.prop) props.set(...p.prop);
     const attrs = new Map<string, string>();
     if (on.some((p) => (p.wheel && !p.released) || pointed(p))) attrs.set("data-hotty-moving", "");
-    if (on.some((p) => p.released)) attrs.set("aria-busy", "true");
+    if (on.some((p) => p.released && !p.over)) attrs.set("aria-busy", "true");
     this.live.set(el, props, attrs);
     this.changed();
   }

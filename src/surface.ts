@@ -3804,6 +3804,7 @@ export class Surface {
     this.emit("wheelend", id, { translation, to }, (count) => marks.forEach((mark) => mark(count)));
     this.hold.release(part, settled);
     if (zoomed) this.hold.release(zoomed);
+    this.hold.rested(el);
   }
 
   private dropWheelRests() {
