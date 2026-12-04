@@ -156,7 +156,7 @@ export function unpack(b: Uint8Array): unknown {
  */
 /** A field's type; `point` is a precise drag's point, an array of three
  * ints (SPEC §9.1). */
-export type Type = "int" | "float" | "str" | "bool" | "point" | [Type] | { [field: string]: Type };
+export type Type = "int" | "float" | "str" | "bool" | "point" | "vec2" | [Type] | { [field: string]: Type };
 
 const AREA: Type = { c: "int", r: "int", w: "int", h: "int" };
 const DRAG: Type = { c: "int", r: "int", mods: "int", x: "int", y: "int", tx: "int", ty: "int", finger: "int" };
@@ -196,13 +196,14 @@ export const DETAIL: Record<string, Type> = {
   dragstart: { ...DRAG, button: "int", pointer: "str" },
   gesturestart: { ...GESTURE, pointer: "str" },
   gesture: GESTURE,
-  gestureend: { ...GESTURE, to: "str", translation: ["float"], origin: ["float"] },
+  gestureend: { ...GESTURE, to: "str", translation: "vec2", origin: "vec2" },
   pointer: { pointer: "str" },
   drag: { ...DRAG, ...PATH },
-  coastend: { translation: ["float"] },
-  dragend: { ...DRAG, ...PATH, cut: "bool", translation: ["float"], velocity: ["float"], to: "str" },
-  heading: { to: "str" },
-  wheel: { offset: ["float"], dx: "float", dy: "float", c: "int", r: "int", x: "int", y: "int", mods: "int", pointer: "str", precise: "bool" },
+  coastcancel: { translation: "vec2" },
+  wheelend: { translation: "vec2", to: "str" },
+  dragend: { ...DRAG, ...PATH, cut: "bool", translation: "vec2", velocity: "vec2", to: "str" },
+  aim: { to: "str" },
+  wheel: { offset: "vec2", dx: "float", dy: "float", c: "int", r: "int", x: "int", y: "int", mods: "int", pointer: "str", precise: "bool" },
   fit: { r: "int" },
   hover: { c: "int", r: "int", out: "bool" },
   move: { c: "int", r: "int", x: "int", y: "int", mods: "int", pointer: "str", out: "bool" },
@@ -227,6 +228,7 @@ export function mistyped(v: unknown, t: Type, others: "fail" | "skip" = "fail", 
   if (t === "str") return is(typeof v === "string");
   if (t === "bool") return is(typeof v === "boolean");
   if (t === "point") return is(Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === "number" && Number.isSafeInteger(n)));
+  if (t === "vec2") return is(Array.isArray(v) && v.length === 2 && v.every((n) => n instanceof Float));
   if (Array.isArray(t)) {
     if (!Array.isArray(v)) return is(false);
     for (const [i, x] of v.entries()) {

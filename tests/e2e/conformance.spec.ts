@@ -166,12 +166,19 @@ function checkEvents(where: string, msgs: Msg[], want: Expected[] | undefined, c
       if (k === "detail") {
         let d = inPixels(w, cell) as Record<string, unknown> | null | undefined;
         let body = got[i]!.body as Record<string, unknown> | null;
+        // A field the vector gives as null is one the event leaves out.
+        for (const [key, v] of Object.entries(d ?? {})) {
+          if (v !== null) continue;
+          expect(body?.[key], `${where}: ${key} is left out, in ${show(body)}`).toBeUndefined();
+          const { [key]: _, ...others } = d!;
+          d = others;
+        }
         // A drag's speed is the runner's own, and where it was let go is
         // written in cells (conformance/README.md).
         // What a vector leaves out of a gestureend is two floats all the same.
         if (w.e === "gestureend" && body) {
           for (const key of ["translation", "origin"]) {
-            if (!(key in body)) continue;
+            if (!(key in body) || (d && key in d)) continue;
             const v = body[key];
             expect(Array.isArray(v) && v.length === 2 && v.every((n) => n instanceof Float), `${where}: ${key} is two floats, in ${show(body)}`).toBe(true);
             const { [key]: _, ...rest } = body;
@@ -179,7 +186,7 @@ function checkEvents(where: string, msgs: Msg[], want: Expected[] | undefined, c
           }
         }
         // Points in the element's box are written in cells too.
-        for (const [e, key] of [["gestureend", "translation"], ["gestureend", "origin"], ["coastend", "translation"], ["wheel", "offset"]] as const) {
+        for (const [e, key] of [["gestureend", "translation"], ["gestureend", "origin"], ["coastcancel", "translation"], ["wheel", "offset"]] as const) {
           const want = (w.e === e ? d?.[key] : undefined) as Float[] | undefined;
           if (!want) continue;
           const at = (body as Record<string, Float[]> | null)?.[key];
@@ -188,7 +195,7 @@ function checkEvents(where: string, msgs: Msg[], want: Expected[] | undefined, c
           const { [key]: __, ...rest } = body as Record<string, unknown>;
           [d, body] = [others, rest];
         }
-        if (w.e === "dragend" && body) {
+        if (w.e === "dragend" && body && ("velocity" in body || "translation" in body || d?.translation)) {
           const { velocity, translation, ...rest } = body;
           for (const [name, v] of Object.entries({ velocity, translation })) {
             expect(Array.isArray(v) && v.length === 2 && v.every((n) => n instanceof Float), `${where}: ${name} is two floats, in ${show(body)}`).toBe(true);
@@ -584,7 +591,7 @@ async function point(page: Page, s: string, at: string | [number, number]): Prom
 // the features `passthrough`, `count`, `menu` and `hover` (SPEC §4), all a 0.11 host does (`scroll`,
 // `steps`, `drop`, `view`), a history in its fields (`undo`), edit commands
 // (`commands`, §10.6), a terminal that reports the mouse (`mouse`, §9.6),
-// `speaks-0.10` (HOST.md §5), and `touch` (§9.1, §16) where this runner can touch it, in Chromium,
+// `speaks-0.11` (HOST.md §5), and `touch` (§9.1, §16) where this runner can touch it, in Chromium,
 // through CDP: Playwright gives Firefox no touch moves. It draws no
 // backdrop (§5.2, `backdrop`). A browser reports no
 // touchpad pinch but as Ctrl and the wheel, so `pinch` and `pinch-pan`
@@ -592,7 +599,7 @@ async function point(page: Page, s: string, at: string | [number, number]): Prom
 const primaryDisplay = process.platform === "linux" ? process.env.HOTTY_PRIMARY_DISPLAY : undefined;
 const reported = (browser: string) => new Set([
   "passthrough", "scroll", "steps", "drop", "view", "count", "menu", "hover", "undo", "commands",
-  "pressed", "mouse", "layout", "menu-key", "speaks-0.10", "feedback", "release",
+  "pressed", "mouse", "layout", "menu-key", "speaks-0.11", "feedback",
   ...(browser === "chromium" ? ["touch"] : []),
   ...(primaryDisplay ? ["middle-paste"] : []),
 ]);
@@ -653,7 +660,8 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
         await finger.step(step);
         await frames(page, 2);
         const { msgs, raw } = await take(page);
-        checkEvents(where, msgs, step.events, [1, 1], ms);
+        if (typeof step.s === "string") cell = await cellOf(page, step.s);
+        checkEvents(where, msgs, step.events, cell, ms);
         if (step.terminal !== undefined) expect((await terminalWheels(page)) > 0, `${where}: the terminal got the touch`).toBe(step.terminal);
         if (step.mouse !== undefined) expect(collapseMoves(mouseReports(raw)), `${where}: the mouse reported (${JSON.stringify(raw)})`).toEqual(collapseMoves(step.mouse as Report[]));
       } else if (step.pointer) {

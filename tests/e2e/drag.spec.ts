@@ -551,7 +551,7 @@ test.describe("§9.2: a press with Alt is the program's", () => {
 
 test("a pen's precise drag carries its pressure at each point, a float, and points that count the milliseconds from the press", async ({ page, browserName }) => {
   test.skip(browserName !== "chromium", "a pen comes from CDP");
-  await send(page, { a: "q", v: "0.10,0.11" });
+  await send(page, { a: "q", v: "0.11,0.12" });
   await place(page, "x", `<style>body{margin:0}#p{position:absolute;inset:0}</style><div id=p data-on="drag path" data-steps="20 2"></div>`);
   const r = (await surface(page, "x").locator("#p").boundingBox())!;
   const cdp = await page.context().newCDPSession(page);

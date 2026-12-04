@@ -23,7 +23,7 @@ import { Hold, type Part } from "./hold.ts";
 import { Ink } from "./ink.ts";
 import { Live } from "./live.ts";
 import { Motion } from "./motion.ts";
-import { type Geometry, HEADING, parseRelease, parseZoom, type Release, settle, type Settled, settleZoom } from "./release.ts";
+import { type Geometry, AIM, parseRelease, parseZoom, type Release, settle, type Settled, settleZoom } from "./release.ts";
 import { type Body, type Float, float, type Value } from "./msgpack.ts";
 import { cspSources, intersect, parse, type Policy } from "./network.ts";
 import { NO_BASE, type Store } from "./resources.ts";
@@ -76,9 +76,9 @@ export interface Window {
 
 export interface SurfaceHost {
   layer: HTMLElement;
-  /** Whether the session speaks 0.11 (HOST.md §5): a 0.10 session reads
-   *  no `path` or `move` in `data-on`, and hears no steps on clicks. */
-  speaks011(): boolean;
+  /** Whether the session speaks 0.12 (HOST.md §5): an 0.11 one gets none
+   * of what 0.12 added. */
+  speaks012(): boolean;
   /** The user pressed, touched or scrolled with a kind of pointer: the
    *  terminal tells the program when it changes (SPEC §9). */
   pointerKind(kind: string): void;
@@ -220,7 +220,7 @@ interface Drag {
   geometry: Geometry | null;
   /** The `to` last told, or the one it began with; null where nothing asks
    * where it is heading. */
-  heading: string | null;
+  aim: string | null;
 }
 
 /** A touch's pointer, whose events have the moves the browser coalesced
@@ -497,7 +497,7 @@ export class Surface {
   private wheelIn: { el: Element; id: string; dx: number; dy: number; mods: number | undefined; precise: boolean; x: number; y: number; raf: number;
     /** With `data-wheel="move"`: the element's layout box, and what the
      * host shows of this event's wheels. */
-    box: DOMRect | null; part: Part | null } | null = null;
+    box: DOMRect | null; part: Part | null; held: boolean } | null = null;
   /** Whether the wheel gesture under way is a touchpad's (or another
    * device's that scrolls by pixels), and when its last event came. */
   private wheelKind = { precise: false, ctrl: false, at: -Infinity };
@@ -630,6 +630,8 @@ export class Surface {
   private readonly live: Live;
   private readonly hold: Hold;
   private readonly tracks = new Map<number, Track>();
+  /** By the element's id. */
+  private readonly wheelRests = new Map<string, WheelRest>();
 
   constructor(name: string, host: SurfaceHost, hostCss: string, scheme: Scheme) {
     this.name = name;
@@ -779,6 +781,7 @@ export class Surface {
 
   /** The surface is paced no more: it shows nothing of its own. */
   dropFeedback() {
+    this.dropWheelRests();
     this.hold.clear();
   }
 
@@ -791,7 +794,7 @@ export class Surface {
         const v = this.live.prop(el, name);
         return [name, v === null ? null : Number(v)];
       })),
-      attrs: Object.fromEntries(["aria-busy", "data-hotty-drag"].map((name) => [name, el.getAttribute(name)])),
+      attrs: Object.fromEntries(["aria-busy", "data-hotty-moving"].map((name) => [name, el.getAttribute(name)])),
       active: el.matches(":active"),
       ink: this.hold.inked(el),
     };
@@ -821,6 +824,7 @@ export class Surface {
       this.detachedState = true; // from here on, emit() sends nothing
       this.buttonHold = null;
       this.dropDrag(); // it ends with nothing more reported (SPEC §9.1)
+      this.dropWheelRests();
       this.hold.clear();
       const had = (this.keyboard && this.waiting === null) || this.frameFocused();
       this.prefix = false;
@@ -1054,7 +1058,7 @@ export class Surface {
   private requestView() {
     if (!this.placed) return;
     this.viewDirty = true;
-    if (this.viewFrame || !this.shown) return;
+    if (this.viewFrame || (this.moving.size && !this.host.speaks012()) || !this.shown) return;
     this.viewFrame = this.frame.ownerDocument.defaultView!.requestAnimationFrame(() => {
       this.viewFrame = 0;
       this.checkView();
@@ -1105,6 +1109,8 @@ export class Surface {
    */
   private checkView() {
     if (!this.placed || !this.viewDirty || !this.shown || this.stylesLoading()) return;
+    // An 0.11 session hears of a scroll once it rests.
+    if (this.moving.size && !this.host.speaks012()) return;
     const moving = this.moving.size > 0 || this.hold.moving();
     // What moved is told again at the rest.
     this.viewDirty = moving;
@@ -1122,7 +1128,7 @@ export class Surface {
     const tol = (edge: number, axis: Axis) => slack(edge, axis === "x" ? this.cellW : this.cellH, dpr);
     for (const el of asks) {
       // Two elements of one id are one handle: the first in view stands.
-      if (el.id in inView || !el.id.isWellFormed() || !rendered(el) || !shows(el, shown, tol, parseMargin(el.getAttribute("data-view-margin")))) continue;
+      if (el.id in inView || !el.id.isWellFormed() || !rendered(el) || !shows(el, shown, tol, this.host.speaks012() ? parseMargin(el.getAttribute("data-view-margin")) : null)) continue;
       inView[el.id] = this.areaOf(el);
     }
     const end = atEnd(this.doc, this.axes);
@@ -2151,27 +2157,36 @@ export class Surface {
   /** What a drag of `el` that began at (x, y), time `t`, keeps for what
    * the host shows of it (SPEC §9.11): nothing but its motion where the
    * surface is not paced. */
-  private feedbackFor(el: Element, x: number, y: number, t: number): Pick<Drag, "motion" | "part" | "release" | "geometry" | "heading"> {
+  private feedbackFor(el: Element, x: number, y: number, t: number): Pick<Drag, "motion" | "part" | "release" | "geometry" | "aim"> {
     const motion = new Motion(x, y, t);
-    if (!this.host.paced(this.name)) return { motion, part: null, release: null, geometry: null, heading: null };
+    if (!this.feeds()) return { motion, part: null, release: null, geometry: null, aim: null };
     const release = parseRelease(el.getAttribute("data-release"));
     const rect = el.getBoundingClientRect();
-    const root = this.doc.documentElement;
-    const geometry: Geometry = {
-      box: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
-      surface: { width: root.clientWidth, height: root.clientHeight },
-      value: release?.kind === "notches" ? this.doc.defaultView!.getComputedStyle(el).getPropertyValue(release.prop) : "",
-    };
+    const geometry = this.geometry(el, rect, release);
     const ink = el.hasAttribute("data-ink") ? new Ink(el, this.frame) : null;
     ink?.add(x, y);
-    const heads = (release?.kind === "dismiss" || release?.kind === "notches") && listens(el, HEADING);
+    const aims = (release?.kind === "dismiss" || release?.kind === "snap") && listens(el, AIM);
     return {
       motion,
       part: this.hold.start(el, "drag", release?.kind === "grid" ? release.n : 0, ink),
       release,
       geometry,
-      heading: heads ? settle(release, [0, 0], [0, 0], geometry).to! : null,
+      aim: aims ? settle(release, [0, 0], [0, 0], geometry).to! : null,
     };
+  }
+
+  private geometry(el: Element, box: { left: number; top: number; width: number; height: number }, release: Release | null): Geometry {
+    const root = this.doc.documentElement;
+    return {
+      box: { left: box.left, top: box.top, width: box.width, height: box.height },
+      surface: { width: root.clientWidth, height: root.clientHeight },
+      value: release?.kind === "snap" ? this.doc.defaultView!.getComputedStyle(el).getPropertyValue(release.prop) : "",
+    };
+  }
+
+  /** Whether the host shows what moves here (SPEC §9.11). */
+  private feeds(): boolean {
+    return this.host.speaks012() && this.host.paced(this.name);
   }
 
   private mark(part: Part | null): ((count: number) => void) | undefined {
@@ -2189,11 +2204,11 @@ export class Surface {
   private showDrag(d: Drag, t: number, dragged: boolean) {
     const translation = d.motion.translation();
     if (d.part) this.hold.move(d.part, ...translation);
-    if (d.heading === null) return;
+    if (d.aim === null) return;
     const { to } = settle(d.release!, translation, d.motion.velocity(t), d.geometry!);
-    if (to === undefined || to === d.heading) return;
-    d.heading = to;
-    this.emit(HEADING, d.start, { to }, this.mark(d.part), dragged);
+    if (to === undefined || to === d.aim) return;
+    d.aim = to;
+    this.emit(AIM, d.start, { to }, this.mark(d.part), dragged);
   }
 
   /** A drag let go at time `t`: what its `dragend` says of it, and where it
@@ -2202,7 +2217,8 @@ export class Surface {
     const translation = d.motion.translation();
     const velocity = d.motion.velocity(t);
     const settled = d.release ? settle(d.release, translation, velocity, d.geometry!) : undefined;
-    return { detail: { translation: floats(translation), velocity: floats(velocity), to: settled?.to }, settled };
+    const moved = this.host.speaks012() ? { translation: floats(translation), velocity: floats(velocity) } : {};
+    return { detail: { ...moved, to: settled?.to }, settled };
   }
 
   private capture(e: PointerEvent) {
@@ -2229,7 +2245,7 @@ export class Surface {
    * and steps, in a 0.11 session (SPEC §9.1): its points count from the
    * press at `t0`, and a pen's carry its pressure. */
   private pathFor(start: Element, d: Drag, t0: number, pen: boolean): DragPath | undefined {
-    if (!d.steps || !this.host.speaks011() || !listens(start, "path")) return undefined;
+    if (!d.steps || !listens(start, "path")) return undefined;
     return { t0, pts: [], pressure: pen ? [] : null, ms: 0, last: null };
   }
 
@@ -2330,8 +2346,7 @@ export class Surface {
     const { detail, settled } = this.letGo(d, time);
     this.emit("dragend", t?.getAttribute("id") ?? "", { c, r, mods, finger: this.fingerOf(d), ...this.stepIn(d, x, y), ...stepInTarget(t, x, y), ...this.takePath(d), ...detail }, d.part ? this.hold.markEnd(d.part) : undefined);
     if (d.part) {
-      const stays = !d.release || d.release.kind === "stay";
-      const coast = stays ? coastFor(d.part.el.getAttribute("data-coast"), d.motion.translation(), d.motion.velocity(time), time) : null;
+      const coast = d.release?.kind === "coast" ? coastFor(d.release.fast, d.motion.translation(), d.motion.velocity(time), time) : null;
       this.hold.release(d.part, settled, coast);
     }
     this.dragReleased = true;
@@ -2358,12 +2373,12 @@ export class Surface {
     this.endGesture(true);
   }
 
-  /** Stops every coast where it is (SPEC §9.11): `coastend` says where.
+  /** Stops every coast where it is (SPEC §9.11): `coastcancel` says where.
    * Whether one was stopped. */
   private cutCoasts(): boolean {
     const cut = this.hold.cut();
     for (const { el, translation, mark } of cut) {
-      this.emit("coastend", el.getAttribute("id") ?? "", { translation: translation.map((n) => float(Math.round(n * 1000) / 1000)) }, mark);
+      this.emit("coastcancel", el.getAttribute("id") ?? "", { translation: translation.map((n) => float(Math.round(n * 1000) / 1000)) }, mark);
     }
     return cut.length > 0;
   }
@@ -2371,8 +2386,8 @@ export class Surface {
   /** `dragend` for a drag that ends with no release, which holds
    * nothing. */
   private cutDrag(d: Drag, taken = false) {
-    const { translation, velocity } = this.letGo(d, performanceNow(this.doc)).detail;
-    this.emit("dragend", "", { c: d.c, r: d.r, mods: d.mods, finger: this.fingerOf(d), ...d.step, ...this.cutShort(), ...this.takePath(d), translation, velocity });
+    const { detail } = this.letGo(d, performanceNow(this.doc));
+    this.emit("dragend", "", { c: d.c, r: d.r, mods: d.mods, finger: this.fingerOf(d), ...d.step, ...this.cutShort(), ...this.takePath(d), ...detail });
     if (!d.part) return;
     if (!taken) return this.hold.drop(d.part);
     this.hold.release(d.part);
@@ -2702,7 +2717,7 @@ export class Surface {
     const tf = transform(points);
     const travel: [number, number] = [0, 0];
     const box = this.layoutRect(el);
-    const part = this.host.paced(this.name) ? this.hold.start(el, "gesture") : null;
+    const part = this.feeds() ? this.hold.start(el, "gesture") : null;
     const origin: [number, number] = [tf.cx - box.left, tf.cy - box.top];
     if (part) part.origin = origin;
     const g = { el, id, steps: stepsOf(el), mods: modsOf(e), d0: tf.spread || 1, a0: tf.angle, scale0: 1, angle0: 0, fingers: points.length, lastAngle: tf.angle, part, origin, travel0: travel, centre0: [tf.cx, tf.cy] as [number, number], travel, now: {}, sent: "", raf: 0 };
@@ -2766,6 +2781,11 @@ export class Surface {
     return (count: number) => marks.forEach((mark) => mark(count));
   }
 
+  /** A gesture's detail with its turn by the session's name for it. */
+  private turnNamed({ rotation, ...rest }: Body): Body {
+    return { ...rest, [this.host.speaks012() ? "rotation" : "angle"]: rotation };
+  }
+
   /** The gesture ends: fewer than two fingers, or what ends a drag early. */
   private endGesture(cut = false) {
     const g = this.gest;
@@ -2773,7 +2793,8 @@ export class Surface {
     this.gest = null;
     if (g.raf) this.frame.contentWindow?.cancelAnimationFrame(g.raf);
     const pair = (v: [number, number]) => v.map((n) => float(Math.round(n * 100) / 100));
-    const zoom = g.part && !cut ? parseZoom(g.el.getAttribute("data-release")) : null;
+    const snaps = g.part && !cut ? parseZoom(g.el.getAttribute("data-zoom")) : null;
+    const zoom = snaps?.snaps.length ? snaps : null;
     let to: string | undefined;
     const value = zoom && this.doc.defaultView!.getComputedStyle(g.el).getPropertyValue(zoom.prop);
     const settled = !g.part || cut ? null : this.hold.zoom(g.el, zoom && ((scale) => {
@@ -2782,7 +2803,8 @@ export class Surface {
       return notch.scale;
     }));
     const held = [...(g.part ? [g.part] : []), ...(settled ? [settled] : [])];
-    this.emit("gestureend", g.id, { ...(g.now as Body), translation: pair(g.travel), origin: pair(g.origin), to }, this.markGesture(held));
+    const moved = this.host.speaks012() ? { translation: pair(g.travel), origin: pair(g.origin) } : {};
+    this.emit("gestureend", g.id, { ...this.turnNamed(g.now as Body), ...moved, to }, this.markGesture(held));
     const parts = [...this.takenOver.splice(0), ...held];
     for (const part of parts) {
       if (cut) this.hold.drop(part);
@@ -2839,7 +2861,7 @@ export class Surface {
         this.emit("hover", t, { c, r });
       }
     }
-    if (release || !this.host.speaks011()) return;
+    if (release) return;
     const m = el && nearestWith(el, "move");
     const to = m?.getAttribute("id") ? m : null;
     if (this.moveIn && this.moveIn !== to) this.moveOut();
@@ -3241,7 +3263,7 @@ export class Surface {
    * session.
    */
   private clickStep(el: Element, at?: [number, number]): Step {
-    if (!at || !this.host.speaks011() || !el.getAttribute("id")) return {};
+    if (!at || !el.getAttribute("id")) return {};
     return this.stepOn(el, at[0], at[1]);
   }
 
@@ -3714,7 +3736,7 @@ export class Surface {
       w = null;
     }
     if (!w) {
-      w = { el, id, dx: 0, dy: 0, mods: modsOf(e), precise: kind, x: 0, y: 0, raf: 0, box: moves ? this.layoutRect(el) : null, part: null };
+      w = { el, id, dx: 0, dy: 0, mods: modsOf(e), precise: kind, x: 0, y: 0, raf: 0, box: moves && this.feeds() ? this.layoutRect(el) : null, part: null, held: false };
       this.wheelIn = w;
     }
     w.dx += e.deltaX * ux;
@@ -3730,10 +3752,63 @@ export class Surface {
   /** `data-wheel="move"` (SPEC §9.9): on a paced surface the wheel moves
    * what the host shows, and Ctrl with it scales that about the pointer. */
   private wheelMove(w: NonNullable<Surface["wheelIn"]>, e: WheelEvent, dx: number, dy: number, precise: boolean) {
-    if (!this.host.paced(this.name)) return;
-    const part = (w.part ??= this.hold.start(w.el, "wheel"));
-    if (!e.ctrlKey) return this.hold.scrolled(part, dx, dy);
-    this.hold.zoomed(part, Math.exp(-dy / (precise ? ZOOM_PRECISE : ZOOM_NOTCH)), [e.clientX - w.box!.left, e.clientY - w.box!.top], precise);
+    if (!w.box) return;
+    const rest = this.wheelRest(w);
+    w.held = rest.held !== null;
+    const part = (w.part = rest.held ?? w.part ?? this.hold.start(w.el, "wheel"));
+    if (!e.ctrlKey) {
+      rest.total = [rest.total[0] - dx, rest.total[1] - dy];
+      return this.hold.scrolled(part, dx, dy);
+    }
+    if (precise) rest.pinch = [e.clientX - w.box.left, e.clientY - w.box.top];
+    this.hold.zoomed(part, Math.exp(-dy / (precise ? ZOOM_PRECISE : ZOOM_NOTCH)), [e.clientX - w.box.left, e.clientY - w.box.top], precise);
+  }
+
+  /** The wheel's moves of an element since it last rested, its rest put off
+   * by this event. A policy that settles a place holds them as one, as a
+   * drag's; otherwise they go round by round. */
+  private wheelRest(w: NonNullable<Surface["wheelIn"]>): WheelRest {
+    let rest = this.wheelRests.get(w.id);
+    if (!rest) {
+      const release = parseRelease(w.el.getAttribute("data-release"));
+      const places = release !== null && release.kind !== "stay" && release.kind !== "coast";
+      const held = places ? this.hold.start(w.el, "wheel", release.kind === "grid" ? release.n : 0) : null;
+      rest = { total: [0, 0], pinch: null, held, release: places ? release : null, box: w.box!, timer: 0 };
+      this.wheelRests.set(w.id, rest);
+    }
+    clearTimeout(rest.timer);
+    rest.timer = window.setTimeout(() => this.wheelEnd(w.id), WHEEL_REST_MS);
+    return rest;
+  }
+
+  private wheelEnd(id: string) {
+    const rest = this.wheelRests.get(id);
+    this.wheelRests.delete(id);
+    const el = this.doc.getElementById(id);
+    if (!rest || !el) return;
+    if (this.wheelIn?.id === id) this.sendWheel();
+    const settled = rest.release ? settle(rest.release, rest.total, [0, 0], this.geometry(el, rest.box, rest.release)) : undefined;
+    // With nothing held, a part that shows nothing waits for the answer.
+    const part = rest.held ?? this.hold.start(el, "wheel");
+    let to = settled?.to;
+    const snaps = rest.pinch && parseZoom(el.getAttribute("data-zoom"));
+    const value = snaps && this.doc.defaultView!.getComputedStyle(el).getPropertyValue(snaps.prop);
+    const zoomed = !rest.pinch ? null : this.hold.zoom(el, snaps && snaps.snaps.length ? (scale) => {
+      const snap = settleZoom(snaps, value!, scale);
+      to = snap.to;
+      return snap.scale;
+    } : null, rest.pinch);
+    const translation = rest.total.map((n) => float(Math.round(n * 1000) / 1000));
+    const held = [part, ...(zoomed ? [zoomed] : [])];
+    const marks = held.map((p) => this.hold.markEnd(p));
+    this.emit("wheelend", id, { translation, to }, (count) => marks.forEach((mark) => mark(count)));
+    this.hold.release(part, settled);
+    if (zoomed) this.hold.release(zoomed);
+  }
+
+  private dropWheelRests() {
+    for (const rest of this.wheelRests.values()) clearTimeout(rest.timer);
+    this.wheelRests.clear();
   }
 
   private sendWheel() {
@@ -3741,7 +3816,7 @@ export class Surface {
     if (!w) return;
     this.wheelIn = null;
     if (w.raf) this.frame.contentWindow?.cancelAnimationFrame(w.raf);
-    if (!w.dx && !w.dy) return w.part ? this.hold.drop(w.part) : undefined;
+    if (!w.dx && !w.dy) return w.part && !w.held ? this.hold.drop(w.part) : undefined;
     const [c, r] = this.cellAt(w.x, w.y);
     const at: Record<string, number> = { c, r };
     const s = stepsOf(w.el);
@@ -3752,7 +3827,7 @@ export class Surface {
     }
     this.via = "mouse";
     const offset = w.box ? [w.x - w.box.left, w.y - w.box.top].map((n) => float(Math.round(n * 100) / 100)) : undefined;
-    this.emit("wheel", w.id, { dx: float(Math.round(w.dx * 100) / 100), dy: float(Math.round(w.dy * 100) / 100), ...at, mods: w.mods, precise: w.precise, offset }, w.part ? this.hold.markEnd(w.part) : undefined);
+    this.emit("wheel", w.id, { dx: float(Math.round(w.dx * 100) / 100), dy: float(Math.round(w.dy * 100) / 100), ...at, mods: w.mods, precise: w.precise, offset }, w.part && !w.held ? this.hold.markEnd(w.part) : undefined);
   }
 
   /** Whether a wheel or a touch at target would scroll an element of the
@@ -4537,6 +4612,20 @@ export function buttonMask(button: number): number {
 const PINCH_MAX_PX = 40;
 
 /** The wheel's pixels that scale by e with Ctrl: a touchpad's, a notch's. */
+/** A wheel this long past its last event over an element has rested. */
+const WHEEL_REST_MS = 150;
+
+interface WheelRest {
+  /** The sum of the scrolls shown, as the element moved. */
+  total: [number, number];
+  /** Where the last precise Ctrl wheel was, in the element's box. */
+  pinch: [number, number] | null;
+  held: Part | null;
+  release: Release | null;
+  box: { left: number; top: number; width: number; height: number };
+  timer: number;
+}
+
 const ZOOM_PRECISE = 100;
 const ZOOM_NOTCH = 500;
 

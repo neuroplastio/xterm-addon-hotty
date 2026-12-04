@@ -1,9 +1,10 @@
-// The coast (SPEC §9.11, `data-coast`): after a moving release, what the
+// The coast (SPEC §9.11, `data-release="coast"`): after a moving release, what the
 // host shows carries on along the release's velocity and slows at a fixed
 // rate. Time sets where it is, not frames.
 
-/** What of its speed the coast keeps each ms, by `data-coast`'s value. */
-const RATES: Record<string, number> = { "": 0.998, normal: 0.998, fast: 0.99 };
+/** What of its speed the coast keeps each ms. */
+const RATE = 0.998;
+const FAST_RATE = 0.99;
 
 /** It ends once less than this is left to go, in CSS pixels. */
 const LEFT_PX = 0.5;
@@ -19,12 +20,9 @@ export interface Coast {
   t0: number;
 }
 
-/** The coast a release at `velocity` starts, where `data-coast` asks for one
- * and it is fast enough to move. */
-export function coastFor(value: string | null, from: Vector, velocity: Vector, t0: number): Coast | null {
-  const rate = value === null ? undefined : RATES[value.trim()];
-  if (rate === undefined) return null;
-  const coast = { from, velocity, rate, t0 };
+/** The coast a release at `velocity` starts, if it is fast enough to move. */
+export function coastFor(fast: boolean, from: Vector, velocity: Vector, t0: number): Coast | null {
+  const coast = { from, velocity, rate: fast ? FAST_RATE : RATE, t0 };
   return done(coast, t0) ? null : coast;
 }
 

@@ -5,7 +5,7 @@
 import { at, done, rest, type Coast } from "./coast.ts";
 import type { Ink } from "./ink.ts";
 import type { Live } from "./live.ts";
-import { onGrid, type Settled } from "./release.ts";
+import { onGrid, parseZoom, type Settled } from "./release.ts";
 
 export interface Part {
   el: Element;
@@ -45,7 +45,7 @@ interface Coasting extends Coast {
   based: boolean;
   /** At the rest, or stopped short of it. */
   state: "moving" | "rested" | "cut";
-  /** The count of the `coastend` that told where it stopped, once sent. */
+  /** The count of the `coastcancel` that told where it stopped, once sent. */
   stop: number | null;
   stopped?: [number, number];
 }
@@ -205,8 +205,6 @@ export class Hold {
     if (this.wheeling) clearTimeout(this.wheeling);
     this.wheeling = setTimeout(() => {
       this.wheeling = null;
-      for (const { part: over } of this.bouncing.values()) this.easeBack(over);
-      this.bouncing.clear();
       this.changed();
     }, WHEEL_REST_MS);
     this.show(part.el);
@@ -217,19 +215,24 @@ export class Hold {
    * whole scale of the fingers, within the bounds, to what it writes. A
    * pinch past a bound with `bounce` eases back from where it showed.
    * Null without a notch. */
-  zoom(el: Element, notch: ((scale: number) => number) | null): Part | null {
+  zoom(el: Element, notch: ((scale: number) => number) | null, pointer?: [number, number]): Part | null {
+    const bounce = this.bouncing.get(el);
+    this.bouncing.delete(el);
     const on = this.parts.filter((p) => p.el === el && !p.over);
     const past = on.filter((p) => p.past !== null);
-    if (!on.length || (!notch && !past.length)) return null;
+    const over = bounce !== undefined && (bounce.part.transform?.scale ?? 1) !== 1;
+    if (bounce && !over) this.drop(bounce.part);
+    if (!notch && !past.length && !over) return null;
     const bounds = zoomBounds(el);
-    let fingers = on.reduce((n, p) => n * (p.past ?? p.transform?.scale ?? 1), 1);
+    let fingers = bounce?.raw ?? on.reduce((n, p) => n * (p.past ?? p.transform?.scale ?? 1), 1);
     if (bounds) fingers = Math.min(Math.max(fingers, bounds.min), bounds.max);
     // A pivot is a point as shown already: no other part moves it.
     const last = on.findLast((p) => p.origin);
     const [ox, oy] = last?.origin ?? [0, 0];
     const [tx, ty] = last && !last.wheel ? last.translate : [0, 0];
-    const about: [number, number] = [ox + tx, oy + ty];
-    const shown = compose(on).scale;
+    const about: [number, number] = pointer ?? [ox + tx, oy + ty];
+    const shown = compose(on).scale * (bounce?.part.transform?.scale ?? 1);
+    if (over) this.drop(bounce.part);
     for (const p of past) {
       p.transform = { ...p.transform!, scale: this.bounded(p, p.past!) };
       p.past = null;
@@ -241,7 +244,7 @@ export class Hold {
       settled.about = about;
       settled.transform = { scale: this.bounded(settled, notch(fingers) / scale), rotate: 0 };
     }
-    if (past.length) {
+    if (past.length || over) {
       const over = this.startOver(el);
       over.about = about;
       over.transform = { scale: shown / compose(this.parts.filter((p) => p.el === el && !p.over)).scale, rotate: 0 };
@@ -268,7 +271,7 @@ export class Hold {
   release(part: Part, settled?: Settled, coast: Coast | null = null) {
     if (!this.parts.includes(part)) return;
     part.released = true;
-    // Set before anything is shown: `data-hotty-drag` stays on across the
+    // Set before anything is shown: `data-hotty-moving` stays on across the
     // release.
     if (coast) part.coast = { ...coast, based: false, state: "moving", stop: null };
     if (settled) {
@@ -282,7 +285,7 @@ export class Hold {
   }
 
   /** Stops every coast where it is: each stays until its `mark`ed
-   * `coastend` is answered. */
+   * `coastcancel` is answered. */
   cut(): { el: Element; translation: [number, number]; mark: (count: number) => void }[] {
     return this.parts.flatMap((part) => {
       const c = part.coast;
@@ -396,32 +399,20 @@ export class Hold {
     }
     for (const p of on) if (p.prop) props.set(...p.prop);
     const attrs = new Map<string, string>();
-    if (on.some((p) => p.wheel || pointed(p))) attrs.set("data-hotty-drag", "");
+    if (on.some((p) => (p.wheel && !p.released) || pointed(p))) attrs.set("data-hotty-moving", "");
     if (on.some((p) => p.released)) attrs.set("aria-busy", "true");
     this.live.set(el, props, attrs);
     this.changed();
   }
 }
 
-/** What `data-zoom="--p minimum-scale=m maximum-scale=n bounce"` lets the
- * host's scale be, with `--p` as the element has it now (1 when unset);
- * null without one. */
+/** What `data-zoom` lets the host's scale be, with `--p` as the element has
+ * it now (1 when unset); null without one. */
 function zoomBounds(el: Element): Bounds | null {
-  const [prop, ...words] = el.getAttribute("data-zoom")?.trim().split(/\s+/) ?? [];
-  if (!prop?.startsWith("--")) return null;
-  const bounce = words.at(-1) === "bounce";
-  if (bounce) words.pop();
-  let [min, max] = [0, Infinity];
-  for (const limit of words) {
-    const m = /^(minimum|maximum)-scale=(.+)$/.exec(limit);
-    const n = Number(m?.[2]);
-    if (!m || !(n > 0)) return null;
-    if (m[1] === "minimum") min = n;
-    else max = n;
-  }
-  if (!(max >= min)) return null;
-  const p = Number(el.ownerDocument.defaultView!.getComputedStyle(el).getPropertyValue(prop)) || 1;
-  return { min: min / p, max: max / p, bounce };
+  const zoom = parseZoom(el.getAttribute("data-zoom"));
+  if (!zoom) return null;
+  const p = Number(el.ownerDocument.defaultView!.getComputedStyle(el).getPropertyValue(zoom.prop)) || 1;
+  return { min: zoom.min / p, max: zoom.max / p, bounce: zoom.bounce };
 }
 
 interface Bounds {

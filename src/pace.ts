@@ -20,7 +20,7 @@
 //
 // Times are milliseconds, always passed in: nothing here reads the clock.
 
-import { HEADING } from "./release.ts";
+import { AIM } from "./release.ts";
 import { Float, float, type Body, type Value } from "./msgpack.ts";
 
 /** A frame at 60 Hz: the frame of a pacer told none, and the longest it
@@ -50,7 +50,7 @@ export interface PaceEvent {
 
 /** The kinds a paced surface holds while its window is full. A hover and a
  * move with `out` are never held. */
-const HELD = new Set(["drag", "move", "wheel", "gesture", "hover", "caret", "view", "fit", "input", HEADING]);
+const HELD = new Set(["drag", "move", "wheel", "gesture", "hover", "caret", "view", "fit", "input", AIM]);
 
 /** Whether `e` is of a held kind: on a surface, one of HELD; on the stream,
  * a repeated command. */

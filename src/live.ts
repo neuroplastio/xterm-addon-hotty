@@ -1,5 +1,5 @@
 // What the host shows on an element of a surface (SPEC §9.11): custom
-// properties in its inline style, `aria-busy` and `data-hotty-drag`. The document is the
+// properties in its inline style, `aria-busy` and `data-hotty-moving`. The document is the
 // program's, so whatever reads or changes it runs with these lifted off
 // (`lifted`), and sees only the program's.
 

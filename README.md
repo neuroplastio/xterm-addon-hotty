@@ -303,29 +303,28 @@ runs programs for whoever connects.
   carries `translation` and `origin`. An element with `data-view-margin`
   is in `view` that far beyond the box that clips it, and `view` is sent as
   elements come and go while something moves. While an element is dragged, gestured or coasting, it has
-  `data-hotty-drag`, on which a document turns its transitions off, and the
+  `data-hotty-moving`, on which a document turns its transitions off, and the
   addon sets `--hotty-translate-x` and `-y` on it, and `--hotty-scale` and
   `--hotty-rotate` for a gesture, and keeps them, with `aria-busy`, until
   the program answers the round that carried the end. With `data-ink` it
   draws a provisional stroke over the element. None of it is in the
   program's document. `:active` is the browser's own: it lasts to the
   release, a drag cut short included.
-- **Coast** (`data-coast`, `normal` or `fast`): a moving release carries
+- **Coast** (`data-release="coast"`, `normal` or `fast`): a moving release carries
   on and slows to a rest point the program can work out from `dragend`. A
-  press, a wheel or a key stops it, and `coastend` says where.
+  press, a wheel or a key stops it, and `coastcancel` says where.
 - **The wheel moves it** (`data-wheel="move"` beside `wheel`): scrolling
   moves the element and Ctrl with the wheel, a touchpad's pinch, scales it
-  about the pointer, with `data-hotty-drag` on it; each round's is taken off when it is answered, and
+  about the pointer, with `data-hotty-moving` on it; each round's is taken off when it is answered, and
   `wheel` carries `offset`.
-- **Zoom bounds** (`data-zoom="--p minimum-scale=… maximum-scale=…"`): a pinch, Ctrl and the wheel
+- **Zoom bounds** (`data-zoom="--p minimum-scale=… maximum-scale=… bounce snap(v, …)"`): a pinch, Ctrl and the wheel
   and a scale notch keep `--p` × `--hotty-scale` within them, the point
   under the fingers staying put. With `bounce` as its last word, a pinch or a touchpad's Ctrl wheel
   goes past a bound with resistance, and eases back when let go.
-- **Release policies** (`features` lists `release`): `data-release` of
+- **Release policies** (`features` lists `feedback`): `data-release` of
   `stay`, `return`, `grid(n)`, `dismiss(x|y d)` or
-  `notches(x|y --p: v, …)` (and for a pinch `notches(scale --p: v, …)`,
-  space-separated beside it) settles a release at once, projected 150 ms
-  ahead; `dragend` carries `to`, and `heading` tells it during
+  `snap(x|y --p: v, …)` (and `coast`, `coast(fast)`) settles a release at once, projected 150 ms
+  ahead; `dragend` carries `to`, and `aim` tells it during
   the drag.
 - **Steps on clicks** (hotty 0.11, SPEC §9). A pointer's `click`, `press`,
   `auxclick` and `contextmenu` on an element with `data-steps` carry `x`

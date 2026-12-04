@@ -1,4 +1,4 @@
-// A 0.10 session's touch (SPEC §9, §9.1): a drag per finger, a tap beside
+// An 0.11 session's touch (SPEC §9, §9.1): a drag per finger, a tap beside
 // a drag, gestures on an element with `gesture`, the kind of pointer on
 // events, the terminal's `pointer` event, and the wheel an element takes.
 // Several fingers come from CDP, so Chromium only.
@@ -45,7 +45,7 @@ async function hand(page: Page) {
 }
 
 async function place(page: Page, html: string, rows = "8") {
-  await send(page, { a: "q", n: "0", v: "0.10,0.11" });
+  await send(page, { a: "q", n: "0", v: "0.11,0.12" });
   await send(page, { a: "doc", s: "x", q: "2" }, html);
   await send(page, { a: "place", s: "x", c: "40", r: rows, q: "2" });
   await take(page);
@@ -59,7 +59,7 @@ const FIELD =
   `<style>body{margin:0}#f{position:absolute;inset:0;touch-action:none}#b{position:absolute;right:0;top:0;width:60px;height:40px}</style>` +
   `<div id=f data-on="drag" data-steps="100 100"></div><button id=b>b</button>`;
 
-test.describe("a 0.10 session's touch", () => {
+test.describe("an 0.11 session's touch", () => {
   test.use({ hasTouch: true });
   test.beforeEach(async ({ page, browserName }) => {
     test.skip(browserName !== "chromium", "several fingers come from CDP");
@@ -240,7 +240,7 @@ test.describe("a 0.10 session's touch", () => {
   });
 });
 
-test.describe("a 0.10 session's wheel", () => {
+test.describe("an 0.11 session's wheel", () => {
   test.beforeEach(async ({ page }) => {
     await open(page, "?pty=0");
   });

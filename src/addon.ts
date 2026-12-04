@@ -163,7 +163,7 @@ const GESTURE_MS = 150;
 
 /** The hotty versions the addon speaks (SPEC §4), highest first. The first
  * is VERSION's MAJOR.MINOR (gov P-5 rule 6). */
-export const SPEAKS = ["0.11", "0.10"];
+export const SPEAKS = ["0.12", "0.11"];
 
 /**
  * The version a query is answered in (SPEC §4): the highest the addon
@@ -171,7 +171,7 @@ export const SPEAKS = ["0.11", "0.10"];
  * spelling (`major.minor`, no leading zeros), so an entry is one only
  * exactly: `0.20` is not 0.2. None, as with no `v` at all, is `EVERSION`,
  * its detail the versions the addon speaks (§3.6), lowest first as a query
- * lists them (`0.10,0.11`).
+ * lists them (`0.11,0.12`).
  */
 function answerIn(v: string | undefined): string {
   const listed = (v ?? "").split(",");
@@ -228,7 +228,7 @@ class Failure extends Error {
  * `hover` (§9.4), and draws no backdrop (`backdrop`, §5.2): it ignores `b`,
  * so a program that asks for one gets a surface above the cells, as SPEC
  * §4 says. */
-const FEATURES = ["passthrough", "count", "menu", "hover", "feedback", "release"];
+const FEATURES = ["passthrough", "count", "menu", "hover", "feedback"];
 
 type Reply = { extra?: [string, string][]; body?: Body };
 
@@ -636,11 +636,10 @@ export class HottyAddon implements ITerminalAddon {
       const extra: [string, string][] = e instanceof DeltaError && e.i !== undefined ? [["i", String(e.i)]] : [];
       if (quiet < 2) this.reply("err", cmd, { extra, body: { code, detail } });
     };
-    // In a 0.11 session a command's `ack` answers its surface's rounds, or
-    // the stream's without `s` (SPEC §9.10), whether the command succeeds or
-    // fails; one that is not a whole number is EINVAL, and the command is
-    // not applied. A 0.10 session knows no `ack`, and ignores it.
-    const given = action !== "q" && this.paces() ? cmd.control.get("ack") : undefined;
+    // A command's `ack` answers its surface's rounds, or the stream's without
+    // `s` (SPEC §9.10), whether the command succeeds or fails; one that is not
+    // a whole number is EINVAL, and the command is not applied.
+    const given = action !== "q" ? cmd.control.get("ack") : undefined;
     const ack = given === undefined ? null : readAck(given);
     if (given !== undefined && ack === null) {
       fail(new Failure("EINVAL", "ack is a whole number from 0 to 2^53 - 1"));
@@ -669,11 +668,6 @@ export class HottyAddon implements ITerminalAddon {
       answer();
       fail(e);
     }
-  }
-
-  /** Whether the session paces (SPEC §9.10): one of 0.11. */
-  private paces(): boolean {
-    return this.version !== "0.10";
   }
 
   private reply(kind: "ok" | "err", cmd: Command, r: Reply) {
@@ -745,7 +739,7 @@ export class HottyAddon implements ITerminalAddon {
    * goes now. */
   private setPaced(s: string, on: boolean) {
     const now = performance.now();
-    this.pacer.setPaced(now, s, on && this.paces());
+    this.pacer.setPaced(now, s, on);
     if (!this.pacer.paced(s)) this.surfaces.get(s)?.dropFeedback();
     this.writeEvents(this.pacer.pace(now, []));
   }
@@ -938,14 +932,12 @@ export class HottyAddon implements ITerminalAddon {
         const was = this.taken[screen];
         if (take.size !== was.size || [...take].some((n) => !was.has(n))) this.releaseStream();
         this.taken[screen] = take;
-        this.editPace[screen] = this.paces() && c.get("pace") === "1";
+        this.editPace[screen] = c.get("pace") === "1";
         this.paceStream();
         return;
       }
       case "ready":
         // An answer, which changes nothing (SPEC §9.10): its `ack` answers.
-        // 0.10 has no such action.
-        if (!this.paces()) throw new Failure("EINVAL", "unknown action a=ready");
         if (c.get("s") !== undefined) this.existing(c);
         return;
       case "touch":
@@ -1030,7 +1022,7 @@ export class HottyAddon implements ITerminalAddon {
     if (hover !== undefined) s.setHover(hover);
     // `pace` (SPEC §9.10), in a 0.11 session.
     const pace = flag("pace");
-    if (pace !== undefined && this.paces()) this.setPaced(s.name, pace);
+    if (pace !== undefined) this.setPaced(s.name, pace);
     // Fit counts from the placement's own rows. The placement keeps its
     // size: re-placing is the program's to do.
     s.setFit(s.fits ? rows : null);
@@ -1194,7 +1186,7 @@ export class HottyAddon implements ITerminalAddon {
     return {
       layer: this.ensureLayer(),
       store: this.store,
-      speaks011: () => this.paces(),
+      speaks012: () => this.version === "0.12",
       pointerKind: (kind) => this.pointerKind(kind),
       event: (surface, kind, target, detail, mark, follows) => {
         const finger = detail?.finger;
@@ -2308,11 +2300,8 @@ export class HottyAddon implements ITerminalAddon {
     this.heard = caps;
     this.lastPointer = "";
     this.version = String(caps.v);
-    // A 0.10 session paces nothing (SPEC §9.10): what was held goes now.
-    if (!this.paces()) {
-      for (const s of [...this.surfaces.keys(), ""]) this.setPaced(s, false);
-      this.editPace.normal = this.editPace.alternate = false;
-    }
+    // An 0.11 session shows none of §9.11.
+    if (this.version !== "0.12") for (const surface of this.surfaces.values()) surface.dropFeedback();
     this.told = { cellW, cellH, font: this.font() };
     return caps;
   }

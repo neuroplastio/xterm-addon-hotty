@@ -72,7 +72,7 @@ test("a touch drag follows the finger, and a flick dismisses", async ({ page }) 
   await f.move(t.x + 10, t.y);
   const during = await look(page, "t");
   expect(during.props["--hotty-translate-x"]).toBeCloseTo(60, 0);
-  expect(during.attrs["data-hotty-drag"]).toBe("");
+  expect(during.attrs["data-hotty-moving"]).toBe("");
   // Nothing of it is in the program's document.
   const attrs = await page.evaluate(() => (window.hotty as unknown as { addon: { inspect(s: string, id: string): { attrs: Record<string, string> } } }).addon.inspect("x", "t").attrs);
   expect(attrs.style).toBeUndefined();
@@ -82,7 +82,7 @@ test("a touch drag follows the finger, and a flick dismisses", async ({ page }) 
   await f.move(t.x + 90, t.y);
   await f.up();
   const after = await look(page, "t");
-  expect(after.attrs).toEqual({ "aria-busy": "true", "data-hotty-drag": null });
+  expect(after.attrs).toEqual({ "aria-busy": "true", "data-hotty-moving": null });
   const end = (await events(page)).find(([e]) => e === "dragend")![2] as { to: string; translation: Float[]; velocity: Float[] };
   expect(end.to).toBe("right");
   expect(end.translation[0]!.value).toBeCloseTo(140, 0);
@@ -179,7 +179,7 @@ test("a gesture composes with the drag it takes over, and holds both until its e
   for (let i = 1; i <= 3; i++) await touch("touchMove", [[80, 70 - 10 * i]]);
   await touch("touchStart", [[80, 40], [120, 40]]);
   await touch("touchMove", [[60, 40], [140, 40]]);
-  expect((await look(page, "c")).attrs["data-hotty-drag"]).toBe("");
+  expect((await look(page, "c")).attrs["data-hotty-moving"]).toBe("");
   const got = (await look(page, "c")).props;
   expect(got["--hotty-scale"]).toBeCloseTo(2, 1);
   expect(got["--hotty-origin-x"]).toBeCloseTo(100, 0);
@@ -191,7 +191,7 @@ test("a gesture composes with the drag it takes over, and holds both until its e
   expect((await look(page, "c")).props["--hotty-translate-y"]).toBeNull();
 });
 
-const COAST = `<style>body{margin:0}#d{width:40px;height:40px;background:#a40;touch-action:none;translate:calc(var(--hotty-translate-x,0)*1px) 0}</style><div id=d data-on="drag click" data-coast=normal></div>`;
+const COAST = `<style>body{margin:0}#d{width:40px;height:40px;background:#a40;touch-action:none;translate:calc(var(--hotty-translate-x,0)*1px) 0}</style><div id=d data-on="drag click" data-release=coast></div>`;
 
 /** A flick of `#d` to the right, by the mouse. */
 async function flick(page: Page) {
@@ -212,9 +212,9 @@ const x = async (page: Page) => (await look(page, "d")).props["--hotty-translate
 
 test("a coast carries a flick to the point the program can tell from dragend, and holds it for the answer", async ({ page }) => {
   const { rest } = await flick(page);
-  expect((await look(page, "d")).attrs["data-hotty-drag"]).toBe("");
+  expect((await look(page, "d")).attrs["data-hotty-moving"]).toBe("");
   await expect.poll(() => x(page), { timeout: 8000 }).toBeCloseTo(rest, 0);
-  expect((await events(page)).filter(([e]) => e === "coastend")).toEqual([]);
+  expect((await events(page)).filter(([e]) => e === "coastcancel")).toEqual([]);
   await send(page, { a: "ready", s: "x", ack: "1000", q: "2" });
   expect(await x(page)).toBeNull();
 });
@@ -239,7 +239,7 @@ test("a press stops a coast, says where, and makes no click", async ({ page }) =
   expect(await x(page)).toBeCloseTo(stopped!, 0);
   await send(page, { a: "ready", s: "x", ack: "1000", q: "2" });
   const got = await events(page);
-  const end = got.find(([e]) => e === "coastend")!;
+  const end = got.find(([e]) => e === "coastcancel")!;
   expect(end[1]).toBe("d");
   expect((end[2] as { translation: Float[] }).translation[0]!.value).toBeCloseTo(stopped!, 0);
   expect(got.map(([e]) => e)).not.toContain("click");
@@ -267,7 +267,7 @@ test("data-wheel=move: the wheel moves and Ctrl scales about the pointer, until 
   await wheel(0, 30);
   let got = (await look(page, "b")).props;
   expect([got["--hotty-translate-x"], got["--hotty-translate-y"]]).toEqual([0, -30]);
-  expect((await look(page, "b")).attrs).toEqual({ "aria-busy": null, "data-hotty-drag": "" });
+  expect((await look(page, "b")).attrs).toEqual({ "aria-busy": null, "data-hotty-moving": "" });
   await page.waitForTimeout(300);
   await wheel(0, -100 * Math.log(2), true);
   got = (await look(page, "b")).props;
@@ -315,7 +315,7 @@ for (const [what, ops] of EDITS) {
     await delta(page, { s: "x" }, ...(ops as Parameters<typeof delta>[2][]));
     const shown = async () => {
       const got = await look(page, "pad");
-      return [Math.round(got.props["--hotty-translate-x"] ?? NaN), got.attrs["data-hotty-drag"], got.attrs["aria-busy"]];
+      return [Math.round(got.props["--hotty-translate-x"] ?? NaN), got.attrs["data-hotty-moving"], got.attrs["aria-busy"]];
     };
     expect(await shown()).toEqual([30, "", null]);
     await f.move(at.x + 50, at.y);
@@ -363,7 +363,7 @@ test("a touch drag goes on, and ends, though a delta takes away the node under t
 test("notches(scale) settles a pinch on the notch nearest the program's scale times what is shown, about the fingers' centre", async ({ page }) => {
   touches();
   await open(page);
-  await send(page, { a: "doc", s: "x", q: "2" }, `<style>body{margin:0}#c{width:200px;height:100px;touch-action:none}</style><div id=c data-on=gesture style="--z: 1" data-release="stay notches(scale --z: 0.25, 0.5, 1, 2, 4)"></div>`);
+  await send(page, { a: "doc", s: "x", q: "2" }, `<style>body{margin:0}#c{width:200px;height:100px;touch-action:none}</style><div id=c data-on=gesture style="--z: 1" data-zoom="--z snap(0.25, 0.5, 1, 2, 4)"></div>`);
   await send(page, { a: "place", s: "x", c: "34", r: "8", q: "2", pace: "1" });
   const c = (await surface(page, "x").locator("#c").boundingBox())!;
   const cdp = await page.context().newCDPSession(page);
@@ -384,8 +384,8 @@ test("notches(scale) settles a pinch on the notch nearest the program's scale ti
 });
 
 // data-zoom from 0.5 to 2, with the program at --z: 1.
-const BOUNDED = (attrs: string) =>
-  `<style>body{margin:0}#c{width:200px;height:100px;touch-action:none}</style><div id=c data-on="gesture wheel" data-wheel=move style="--z: 1" data-zoom="--z minimum-scale=0.5 maximum-scale=2" ${attrs}></div>`;
+const BOUNDED = (zoom: string) =>
+  `<style>body{margin:0}#c{width:200px;height:100px;touch-action:none}</style><div id=c data-on="gesture wheel" data-wheel=move style="--z: 1" data-zoom="--z minimum-scale=0.5 maximum-scale=2 ${zoom}"></div>`;
 
 /** Where the host shows what the document lays out at (x, y) of #c. */
 async function shownAt(page: Page, x: number, y: number) {
@@ -422,7 +422,7 @@ test("data-zoom: Ctrl and the wheel past the floor move nothing", async ({ page 
 for (const [name, attrs, spreads, scale] of [
   ["a pinch past the floor", "", [40, 25, 10, 4], 0.5],
   ["a pinch past the ceiling", "", [10, 20, 40, 60], 2],
-  ["notches at the floor", 'data-release="notches(scale --z: 0.25, 0.5, 1)"', [40, 20, 8, 4], 0.5],
+  ["notches at the floor", "snap(0.25, 0.5, 1)", [40, 20, 8, 4], 0.5],
 ] as const) {
   test(`data-zoom: ${name} keeps the point under the fingers, at the release too`, async ({ page }) => {
     touches();
@@ -439,7 +439,7 @@ for (const [name, attrs, spreads, scale] of [
 test("a notch settles about the fingers' centre though the pinch grew from a drag: what is under them stays", async ({ page }) => {
   touches();
   await open(page);
-  await send(page, { a: "doc", s: "x", q: "2" }, `<style>body{margin:0}#c{width:250px;height:100px;touch-action:none}</style><div id=c data-on="drag gesture" style="--z: 1" data-release="stay notches(scale --z: 1, 2, 4)"></div>`);
+  await send(page, { a: "doc", s: "x", q: "2" }, `<style>body{margin:0}#c{width:250px;height:100px;touch-action:none}</style><div id=c data-on="drag gesture" style="--z: 1" data-zoom="--z snap(1, 2, 4)"></div>`);
   await send(page, { a: "place", s: "x", c: "34", r: "8", q: "2", pace: "1" });
   const c = (await surface(page, "x").locator("#c").boundingBox())!;
   const cdp = await page.context().newCDPSession(page);
@@ -463,13 +463,12 @@ test("a notch settles about the fingers' centre though the pinch grew from a dra
 for (const [name, attrs, spreads, past, bound] of [
   ["past the floor", "", [40, 25, 10, 5], 0.5 * (0.125 / 0.5) ** 0.3, 0.5],
   ["past the ceiling", "", [10, 20, 30, 40], 2 * (4 / 2) ** 0.3, 2],
-  ["past the floor, with notches", 'data-release="notches(scale --z: 0.25, 0.5, 1)"', [40, 20, 8, 5], 0.5 * (0.125 / 0.5) ** 0.3, 0.5],
+  ["past the floor, with notches", "snap(0.25, 0.5, 1)", [40, 20, 8, 5], 0.5 * (0.125 / 0.5) ** 0.3, 0.5],
 ] as const) {
   test(`bounce: a pinch ${name} resists, and eases back about the fingers, answered or not`, async ({ page }) => {
     touches();
     const { touch } = await bounded(page, attrs);
-    await page.evaluate(() => {});
-    await surface(page, "x").locator("#c").evaluate((el) => el.setAttribute("data-zoom", "--z minimum-scale=0.5 maximum-scale=2 bounce"));
+    await surface(page, "x").locator("#c").evaluate((el) => el.setAttribute("data-zoom", el.getAttribute("data-zoom") + " bounce"));
     await touch("touchStart", spreads[0]);
     for (const spread of spreads.slice(1)) await touch("touchMove", spread);
     const [x, y, s] = await shownAt(page, 60, 30);
@@ -491,4 +490,14 @@ test("bounce: a touchpad's Ctrl wheel past the floor resists, and eases back onc
   expect(s).toBeLessThan(0.45);
   await page.waitForTimeout(600);
   expect(await shownAt(page, 60, 30)).toEqual([60, 30, 0.5]);
+});
+
+test("a precise Ctrl wheel's rest settles on a zoom snap about the pointer, and wheelend says which", async ({ page }) => {
+  touches();
+  const { wheel } = await bounded(page, "snap(0.5, 1, 2)");
+  for (let i = 0; i < 8; i++) await wheel(30);
+  await page.waitForTimeout(600);
+  expect(await shownAt(page, 60, 30)).toEqual([60, 30, 0.5]);
+  const end = (await events(page)).find(([e]) => e === "wheelend")!;
+  expect((end[2] as { to?: string }).to).toBe("0.5");
 });

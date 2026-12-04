@@ -3,7 +3,7 @@
 
 /** The event, and the `data-on` word, that says during a drag where its
  * release would settle. */
-export const HEADING = "heading";
+export const AIM = "aim";
 
 /** How long a release's speed is carried on for: projected travel is
  * `translation` + `velocity` × this. */
@@ -13,10 +13,11 @@ export type Axis = "x" | "y";
 
 export type Release =
   | { kind: "stay" }
+  | { kind: "coast"; fast: boolean }
   | { kind: "return" }
   | { kind: "grid"; n: number }
   | { kind: "dismiss"; axis: Axis; d: Length }
-  | { kind: "notches"; axis: Axis; prop: string; values: Notch[] };
+  | { kind: "snap"; axis: Axis; prop: string; values: Notch[] };
 
 /** CSS pixels, or a percentage of the element's border box. */
 export interface Length {
@@ -32,7 +33,7 @@ export interface Notch {
 
 /** What the policy needs to know of the element, all in the surface's CSS
  * pixels: its border box where the drag began, the surface's size, and, for
- * `notches`, the property's value now. */
+ * `snap`, the property's value now. */
 export interface Geometry {
   box: { left: number; top: number; width: number; height: number };
   surface: { width: number; height: number };
@@ -42,7 +43,7 @@ export interface Geometry {
 
 export interface Settled {
   translate: [number, number];
-  /** The property `notches` writes. */
+  /** The property `snap` writes. */
   prop?: [string, string];
   /** `dragend`'s `to`. */
   to?: string;
@@ -56,10 +57,41 @@ function number(s: string): number | null {
   return NUMBER.test(t) ? Number(t) : null;
 }
 
-/** `notches(scale --p: …)`: where a gesture's end settles its scale. */
+/** What `data-zoom="--p minimum-scale=m maximum-scale=n bounce snap(v, …)"`
+ * says of an element's zoom: `--p` holds the scale the program shows. */
 export interface Zoom {
   prop: string;
-  values: Notch[];
+  min: number;
+  max: number;
+  bounce: boolean;
+  /** Where a pinch settles; empty for nowhere. */
+  snaps: Notch[];
+}
+
+/** Null where `data-zoom` is absent or holds anything else. Its parts go
+ * separated by spaces or commas. */
+export function parseZoom(text: string | null): Zoom | null {
+  if (text === null) return null;
+  let snaps: Notch[] = [];
+  const rest = text.replace(/(?<![^\s,])snap\s*\(([^()]*)\)/, (_, list: string) => {
+    snaps = notchList(list)?.filter((v) => v.n > 0) ?? [];
+    return " ";
+  });
+  const [prop, ...words] = rest.split(/[\s,]+/).filter(Boolean);
+  if (!prop?.startsWith("--")) return null;
+  const zoom: Zoom = { prop, min: 0, max: Infinity, bounce: false, snaps };
+  for (const word of words) {
+    if (word === "bounce") {
+      zoom.bounce = true;
+      continue;
+    }
+    const m = /^(minimum|maximum)-scale=(.+)$/.exec(word);
+    const n = Number(m?.[2]);
+    if (!m || !(n > 0)) return null;
+    if (m[1] === "minimum") zoom.min = n;
+    else zoom.max = n;
+  }
+  return zoom.max >= zoom.min ? zoom : null;
 }
 
 const POLICY = /[a-z]+(?:\s*\([^()]*\))?/g;
@@ -70,22 +102,12 @@ function policies(text: string | null): string[] {
   return (text ?? "").replace(POLICY, "").trim() ? [] : (text?.match(POLICY) ?? []);
 }
 
-/** A drag's policy of a `data-release`; null where it has none, which is
- * `stay`. */
+/** The policy of a `data-release`; null where it has none, which is
+ * `stay`. The first one stands. */
 export function parseRelease(text: string | null): Release | null {
   for (const one of policies(text)) {
     const release = parseOne(one);
     if (release) return release;
-  }
-  return null;
-}
-
-/** A gesture's, if it has one. */
-export function parseZoom(text: string | null): Zoom | null {
-  for (const one of policies(text)) {
-    const m = /^notches\s*\(\s*scale\s+(--[^\s:,]+)\s*:(.*)\)$/.exec(one);
-    const values = m && notchList(m[2]!);
-    if (values?.every((v) => v.n > 0)) return { prop: m![1]!, values };
   }
   return null;
 }
@@ -98,13 +120,13 @@ function notchList(text: string): Notch[] | null {
   return values.every((v) => v !== null) ? values : null;
 }
 
-/** The notch a scale of `scale` settles on, nearest by ratio, for an element
+/** The snap a scale of `scale` settles on, nearest by ratio, for an element
  * whose property is `value` now (1 when unset). */
 export function settleZoom(zoom: Zoom, value: string, scale: number): { scale: number; to: string } {
   const p = number(value) || 1;
   const at = Math.log(p * scale);
-  let best = zoom.values[0]!;
-  for (const v of zoom.values) if (Math.abs(Math.log(v.n) - at) < Math.abs(Math.log(best.n) - at)) best = v;
+  let best = zoom.snaps[0]!;
+  for (const v of zoom.snaps) if (Math.abs(Math.log(v.n) - at) < Math.abs(Math.log(best.n) - at)) best = v;
   return { scale: best.n / p, to: best.text };
 }
 
@@ -112,6 +134,7 @@ function parseOne(text: string): Release | null {
   const m = /^\s*([a-z]+)\s*(?:\(([^()]*)\))?\s*$/.exec(text ?? "");
   if (!m) return null;
   const [, name, args] = m;
+  if (name === "coast") return args === undefined || args.trim() === "fast" ? { kind: "coast", fast: args !== undefined } : null;
   if (args === undefined) return name === "stay" || name === "return" ? { kind: name } : null;
   switch (name) {
     case "grid": {
@@ -124,11 +147,11 @@ function parseOne(text: string): Release | null {
       const n = d === undefined ? null : number(percent ? d.slice(0, -1) : d);
       return (axis === "x" || axis === "y") && n !== null && n >= 0 && more === undefined ? { kind: "dismiss", axis, d: { n, percent } } : null;
     }
-    case "notches": {
+    case "snap": {
       const head = /^\s*([xy])\s+(--[^\s:,]+)\s*:(.*)$/.exec(args);
       if (!head) return null;
       const values = notchList(head[3]!);
-      return values ? { kind: "notches", axis: head[1] as Axis, prop: head[2]!, values } : null;
+      return values ? { kind: "snap", axis: head[1] as Axis, prop: head[2]!, values } : null;
     }
     default:
       return null;
@@ -147,6 +170,7 @@ export function settle(r: Release, translation: [number, number], velocity: [num
   const [tx, ty] = translation;
   switch (r.kind) {
     case "stay":
+    case "coast":
       return { translate: [tx, ty] };
     case "return":
       return { translate: [0, 0] };
@@ -156,14 +180,14 @@ export function settle(r: Release, translation: [number, number], velocity: [num
       const i = r.axis === "x" ? 0 : 1;
       const travel = translation[i]! + velocity[i]! * PROJECT_MS;
       const side = r.axis === "x" ? g.box.width : g.box.height;
-      if (Math.abs(travel) <= px(r.d, side)) return { translate: [0, 0], to: "start" };
+      if (Math.abs(travel) <= px(r.d, side)) return { translate: [0, 0], to: "back" };
       const { box, surface } = g;
       if (r.axis === "x") {
         return travel > 0 ? { translate: [surface.width - box.left, 0], to: "right" } : { translate: [-(box.left + box.width), 0], to: "left" };
       }
       return travel > 0 ? { translate: [0, surface.height - box.top], to: "down" } : { translate: [0, -(box.top + box.height)], to: "up" };
     }
-    case "notches": {
+    case "snap": {
       const i = r.axis === "x" ? 0 : 1;
       const at = (number(g.value) ?? 0) + translation[i]! + velocity[i]! * PROJECT_MS;
       let best = r.values[0]!;
