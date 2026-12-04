@@ -319,12 +319,13 @@ runs programs for whoever connects.
   `wheel` carries `offset`.
 - **Zoom bounds** (`data-zoom="--p minimum-scale=… maximum-scale=…"`): a pinch, Ctrl and the wheel
   and a scale notch keep `--p` × `--hotty-scale` within them, the point
-  under the fingers staying put.
+  under the fingers staying put. With `bounce` as its last word, a pinch or a touchpad's Ctrl wheel
+  goes past a bound with resistance, and eases back when let go.
 - **Release policies** (`features` lists `release`): `data-release` of
   `stay`, `return`, `grid(n)`, `dismiss(x|y d)` or
   `notches(x|y --p: v, …)` (and for a pinch `notches(scale --p: v, …)`,
   space-separated beside it) settles a release at once, projected 150 ms
-  ahead; `dragend` carries `to`, and `scrollsnapchanging` tells it during
+  ahead; `dragend` carries `to`, and `heading` tells it during
   the drag.
 - **Steps on clicks** (hotty 0.11, SPEC §9). A pointer's `click`, `press`,
   `auxclick` and `contextmenu` on an element with `data-steps` carry `x`

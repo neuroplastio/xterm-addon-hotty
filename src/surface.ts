@@ -2775,15 +2775,12 @@ export class Surface {
     const pair = (v: [number, number]) => v.map((n) => float(Math.round(n * 100) / 100));
     const zoom = g.part && !cut ? parseZoom(g.el.getAttribute("data-release")) : null;
     let to: string | undefined;
-    let settled: Part | null = null;
-    if (zoom) {
-      const value = this.doc.defaultView!.getComputedStyle(g.el).getPropertyValue(zoom.prop);
-      settled = this.hold.zoom(g.el, (scale) => {
-        const notch = settleZoom(zoom, value, scale);
-        to = notch.to;
-        return notch.scale;
-      });
-    }
+    const value = zoom && this.doc.defaultView!.getComputedStyle(g.el).getPropertyValue(zoom.prop);
+    const settled = !g.part || cut ? null : this.hold.zoom(g.el, zoom && ((scale) => {
+      const notch = settleZoom(zoom, value!, scale);
+      to = notch.to;
+      return notch.scale;
+    }));
     const held = [...(g.part ? [g.part] : []), ...(settled ? [settled] : [])];
     this.emit("gestureend", g.id, { ...(g.now as Body), translation: pair(g.travel), origin: pair(g.origin), to }, this.markGesture(held));
     const parts = [...this.takenOver.splice(0), ...held];
@@ -3736,7 +3733,7 @@ export class Surface {
     if (!this.host.paced(this.name)) return;
     const part = (w.part ??= this.hold.start(w.el, "wheel"));
     if (!e.ctrlKey) return this.hold.scrolled(part, dx, dy);
-    this.hold.zoomed(part, Math.exp(-dy / (precise ? ZOOM_PRECISE : ZOOM_NOTCH)), [e.clientX - w.box!.left, e.clientY - w.box!.top]);
+    this.hold.zoomed(part, Math.exp(-dy / (precise ? ZOOM_PRECISE : ZOOM_NOTCH)), [e.clientX - w.box!.left, e.clientY - w.box!.top], precise);
   }
 
   private sendWheel() {

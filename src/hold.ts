@@ -26,6 +26,12 @@ export interface Part {
   end: number | null;
   ink: Ink | null;
   coast: Coasting | null;
+  /** A pinch past a bound with `bounce`: the fingers' own scale, where
+   * the shown one resists. */
+  past: number | null;
+  /** What shows an overshoot over the other parts, which stop at the
+   * bound: it is no event's, and outlasts the answers. */
+  over: boolean;
   /** The wheel's, held until its round is answered. */
   wheel: boolean;
   /** The drag's events not yet answered: each one's count, and the ink's
@@ -50,8 +56,16 @@ export interface Clock {
   frame(f: () => void): void;
 }
 
+/** A Ctrl wheel holding an element with `bounce`. */
+interface Bounce {
+  /** The scale its wheel asks for, times what was shown as it began. */
+  raw: number;
+  part: Part;
+}
+
 export class Hold {
   private framed = false;
+  private readonly bouncing = new Map<Element, Bounce>();
   private wheeling: ReturnType<typeof setTimeout> | null = null;
   private parts: Part[] = [];
   private readonly live: Live;
@@ -92,6 +106,8 @@ export class Hold {
       transform: kind === "gesture" ? { scale: 1, rotate: 0 } : null,
       origin: null,
       about: null,
+      past: null,
+      over: false,
       grid, prop: null, released: false, end: null, ink, coast: null, wheel: kind === "wheel", rounds: [],
     };
     this.parts.push(part);
@@ -104,7 +120,11 @@ export class Hold {
   }
 
   transform(part: Part, scale: number, rotate: number, x: number, y: number) {
-    part.transform = { scale: this.bounded(part, scale), rotate };
+    const bounds = zoomBounds(part.el);
+    const others = this.others(part);
+    const hard = this.bounded(part, scale);
+    part.past = bounds?.bounce && hard !== scale ? scale : null;
+    part.transform = { scale: part.past === null ? hard : resist(others * scale, bounds!) / others, rotate };
     part.translate = [x, y];
     this.show(part.el);
   }
@@ -116,8 +136,11 @@ export class Hold {
     this.wheeled(part);
   }
 
-  /** Ctrl and the wheel scaled it by `k` about `q`. */
-  zoomed(part: Part, k: number, q: [number, number]) {
+  /** Ctrl and the wheel scaled it by `k` about `q`; a `precise` one, a
+   * touchpad's, may go past a bound with `bounce`. */
+  zoomed(part: Part, k: number, q: [number, number], precise: boolean) {
+    const bounds = zoomBounds(part.el);
+    if (precise && bounds?.bounce) this.overshoot(part.el, k, q, bounds);
     const scale = part.transform?.scale ?? 1;
     k = this.bounded(part, scale * k) / scale;
     const o = part.origin ?? [0, 0];
@@ -129,41 +152,103 @@ export class Hold {
     this.wheeled(part);
   }
 
+  private overshoot(el: Element, k: number, q: [number, number], bounds: Bounds) {
+    let b = this.bouncing.get(el);
+    if (!b) {
+      b = { raw: compose(this.parts.filter((p) => p.el === el)).scale, part: this.startOver(el) };
+      this.bouncing.set(el, b);
+    }
+    b.raw *= k;
+    const hard = Math.min(Math.max(b.raw, bounds.min), bounds.max);
+    b.part.about = q;
+    b.part.transform = { scale: resist(b.raw, bounds) / hard, rotate: 0 };
+  }
+
+  private startOver(el: Element): Part {
+    const part = this.start(el, "wheel");
+    part.over = true;
+    return part;
+  }
+
+  /** The product of the scales of the element's other parts, overshoots
+   * aside. */
+  private others(part: Part): number {
+    return this.parts.reduce((n, p) => (p !== part && !p.over && p.el === part.el ? n * (p.transform?.scale ?? 1) : n), 1);
+  }
+
+  /** Eases an overshoot away, about its centre, and drops it. */
+  private easeBack(part: Part) {
+    const from = part.transform!.scale;
+    const start = this.clock.now();
+    const step = () => {
+      if (!this.parts.includes(part)) return;
+      const t = Math.min((this.clock.now() - start) / BOUNCE_MS, 1);
+      part.transform = { scale: from ** ((1 - t) ** 3), rotate: 0 };
+      this.show(part.el);
+      if (t < 1) this.clock.frame(step);
+      else this.drop(part);
+    };
+    this.clock.frame(step);
+  }
+
   /** `scale`, `part`'s own, as far as its element's `data-zoom` lets the
    * whole go: the program's property times the scale the host shows stays
    * within it. */
   private bounded(part: Part, scale: number): number {
     const bounds = zoomBounds(part.el);
     if (!bounds) return scale;
-    const others = this.parts.reduce((n, p) => (p !== part && p.el === part.el ? n * (p.transform?.scale ?? 1) : n), 1);
-    return Math.min(Math.max(others * scale, bounds[0]), bounds[1]) / others;
+    const others = this.others(part);
+    return Math.min(Math.max(others * scale, bounds.min), bounds.max) / others;
   }
 
   private wheeled(part: Part) {
     if (this.wheeling) clearTimeout(this.wheeling);
     this.wheeling = setTimeout(() => {
       this.wheeling = null;
+      for (const { part: over } of this.bouncing.values()) this.easeBack(over);
+      this.bouncing.clear();
       this.changed();
     }, WHEEL_REST_MS);
     this.show(part.el);
   }
 
-  /** Where a gesture's end settles the scale of `el`: `settle` takes the
-   * whole scale shown to what it writes, about where its fingers' centre
-   * ended, so what is under them stays. */
-  zoom(el: Element, settle: (scale: number) => number): Part | null {
-    const on = this.parts.filter((p) => p.el === el);
-    if (!on.length) return null;
-    const { scale } = compose(on);
+  /** Where a gesture's end settles the scale of `el`, about where its
+   * fingers' centre ended, so what is under them stays. `notch` takes the
+   * whole scale of the fingers, within the bounds, to what it writes. A
+   * pinch past a bound with `bounce` eases back from where it showed.
+   * Null without a notch. */
+  zoom(el: Element, notch: ((scale: number) => number) | null): Part | null {
+    const on = this.parts.filter((p) => p.el === el && !p.over);
+    const past = on.filter((p) => p.past !== null);
+    if (!on.length || (!notch && !past.length)) return null;
+    const bounds = zoomBounds(el);
+    let fingers = on.reduce((n, p) => n * (p.past ?? p.transform?.scale ?? 1), 1);
+    if (bounds) fingers = Math.min(Math.max(fingers, bounds.min), bounds.max);
     // A pivot is a point as shown already: no other part moves it.
     const last = on.findLast((p) => p.origin);
     const [ox, oy] = last?.origin ?? [0, 0];
     const [tx, ty] = last && !last.wheel ? last.translate : [0, 0];
     const about: [number, number] = [ox + tx, oy + ty];
-    const part = this.start(el, "gesture");
-    part.about = about;
-    part.transform = { scale: this.bounded(part, settle(scale) / scale), rotate: 0 };
-    return part;
+    const shown = compose(on).scale;
+    for (const p of past) {
+      p.transform = { ...p.transform!, scale: this.bounded(p, p.past!) };
+      p.past = null;
+    }
+    let settled: Part | null = null;
+    if (notch) {
+      const { scale } = compose(on);
+      settled = this.start(el, "gesture");
+      settled.about = about;
+      settled.transform = { scale: this.bounded(settled, notch(fingers) / scale), rotate: 0 };
+    }
+    if (past.length) {
+      const over = this.startOver(el);
+      over.about = about;
+      over.transform = { scale: shown / compose(this.parts.filter((p) => p.el === el && !p.over)).scale, rotate: 0 };
+      this.easeBack(over);
+    }
+    this.show(el);
+    return settled;
   }
 
   /** What an event of `part` made now tells the pacer to call with its
@@ -269,6 +354,7 @@ export class Hold {
   }
 
   clear() {
+    this.bouncing.clear();
     for (const part of this.parts) part.ink?.remove();
     this.parts = [];
     this.live.clear();
@@ -317,14 +403,16 @@ export class Hold {
   }
 }
 
-/** What `data-zoom="--p minimum-scale=m maximum-scale=n"` lets the host's
- * scale be, with `--p` as the element has it now (1 when unset); null
- * without one. */
-function zoomBounds(el: Element): [number, number] | null {
-  const [prop, ...limits] = el.getAttribute("data-zoom")?.trim().split(/\s+/) ?? [];
+/** What `data-zoom="--p minimum-scale=m maximum-scale=n bounce"` lets the
+ * host's scale be, with `--p` as the element has it now (1 when unset);
+ * null without one. */
+function zoomBounds(el: Element): Bounds | null {
+  const [prop, ...words] = el.getAttribute("data-zoom")?.trim().split(/\s+/) ?? [];
   if (!prop?.startsWith("--")) return null;
+  const bounce = words.at(-1) === "bounce";
+  if (bounce) words.pop();
   let [min, max] = [0, Infinity];
-  for (const limit of limits) {
+  for (const limit of words) {
     const m = /^(minimum|maximum)-scale=(.+)$/.exec(limit);
     const n = Number(m?.[2]);
     if (!m || !(n > 0)) return null;
@@ -333,8 +421,24 @@ function zoomBounds(el: Element): [number, number] | null {
   }
   if (!(max >= min)) return null;
   const p = Number(el.ownerDocument.defaultView!.getComputedStyle(el).getPropertyValue(prop)) || 1;
-  return [min / p, max / p];
+  return { min: min / p, max: max / p, bounce };
 }
+
+interface Bounds {
+  min: number;
+  max: number;
+  bounce: boolean;
+}
+
+/** A scale past a bound, shown with resistance. */
+function resist(scale: number, { min, max }: Bounds): number {
+  if (scale < min) return min * (scale / min) ** RESISTANCE;
+  return scale > max ? max * (scale / max) ** RESISTANCE : scale;
+}
+
+const RESISTANCE = 0.3;
+/** The ease back to a bound. */
+const BOUNCE_MS = 250;
 
 /** A drag, a gesture or a coast under way. */
 function pointed(p: Part): boolean {

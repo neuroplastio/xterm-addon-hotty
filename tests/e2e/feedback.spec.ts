@@ -459,3 +459,36 @@ test("a notch settles about the fingers' centre though the pinch grew from a dra
   expect(q["--hotty-scale"]).toBe(2);
   expect(q["--hotty-origin-x"]! + 2 * (under - q["--hotty-origin-x"]!) + q["--hotty-translate-x"]!).toBeCloseTo(160, 0);
 });
+
+for (const [name, attrs, spreads, past, bound] of [
+  ["past the floor", "", [40, 25, 10, 5], 0.5 * (0.125 / 0.5) ** 0.3, 0.5],
+  ["past the ceiling", "", [10, 20, 30, 40], 2 * (4 / 2) ** 0.3, 2],
+  ["past the floor, with notches", 'data-release="notches(scale --z: 0.25, 0.5, 1)"', [40, 20, 8, 5], 0.5 * (0.125 / 0.5) ** 0.3, 0.5],
+] as const) {
+  test(`bounce: a pinch ${name} resists, and eases back about the fingers, answered or not`, async ({ page }) => {
+    touches();
+    const { touch } = await bounded(page, attrs);
+    await page.evaluate(() => {});
+    await surface(page, "x").locator("#c").evaluate((el) => el.setAttribute("data-zoom", "--z minimum-scale=0.5 maximum-scale=2 bounce"));
+    await touch("touchStart", spreads[0]);
+    for (const spread of spreads.slice(1)) await touch("touchMove", spread);
+    const [x, y, s] = await shownAt(page, 60, 30);
+    expect([x, y]).toEqual([60, 30]);
+    expect(s).toBeCloseTo(past, 1);
+    await touch("touchEnd", 0);
+    await page.waitForTimeout(400);
+    expect(await shownAt(page, 60, 30)).toEqual([60, 30, bound]);
+  });
+}
+
+test("bounce: a touchpad's Ctrl wheel past the floor resists, and eases back once it rests", async ({ page }) => {
+  touches();
+  const { wheel } = await bounded(page);
+  await surface(page, "x").locator("#c").evaluate((el) => el.setAttribute("data-zoom", "--z minimum-scale=0.5 maximum-scale=2 bounce"));
+  for (let i = 0; i < 14; i++) await wheel(30);
+  const [x, y, s] = await shownAt(page, 60, 30);
+  expect([x, y]).toEqual([60, 30]);
+  expect(s).toBeLessThan(0.45);
+  await page.waitForTimeout(600);
+  expect(await shownAt(page, 60, 30)).toEqual([60, 30, 0.5]);
+});

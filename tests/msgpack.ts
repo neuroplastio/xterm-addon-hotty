@@ -201,7 +201,7 @@ export const DETAIL: Record<string, Type> = {
   drag: { ...DRAG, ...PATH },
   coastend: { translation: ["float"] },
   dragend: { ...DRAG, ...PATH, cut: "bool", translation: ["float"], velocity: ["float"], to: "str" },
-  scrollsnapchanging: { to: "str" },
+  heading: { to: "str" },
   wheel: { offset: ["float"], dx: "float", dy: "float", c: "int", r: "int", x: "int", y: "int", mods: "int", pointer: "str", precise: "bool" },
   fit: { r: "int" },
   hover: { c: "int", r: "int", out: "bool" },

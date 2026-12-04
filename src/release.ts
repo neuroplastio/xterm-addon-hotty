@@ -3,7 +3,7 @@
 
 /** The event, and the `data-on` word, that says during a drag where its
  * release would settle. */
-export const HEADING = "scrollsnapchanging";
+export const HEADING = "heading";
 
 /** How long a release's speed is carried on for: projected travel is
  * `translation` + `velocity` × this. */
