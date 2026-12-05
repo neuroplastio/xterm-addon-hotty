@@ -16,20 +16,19 @@ The package is an ES module with its TypeScript declarations, for xterm.js
 released by its hash (`#<commit>`): npm builds it as it installs it
 (`prepare`).
 
-It implements hotty 0.11 and speaks 0.10 as well (SPEC §15, HOST.md §5).
-A query lists the program's versions (`a=q:n=1:v=0.10,0.11`, SPEC §4), and
+It implements hotty 0.12 and speaks 0.11 as well (SPEC §15, HOST.md §5).
+A query lists the program's versions (`a=q:n=1:v=0.11,0.12`, SPEC §4), and
 gets the highest shared version's capabilities (`v`, `cellcss`, `scale`,
 `scheme`, `mod`, `features`, `limits`, `net`, `edit`, `host`, `version`).
-A query sharing neither gets `EVERSION`, with detail `0.10,0.11`, so the
+A query sharing neither gets `EVERSION`, with detail `0.11,0.12`, so the
 program falls back to text. The session speaks the version last answered
-until RIS ends it. A 0.10 session paces nothing: `pace` and `ack` are
-ignored and `a=ready` is `EINVAL`. It reads no `path` or `move` in
-`data-on`, its clicks, presses, auxclicks and context menus carry no
-steps, and its commands no `times` (HOST.md §5).
+until RIS ends it. A 0.11 session has no local feedback (below): no
+`translation`, `velocity` or `origin`, no view margin, and a gesture's turn
+is `angle` rather than `rotation` (HOST.md §5).
 A query (`a=q` or `a=hit`) is always answered unless `q` says otherwise;
 other commands are quiet unless they carry `n` or `q=0`.
 
-0.11.x speaks hotty 0.11 and 0.10; the patch number is this repository's own.
+0.12.x speaks hotty 0.12 and 0.11; the patch number is this repository's own.
 
 ```ts
 import { Terminal } from "@xterm/xterm";
@@ -103,6 +102,29 @@ new HottyAddon({ fonts: "/static/xterm-addon-hotty/fonts/" });
   each Plex weight) the first time a surface draws text in it, once for every
   surface, and caches it as any other file.
 - Without the option, surfaces use the terminal's fonts and `monospace`.
+
+## Local feedback
+
+On a surface placed with `pace=1` in a 0.12 session, the addon shows drags,
+gestures, coasts and wheel moves itself until the program answers
+([SPEC §9.11](https://github.com/neuroplastio/hotty/blob/main/SPEC.md#911-local-feedback)); `features` lists `feedback`.
+
+- **A document says** where a drag's release settles (`data-release`:
+  `stay`, `coast`, `coast(fast)`, `return`, `grid(n)`, `dismiss(…)`,
+  `snap(…)`), what bounds a scale (`data-zoom`, with `bounce` and
+  `snap(…)`), that the wheel moves an element (`data-wheel="move"`), that a
+  drag draws a stroke (`data-ink`), and how far ahead `view` reports
+  (`data-view-margin`).
+- **The addon writes** `--hotty-translate-x`, `--hotty-translate-y`,
+  `--hotty-scale`, `--hotty-rotate`, `--hotty-origin-x` and
+  `--hotty-origin-y` on the element, with `data-hotty-moving` while it moves
+  and `aria-busy` while it waits. The program's document sees none of it.
+- **The program hears** `translation`, `velocity`, `origin`, `offset` and
+  `to` on the events that end a move, and `wheelend`, `coastcancel` and
+  `aim`.
+
+`:active` is the browser's own: it lasts to the release, a drag cut short
+included.
 
 ## Try it
 
@@ -240,7 +262,7 @@ runs programs for whoever connects.
   native list opens past the surface. While the list is open it has every
   key: Chromium's keeps them from the document, and where one reaches it
   (`:open`), the addon leaves it to the list.
-- **Drags** (SPEC §9.1, a draft on hotty's `drag` branch). A mouse's or a
+- **Drags** (SPEC §9.1). A mouse's or a
   pen's primary press on an element with `drag` in its `data-on` and an id
   reports `dragstart`, then `drag` each time the element under the pointer
   changes (each cell while there is none), then `dragend`, with the
@@ -294,38 +316,6 @@ runs programs for whoever connects.
   A release where the pointer moved since the last point adds it, so the
   last point is the event's `x` and `y`. A pen's points carry `pressure`,
   one float each.
-- **Drag release** (hotty 0.12 draft, SPEC §9.1). Every `dragend` carries
-  `translation`, from where the drag began, and `velocity`, in CSS pixels
-  and CSS pixels per ms over the last 100 ms of moves.
-- **Local feedback** (hotty 0.12 draft, SPEC §9.11; `features` lists
-  `feedback`), on paced surfaces. A gesture also sets the translation (its
-  centre's travel) and `--hotty-origin-x` and `-y`, and `gestureend`
-  carries `translation` and `origin`. An element with `data-view-margin`
-  is in `view` that far beyond the box that clips it, and `view` is sent as
-  elements come and go while something moves. While an element is dragged, gestured or coasting, it has
-  `data-hotty-moving`, on which a document turns its transitions off, and the
-  addon sets `--hotty-translate-x` and `-y` on it, and `--hotty-scale` and
-  `--hotty-rotate` for a gesture, and keeps them, with `aria-busy`, until
-  the program answers the round that carried the end. With `data-ink` it
-  draws a provisional stroke over the element. None of it is in the
-  program's document. `:active` is the browser's own: it lasts to the
-  release, a drag cut short included.
-- **Coast** (`data-release="coast"`, `normal` or `fast`): a moving release carries
-  on and slows to a rest point the program can work out from `dragend`. A
-  press, a wheel or a key stops it, and `coastcancel` says where.
-- **The wheel moves it** (`data-wheel="move"` beside `wheel`): scrolling
-  moves the element and Ctrl with the wheel, a touchpad's pinch, scales it
-  about the pointer, with `data-hotty-moving` on it; each round's is taken off when it is answered, and
-  `wheel` carries `offset`.
-- **Zoom bounds** (`data-zoom="--p minimum-scale=… maximum-scale=… bounce snap(v, …)"`): a pinch, Ctrl and the wheel
-  and a scale notch keep `--p` × `--hotty-scale` within them, the point
-  under the fingers staying put. With `bounce` as its last word, a pinch or a touchpad's Ctrl wheel
-  goes past a bound with resistance, and eases back when let go.
-- **Release policies** (`features` lists `feedback`): `data-release` of
-  `stay`, `return`, `grid(n)`, `dismiss(x|y d)` or
-  `snap(x|y --p: v, …)` (and `coast`, `coast(fast)`) settles a release at once, projected 150 ms
-  ahead; `dragend` carries `to`, and `aim` tells it during
-  the drag.
 - **Steps on clicks** (hotty 0.11, SPEC §9). A pointer's `click`, `press`,
   `auxclick` and `contextmenu` on an element with `data-steps` carry `x`
   and `y`, the pointer's step in it, measured as a drag's are: a press's
