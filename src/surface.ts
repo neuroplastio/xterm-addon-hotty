@@ -4647,6 +4647,9 @@ function precise(e: WheelEvent): boolean {
   // A touchpad's pinch comes as Ctrl and small deltas, which Chromium gives
   // a notch's legacy ticks; no notch is as small.
   if (e.ctrlKey && Math.abs(e.deltaY) < PINCH_MAX_PX) return true;
+  // A notch with Ctrl in pixels is a round hundred, whose legacy ticks
+  // Firefox does not make multiples of 120.
+  if (e.ctrlKey && e.deltaY % 100 === 0) return false;
   if (e.deltaX !== 0) return true;
   const legacy = (e as WheelEvent & { wheelDeltaY?: number }).wheelDeltaY;
   if (typeof legacy === "number" && legacy !== 0) {
