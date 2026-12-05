@@ -140,10 +140,10 @@ export class Hold {
   }
 
   /** Ctrl and the wheel scaled it by `k` about `q`; a `precise` one, a
-   * touchpad's, may go past a bound with `bounce`. */
-  zoomed(part: Part, k: number, q: [number, number], precise: boolean) {
+   * touchpad's, may go past a bound with `bounce`, shown beneath `under`. */
+  zoomed(part: Part, k: number, q: [number, number], precise: boolean, under: Part | null = null) {
     const bounds = zoomBounds(part.el);
-    if (precise && bounds?.bounce) this.overshoot(part.el, k, q, bounds);
+    if (precise && bounds?.bounce) this.overshoot(part.el, k, q, bounds, under);
     const scale = part.transform?.scale ?? 1;
     k = this.bounded(part, scale * k) / scale;
     const o = part.origin ?? [0, 0];
@@ -155,10 +155,10 @@ export class Hold {
     this.wheeled(part);
   }
 
-  private overshoot(el: Element, k: number, q: [number, number], bounds: Bounds) {
+  private overshoot(el: Element, k: number, q: [number, number], bounds: Bounds, under: Part | null) {
     let b = this.bouncing.get(el);
     if (!b) {
-      b = { raw: compose(this.parts.filter((p) => p.el === el)).scale, part: this.startOver(el) };
+      b = { raw: compose(this.parts.filter((p) => p.el === el)).scale, part: this.startOver(el, under) };
       this.bouncing.set(el, b);
     }
     b.raw *= k;
@@ -167,8 +167,8 @@ export class Hold {
     b.part.transform = { scale: resist(b.raw, bounds) / hard, rotate: 0 };
   }
 
-  private startOver(el: Element): Part {
-    const part = this.start(el, "wheel");
+  private startOver(el: Element, under: Part | null = null): Part {
+    const part = this.start(el, "wheel", 0, null, under);
     part.over = true;
     return part;
   }
@@ -217,8 +217,8 @@ export class Hold {
    * fingers' centre ended, so what is under them stays. `notch` takes the
    * whole scale of the fingers, within the bounds, to what it writes. A
    * pinch past a bound with `bounce` eases back from where it showed.
-   * Null without a notch. */
-  zoom(el: Element, notch: ((scale: number) => number) | null, pointer?: [number, number]): Part | null {
+   * Both go beneath `under`. Null without a notch. */
+  zoom(el: Element, notch: ((scale: number) => number) | null, pointer?: [number, number], under: Part | null = null): Part | null {
     const bounce = this.bouncing.get(el);
     this.bouncing.delete(el);
     const on = this.parts.filter((p) => p.el === el && !p.over);
@@ -243,12 +243,12 @@ export class Hold {
     let settled: Part | null = null;
     if (notch) {
       const { scale } = compose(on);
-      settled = this.start(el, "gesture");
+      settled = this.start(el, "gesture", 0, null, under);
       settled.about = about;
       settled.transform = { scale: this.bounded(settled, notch(fingers) / scale), rotate: 0 };
     }
     if (past.length || over) {
-      const over = this.startOver(el);
+      const over = this.startOver(el, under);
       over.about = about;
       over.released = true;
       over.transform = { scale: shown / compose(this.parts.filter((p) => p.el === el && !p.over)).scale, rotate: 0 };

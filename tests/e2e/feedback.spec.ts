@@ -282,28 +282,37 @@ test("data-wheel=move: the wheel moves and Ctrl scales about the pointer, until 
   expect((await look(page, "b")).props["--hotty-translate-y"]).toBeNull();
 });
 
+/** A wheel over #b at (100, 40) of where it is laid out. */
+const wheelAt = (page: Page, dy: number, ctrl = false) =>
+  surface(page, "x").locator("#b").evaluate((el, [dy, ctrl]) => {
+    const [left, top] = [(el as HTMLElement).offsetLeft, (el as HTMLElement).offsetTop];
+    el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: dy, ctrlKey: !!ctrl, clientX: left + 100, clientY: top + 40 }));
+  }, [dy, Number(ctrl)]);
+
+/** The one event `e` the program hears next. */
+async function sentOne(page: Page, e: string) {
+  let got: (readonly [unknown, unknown, unknown])[] = [];
+  await expect.poll(async () => (got = (await events(page)).filter(([name]) => name === e)).length).toBe(1);
+  return got[0]![2] as Record<string, unknown>;
+}
+
 test('data-wheel="move hold": the plain wheel\'s moves stay until wheelend\'s answer, and Ctrl scales round by round beneath them', async ({ page }) => {
   await open(page);
   await send(page, { a: "doc", s: "x", q: "2" }, BOARD.replace("data-wheel=move", 'data-wheel="move hold"'));
   await send(page, { a: "place", s: "x", c: "34", r: "8", q: "2", pace: "1" });
   // The steps go slower than the 150 ms the wheel rests after.
   await holdRests(page);
-  const wheel = (dy: number, ctrl = false) =>
-    surface(page, "x").locator("#b").evaluate((el, [dy, ctrl]) => {
-      const [left, top] = [(el as HTMLElement).offsetLeft, (el as HTMLElement).offsetTop];
-      el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: dy, ctrlKey: !!ctrl, clientX: left + 100, clientY: top + 40 }));
-    }, [dy, Number(ctrl)]);
-  const sent = async (e: string) => {
-    let got: (readonly [unknown, unknown, unknown])[] = [];
-    await expect.poll(async () => (got = (await events(page)).filter(([name]) => name === e)).length).toBe(1);
-    return got[0]![2] as Record<string, unknown>;
-  };
+  const wheel = (dy: number, ctrl = false) => wheelAt(page, dy, ctrl);
+  const sent = (e: string) => sentOne(page, e);
   const shown = async () => {
     const { props, attrs } = await look(page, "b");
     return { x: props["--hotty-translate-x"], y: props["--hotty-translate-y"], scale: props["--hotty-scale"], moving: attrs["data-hotty-moving"], busy: attrs["aria-busy"] };
   };
+  const offset = (detail: Record<string, unknown>) => (detail.offset as Float[]).map((f) => Math.round(f.value));
   await wheel(30);
-  expect((await sent("wheel")).dy).toEqual(expect.objectContaining({ value: 30 }));
+  const plain = await sent("wheel");
+  expect(plain.dy).toEqual(expect.objectContaining({ value: 30 }));
+  expect(offset(plain)).toEqual([100, 40]);
   // The program answers the round without moving the element: what the host
   // shows stays.
   await send(page, { a: "ready", s: "x", ack: "1000", q: "2" });
@@ -311,11 +320,14 @@ test('data-wheel="move hold": the plain wheel\'s moves stay until wheelend\'s an
   await wheel(-100 * Math.log(2), true);
   let got = await look(page, "b");
   expect(got.props["--hotty-scale"]).toBeGreaterThan(1.1);
-  expect(got.props["--hotty-origin-x"]).toBeCloseTo(100, 0);
-  // The scale is about the pivot, under the held move, which it adds
-  // nothing to.
+  // Beneath the held move, about the point under the pointer: the pointer
+  // less the translation held, which the scale adds nothing to. So the
+  // point under the pointer stays put.
+  expect([got.props["--hotty-origin-x"], got.props["--hotty-origin-y"]]).toEqual([100, 70]);
   expect(got.props["--hotty-translate-y"]).toBeCloseTo(-30, 6);
-  expect((await sent("wheel")).mods).toBeDefined();
+  const ctrl = await sent("wheel");
+  expect(ctrl.mods).toBeDefined();
+  expect(offset(ctrl)).toEqual([100, 70]);
   await send(page, { a: "ready", s: "x", ack: "2000", q: "2" });
   expect(await shown()).toEqual({ x: 0, y: -30, scale: null, moving: "", busy: null });
   await letRest(page);
@@ -325,6 +337,28 @@ test('data-wheel="move hold": the plain wheel\'s moves stay until wheelend\'s an
   await send(page, { a: "ready", s: "x", ack: "3000", q: "2" });
   got = await look(page, "b");
   expect([got.props["--hotty-translate-y"], got.attrs["aria-busy"]]).toEqual([null, null]);
+});
+
+test('data-wheel="move hold" with zoom snaps: the program scales to wheelend\'s to, then moves by its translation, so the snap goes beneath the held move', async ({ page }) => {
+  await open(page);
+  await send(page, { a: "doc", s: "x", q: "2" }, BOARD.replace("data-wheel=move", 'data-wheel="move hold" style="--z: 1" data-zoom="--z snap(1, 2)"'));
+  await send(page, { a: "place", s: "x", c: "34", r: "8", q: "2", pace: "1" });
+  await holdRests(page);
+  await wheelAt(page, 30);
+  // A touchpad's pinch: Ctrl and small deltas, to about 1.8.
+  for (let i = 0; i < 3; i++) await wheelAt(page, -20, true);
+  await letRest(page);
+  const end = (await sentOne(page, "wheelend")) as { translation: Float[]; to: string };
+  expect([end.translation.map((f) => f.value), end.to]).toEqual([[0, -30], "2"]);
+  const got = (await look(page, "b")).props;
+  // The snap is about the point under the pointer, (100, 40 + 30), and the
+  // held move goes on top of it: the pointer's point stays at (100, 40).
+  expect(got["--hotty-scale"]).toBeCloseTo(2, 6);
+  expect([got["--hotty-origin-x"], got["--hotty-origin-y"]]).toEqual([100, 70]);
+  expect(got["--hotty-translate-x"]).toBeCloseTo(0, 6);
+  expect(got["--hotty-translate-y"]).toBeCloseTo(-30, 6);
+  await send(page, { a: "ready", s: "x", ack: "1000", q: "2" });
+  expect((await look(page, "b")).props["--hotty-scale"]).toBeNull();
 });
 
 // A canvas's shape: a pad with an id of its own, a world it moves, tiles

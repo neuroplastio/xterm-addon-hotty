@@ -497,7 +497,10 @@ export class Surface {
   private wheelIn: { el: Element; id: string; dx: number; dy: number; mods: number | undefined; precise: boolean; x: number; y: number; raf: number;
     /** With `data-wheel="move"` or `"move hold"`: the element's layout box,
      * and what the host shows of this event's wheels. */
-    box: DOMRect | null; part: Part | null; held: boolean } | null = null;
+    box: DOMRect | null; part: Part | null; held: boolean;
+    /** What `offset` leaves out: under `"move hold"`, the translation held
+     * beneath a Ctrl wheel. */
+    less: [number, number] } | null = null;
   /** Whether the wheel gesture under way is a touchpad's (or another
    * device's that scrolls by pixels), and when its last event came. */
   private wheelKind = { precise: false, ctrl: false, at: -Infinity };
@@ -3736,7 +3739,7 @@ export class Surface {
       w = null;
     }
     if (!w) {
-      w = { el, id, dx: 0, dy: 0, mods: modsOf(e), precise: kind, x: 0, y: 0, raf: 0, box: moves && this.feeds() ? this.layoutRect(el) : null, part: null, held: false };
+      w = { el, id, dx: 0, dy: 0, mods: modsOf(e), precise: kind, x: 0, y: 0, raf: 0, box: moves && this.feeds() ? this.layoutRect(el) : null, part: null, held: false, less: [0, 0] };
       this.wheelIn = w;
     }
     w.dx += e.deltaX * ux;
@@ -3757,16 +3760,21 @@ export class Surface {
     const rest = this.wheelRest(w);
     // `hold` holds the plain wheel's moves alone: Ctrl's scaling goes round
     // by round, beneath the held moves, as the program scales the element
-    // before it moves it by `wheelend`'s translation.
-    const held = e.ctrlKey && rest.hold ? null : rest.held;
+    // before it moves it by `wheelend`'s translation. Its pivot, and
+    // `offset`, is the pointer less the translation held: the point under
+    // the pointer, where the program has not moved the element yet.
+    const under = rest.hold ? rest.held : null;
+    const held = e.ctrlKey && under ? null : rest.held;
     w.held = held !== null;
-    const part = (w.part = held ?? w.part ?? this.hold.start(w.el, "wheel", 0, null, rest.hold ? rest.held : null));
+    const part = (w.part = held ?? w.part ?? this.hold.start(w.el, "wheel", 0, null, under));
     if (!e.ctrlKey) {
       rest.total = [rest.total[0] - dx, rest.total[1] - dy];
       return this.hold.scrolled(part, dx, dy);
     }
-    if (precise) rest.pinch = [e.clientX - w.box.left, e.clientY - w.box.top];
-    this.hold.zoomed(part, Math.exp(-dy / (precise ? ZOOM_PRECISE : ZOOM_NOTCH)), [e.clientX - w.box.left, e.clientY - w.box.top], precise);
+    w.less = under ? [rest.total[0], rest.total[1]] : [0, 0];
+    const q: [number, number] = [e.clientX - w.box.left - w.less[0], e.clientY - w.box.top - w.less[1]];
+    if (precise) rest.pinch = q;
+    this.hold.zoomed(part, Math.exp(-dy / (precise ? ZOOM_PRECISE : ZOOM_NOTCH)), q, precise, under);
   }
 
   /** The wheel's moves of an element since it last rested, its rest put off
@@ -3799,11 +3807,13 @@ export class Surface {
     let to = settled?.to;
     const snaps = rest.pinch && parseZoom(el.getAttribute("data-zoom"));
     const value = snaps && this.doc.defaultView!.getComputedStyle(el).getPropertyValue(snaps.prop);
+    // Under `hold` the program scales to `to` before it moves the element by
+    // `translation`: the snap goes beneath what is held.
     const zoomed = !rest.pinch ? null : this.hold.zoom(el, snaps && snaps.snaps.length ? (scale) => {
       const snap = settleZoom(snaps, value!, scale);
       to = snap.to;
       return snap.scale;
-    } : null, rest.pinch);
+    } : null, rest.pinch, rest.hold ? rest.held : null);
     const translation = rest.total.map((n) => float(Math.round(n * 1000) / 1000));
     const held = [part, ...(zoomed ? [zoomed] : [])];
     const marks = held.map((p) => this.hold.markEnd(p));
@@ -3833,7 +3843,7 @@ export class Surface {
       if (s.y) at.y = stepAt(w.y - box.top, box.height, s.y);
     }
     this.via = "mouse";
-    const offset = w.box ? [w.x - w.box.left, w.y - w.box.top].map((n) => float(Math.round(n * 100) / 100)) : undefined;
+    const offset = w.box ? [w.x - w.box.left - w.less[0], w.y - w.box.top - w.less[1]].map((n) => float(Math.round(n * 100) / 100)) : undefined;
     this.emit("wheel", w.id, { dx: float(Math.round(w.dx * 100) / 100), dy: float(Math.round(w.dy * 100) / 100), ...at, mods: w.mods, precise: w.precise, offset }, w.part && !w.held ? this.hold.markEnd(w.part) : undefined);
   }
 
