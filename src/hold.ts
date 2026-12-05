@@ -447,7 +447,7 @@ function pointed(p: Part): boolean {
 const WHEEL_REST_MS = 150;
 
 function number(n: number): string {
-  return String(Math.round(n * 1000) / 1000 + 0);
+  return String(Math.round(n * 1e6) / 1e6 + 0);
 }
 
 type Point = [number, number];

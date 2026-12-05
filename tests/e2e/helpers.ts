@@ -4,12 +4,14 @@
 import type { FrameLocator, Page } from "@playwright/test";
 import { Control, decodeAll, encode } from "../../src/wire.ts";
 import { Writer, type Float } from "../../src/msgpack.ts";
+import type { HottyAddon } from "../../src/addon.ts";
 import { CAPS, DETAIL, ERROR, mistyped, show, unpack, type Type } from "../msgpack.ts";
 
 type Hotty = {
   write(data: string): Promise<void>;
   sent: string[];
   term: { focus(): void; cols: number; rows: number; buffer: { active: { cursorX: number; cursorY: number } } };
+  addon: HottyAddon;
 };
 declare global {
   interface Window {
