@@ -829,7 +829,7 @@ Measured 2026-09-29 in headless Chromium 153 (`bench/`):
 
 ## Tests
 
-By default, the vectors come from the hotty checkout at tag `v0.11.0`.
+By default, the vectors come from the hotty checkout at tag `v0.12.0`.
 Set `HOTTY_DIR` explicitly to test the vectors, examples and reference
 client from a specific checkout, including an untagged development
 checkout. `npm run check` runs:
