@@ -94,6 +94,16 @@ export function parseZoom(text: string | null): Zoom | null {
   return zoom.max >= zoom.min ? zoom : null;
 }
 
+/** What `data-wheel` says the wheel does to an element: `move` moves it
+ * round by round, `hold` (`"move hold"`) holds the plain wheel's moves until
+ * the answer to `wheelend`'s round; null for anything else. */
+export function parseWheel(text: string | null): "move" | "hold" | null {
+  const words = (text ?? "").split(/\s+/).filter(Boolean);
+  if (words[0] !== "move" || words.length > 2) return null;
+  if (words.length === 1) return "move";
+  return words[1] === "hold" ? "hold" : null;
+}
+
 const POLICY = /[a-z]+(?:\s*\([^()]*\))?/g;
 
 /** The policies of a `data-release`, space-separated; none where it holds

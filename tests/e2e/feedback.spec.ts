@@ -3,7 +3,7 @@
 // (conformance.spec.ts).
 
 import { expect, test, type CDPSession, type Page } from "@playwright/test";
-import { delta, open, send, surface, take } from "./helpers.ts";
+import { delta, holdRests, letRest, open, send, surface, take } from "./helpers.ts";
 import type { Float } from "../../src/msgpack.ts";
 
 // Headless Chromium gives no touch `:active`, on any page: it is checked on
@@ -280,6 +280,51 @@ test("data-wheel=move: the wheel moves and Ctrl scales about the pointer, until 
   await page.waitForTimeout(100);
   await send(page, { a: "ready", s: "x", ack: "2000", q: "2" });
   expect((await look(page, "b")).props["--hotty-translate-y"]).toBeNull();
+});
+
+test('data-wheel="move hold": the plain wheel\'s moves stay until wheelend\'s answer, and Ctrl scales round by round beneath them', async ({ page }) => {
+  await open(page);
+  await send(page, { a: "doc", s: "x", q: "2" }, BOARD.replace("data-wheel=move", 'data-wheel="move hold"'));
+  await send(page, { a: "place", s: "x", c: "34", r: "8", q: "2", pace: "1" });
+  // The steps go slower than the 150 ms the wheel rests after.
+  await holdRests(page);
+  const wheel = (dy: number, ctrl = false) =>
+    surface(page, "x").locator("#b").evaluate((el, [dy, ctrl]) => {
+      const [left, top] = [(el as HTMLElement).offsetLeft, (el as HTMLElement).offsetTop];
+      el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: dy, ctrlKey: !!ctrl, clientX: left + 100, clientY: top + 40 }));
+    }, [dy, Number(ctrl)]);
+  const sent = async (e: string) => {
+    let got: (readonly [unknown, unknown, unknown])[] = [];
+    await expect.poll(async () => (got = (await events(page)).filter(([name]) => name === e)).length).toBe(1);
+    return got[0]![2] as Record<string, unknown>;
+  };
+  const shown = async () => {
+    const { props, attrs } = await look(page, "b");
+    return { x: props["--hotty-translate-x"], y: props["--hotty-translate-y"], scale: props["--hotty-scale"], moving: attrs["data-hotty-moving"], busy: attrs["aria-busy"] };
+  };
+  await wheel(30);
+  expect((await sent("wheel")).dy).toEqual(expect.objectContaining({ value: 30 }));
+  // The program answers the round without moving the element: what the host
+  // shows stays.
+  await send(page, { a: "ready", s: "x", ack: "1000", q: "2" });
+  expect(await shown()).toEqual({ x: 0, y: -30, scale: null, moving: "", busy: null });
+  await wheel(-100 * Math.log(2), true);
+  let got = await look(page, "b");
+  expect(got.props["--hotty-scale"]).toBeGreaterThan(1.1);
+  expect(got.props["--hotty-origin-x"]).toBeCloseTo(100, 0);
+  // The scale is about the pivot, under the held move, which it adds
+  // nothing to.
+  expect(got.props["--hotty-translate-y"]).toBeCloseTo(-30, 6);
+  expect((await sent("wheel")).mods).toBeDefined();
+  await send(page, { a: "ready", s: "x", ack: "2000", q: "2" });
+  expect(await shown()).toEqual({ x: 0, y: -30, scale: null, moving: "", busy: null });
+  await letRest(page);
+  const end = (await sent("wheelend")) as { translation: Float[] };
+  expect(end.translation.map((f) => f.value)).toEqual([0, -30]);
+  expect(await shown()).toEqual({ x: 0, y: -30, scale: null, moving: null, busy: "true" });
+  await send(page, { a: "ready", s: "x", ack: "3000", q: "2" });
+  got = await look(page, "b");
+  expect([got.props["--hotty-translate-y"], got.attrs["aria-busy"]]).toEqual([null, null]);
 });
 
 // A canvas's shape: a pad with an id of its own, a world it moves, tiles

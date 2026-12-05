@@ -119,7 +119,8 @@ gestures, coasts and wheel moves itself until the program answers
 - **A document says** where a drag's release settles (`data-release`:
   `stay`, `coast`, `coast(fast)`, `return`, `grid(n)`, `dismiss(…)`,
   `snap(…)`), what bounds a scale (`data-zoom`, with `bounce` and
-  `snap(…)`), that the wheel moves an element (`data-wheel="move"`), that a
+  `snap(…)`), that the wheel moves an element (`data-wheel="move"`, or
+  `"move hold"` to hold its moves until `wheelend` is answered), that a
   drag draws a stroke (`data-ink`), and how far ahead `view` reports
   (`data-view-margin`).
 - **The addon writes** `--hotty-translate-x`, `--hotty-translate-y`,

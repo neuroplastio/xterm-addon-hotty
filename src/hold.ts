@@ -99,7 +99,8 @@ export class Hold {
     return this.wheeling !== null || this.parts.some((p) => pointed(p));
   }
 
-  start(el: Element, kind: "drag" | "gesture" | "wheel", grid = 0, ink: Ink | null = null): Part {
+  /** A part goes on top of what the element shows, or under `before`. */
+  start(el: Element, kind: "drag" | "gesture" | "wheel", grid = 0, ink: Ink | null = null, before: Part | null = null): Part {
     const part: Part = {
       el,
       translate: [0, 0],
@@ -110,7 +111,9 @@ export class Hold {
       over: false,
       grid, prop: null, released: false, end: null, ink, coast: null, wheel: kind === "wheel", rounds: [],
     };
-    this.parts.push(part);
+    const i = before ? this.parts.indexOf(before) : -1;
+    if (i < 0) this.parts.push(part);
+    else this.parts.splice(i, 0, part);
     return part;
   }
 

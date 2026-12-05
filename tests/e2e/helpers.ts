@@ -164,3 +164,31 @@ export function mouseReports(raw: string): Report[] {
 export function collapseMoves(reports: Report[]): Report[] {
   return reports.filter((r, i) => r[0] !== "move" || reports[i + 1]?.[0] !== "move");
 }
+
+/** The driver can't make the steps of a gesture left going within the 150 ms
+ * a wheel rests after, so the page's timers of that length wait for
+ * `letRest`. */
+export async function holdRests(page: Page) {
+  await page.evaluate(() => {
+    const w = window as unknown as { letRest?: () => void };
+    if (w.letRest) return;
+    const [set, clear] = [window.setTimeout, window.clearTimeout];
+    const held = new Map<number, () => void>();
+    let id = -1;
+    window.setTimeout = ((f: () => void, ms?: number) => {
+      if (ms !== 150) return set(f, ms);
+      held.set(--id, f);
+      return id;
+    }) as typeof window.setTimeout;
+    window.clearTimeout = ((i: number) => (held.delete(i) ? undefined : clear(i))) as typeof window.clearTimeout;
+    w.letRest = () => {
+      [window.setTimeout, window.clearTimeout] = [set, clear];
+      for (const f of held.values()) set(f, 150);
+      delete w.letRest;
+    };
+  });
+}
+
+export async function letRest(page: Page) {
+  await page.evaluate(() => (window as unknown as { letRest?: () => void }).letRest?.());
+}

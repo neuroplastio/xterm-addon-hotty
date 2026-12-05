@@ -23,7 +23,7 @@ import { Hold, type Part } from "./hold.ts";
 import { Ink } from "./ink.ts";
 import { Live } from "./live.ts";
 import { Motion } from "./motion.ts";
-import { type Geometry, AIM, parseRelease, parseZoom, type Release, settle, type Settled, settleZoom } from "./release.ts";
+import { type Geometry, AIM, parseRelease, parseWheel, parseZoom, type Release, settle, type Settled, settleZoom } from "./release.ts";
 import { type Body, type Float, float, type Value } from "./msgpack.ts";
 import { cspSources, intersect, parse, type Policy } from "./network.ts";
 import { NO_BASE, type Store } from "./resources.ts";
@@ -495,8 +495,8 @@ export class Surface {
   /** The element the wheel gesture under way is for (`wheelFor`). */
   private wheelEl: Element | null = null;
   private wheelIn: { el: Element; id: string; dx: number; dy: number; mods: number | undefined; precise: boolean; x: number; y: number; raf: number;
-    /** With `data-wheel="move"`: the element's layout box, and what the
-     * host shows of this event's wheels. */
+    /** With `data-wheel="move"` or `"move hold"`: the element's layout box,
+     * and what the host shows of this event's wheels. */
     box: DOMRect | null; part: Part | null; held: boolean } | null = null;
   /** Whether the wheel gesture under way is a touchpad's (or another
    * device's that scrolls by pixels), and when its last event came. */
@@ -3717,7 +3717,7 @@ export class Surface {
     if (!this.host.wheelTaken(this.name, () => (this.wheelEl = nearestWith(e.target, "wheel")) !== null)) return false;
     e.preventDefault();
     const el = this.wheelEl;
-    const moves = el?.getAttribute("data-wheel") === "move";
+    const moves = parseWheel(el?.getAttribute("data-wheel") ?? null) !== null;
     const id = el?.isConnected ? el.getAttribute("id") : null;
     if (!el || !id) return true;
     const box = e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? el.getBoundingClientRect() : null;
@@ -3749,13 +3749,18 @@ export class Surface {
     return true;
   }
 
-  /** `data-wheel="move"` (SPEC §9.9): on a paced surface the wheel moves
-   * what the host shows, and Ctrl with it scales that about the pointer. */
+  /** `data-wheel="move"` or `"move hold"` (SPEC §9.11): on a paced surface
+   * the wheel moves what the host shows, and Ctrl with it scales that about
+   * the pointer. */
   private wheelMove(w: NonNullable<Surface["wheelIn"]>, e: WheelEvent, dx: number, dy: number, precise: boolean) {
     if (!w.box) return;
     const rest = this.wheelRest(w);
-    w.held = rest.held !== null;
-    const part = (w.part = rest.held ?? w.part ?? this.hold.start(w.el, "wheel"));
+    // `hold` holds the plain wheel's moves alone: Ctrl's scaling goes round
+    // by round, beneath the held moves, as the program scales the element
+    // before it moves it by `wheelend`'s translation.
+    const held = e.ctrlKey && rest.hold ? null : rest.held;
+    w.held = held !== null;
+    const part = (w.part = held ?? w.part ?? this.hold.start(w.el, "wheel", 0, null, rest.hold ? rest.held : null));
     if (!e.ctrlKey) {
       rest.total = [rest.total[0] - dx, rest.total[1] - dy];
       return this.hold.scrolled(part, dx, dy);
@@ -3765,15 +3770,16 @@ export class Surface {
   }
 
   /** The wheel's moves of an element since it last rested, its rest put off
-   * by this event. A policy that settles a place holds them as one, as a
-   * drag's; otherwise they go round by round. */
+   * by this event. A policy that settles a place, or `"move hold"`, holds
+   * them as one, as a drag's; otherwise they go round by round. */
   private wheelRest(w: NonNullable<Surface["wheelIn"]>): WheelRest {
     let rest = this.wheelRests.get(w.id);
     if (!rest) {
       const release = parseRelease(w.el.getAttribute("data-release"));
       const places = release !== null && release.kind !== "stay" && release.kind !== "coast";
-      const held = places ? this.hold.start(w.el, "wheel", release.kind === "grid" ? release.n : 0) : null;
-      rest = { total: [0, 0], pinch: null, held, release: places ? release : null, box: w.box!, timer: 0 };
+      const hold = parseWheel(w.el.getAttribute("data-wheel")) === "hold";
+      const held = places || hold ? this.hold.start(w.el, "wheel", places && release.kind === "grid" ? release.n : 0) : null;
+      rest = { total: [0, 0], pinch: null, held, hold, release: places ? release : null, box: w.box!, timer: 0 };
       this.wheelRests.set(w.id, rest);
     }
     clearTimeout(rest.timer);
@@ -4622,6 +4628,8 @@ interface WheelRest {
   /** Where the last precise Ctrl wheel was, in the element's box. */
   pinch: [number, number] | null;
   held: Part | null;
+  /** `data-wheel="move hold"`: `held` holds the plain wheel's moves only. */
+  hold: boolean;
   release: Release | null;
   box: { left: number; top: number; width: number; height: number };
   timer: number;

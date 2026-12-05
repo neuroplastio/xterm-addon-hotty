@@ -6,7 +6,7 @@ import { expect, test, type CDPSession, type Page } from "@playwright/test";
 import { readVectors } from "../hotty.ts";
 import { Float, Writer, type Body } from "../../src/msgpack.ts";
 import { mistyped, show, type Type } from "../msgpack.ts";
-import { cmd, collapseMoves, mouseReports, open, screenPoint, take, write, type Msg, type Report } from "./helpers.ts";
+import { cmd, collapseMoves, holdRests, letRest, mouseReports, open, screenPoint, take, write, type Msg, type Report } from "./helpers.ts";
 
 type Expected = Record<string, unknown>;
 type Step = {
@@ -505,34 +505,6 @@ const num = (v: unknown) => (v instanceof Float ? v.value : (v as number));
 
 /** Where and how fast the last `dragend` let go. */
 let released: { translation: Float[]; velocity: Float[] } | null = null;
-
-/** The driver can't make the steps of a gesture left going within the 150 ms
- * a wheel rests after, so the page's timers of that length wait for
- * `letRest`. */
-async function holdRests(page: Page) {
-  await page.evaluate(() => {
-    const w = window as unknown as { letRest?: () => void };
-    if (w.letRest) return;
-    const [set, clear] = [window.setTimeout, window.clearTimeout];
-    const held = new Map<number, () => void>();
-    let id = -1;
-    window.setTimeout = ((f: () => void, ms?: number) => {
-      if (ms !== 150) return set(f, ms);
-      held.set(--id, f);
-      return id;
-    }) as typeof window.setTimeout;
-    window.clearTimeout = ((i: number) => (held.delete(i) ? undefined : clear(i))) as typeof window.clearTimeout;
-    w.letRest = () => {
-      [window.setTimeout, window.clearTimeout] = [set, clear];
-      for (const f of held.values()) set(f, 150);
-      delete w.letRest;
-    };
-  });
-}
-
-async function letRest(page: Page) {
-  await page.evaluate(() => (window as unknown as { letRest?: () => void }).letRest?.());
-}
 
 /** Waits until what the host shows of an element has stayed the same longer
  * than a wheel's rest or an ease takes. */
