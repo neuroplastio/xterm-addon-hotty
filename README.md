@@ -6,6 +6,13 @@ document in a sandboxed iframe. It shares no code with hotty-blitz, the
 other implementation, and passes the same conformance vectors. The hotty
 repository's example programs run unchanged in a browser tab.
 
+**Safari (WebKit) is not supported for input**, on iPhone, iPad or Mac:
+surfaces show, but hear no tap, click, gesture or key. The addon listens on
+each surface's document from the page, and WebKit runs no listener on a
+document in a frame sandboxed without scripts
+([WebKit bug 218086](https://bugs.webkit.org/show_bug.cgi?id=218086)). The
+sandbox stays without them (see Security).
+
 ```
 npm install @neuroplastio/xterm-addon-hotty @xterm/xterm
 ```
