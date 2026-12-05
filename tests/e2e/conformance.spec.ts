@@ -398,10 +398,15 @@ class Mouse {
       for (const [dx, dy] of moves) {
         const n = precise ? 1 : Math.max(Math.abs(dx), Math.abs(dy));
         for (let i = 0; i < n; i++) {
-          at.dispatchEvent(new win.WheelEvent("wheel", {
+          const event = new win.WheelEvent("wheel", {
             deltaX: (dx / n) * w, deltaY: (dy / n) * h, deltaMode: precise ? 0 : 1, clientX: cx, clientY: cy, bubbles: true, cancelable: true, composed: true,
             ctrlKey: keys.includes("ctrl"), shiftKey: keys.includes("shift"), altKey: keys.includes("alt"), metaKey: keys.includes("super"),
-          }));
+          });
+          // Chromium gives an event made in the page its deltaY as its
+          // legacy ticks, so one a notch's 120 divides, by the cell's
+          // height, would read as a notch: a touchpad's ticks are none.
+          if (precise) Object.defineProperty(event, "wheelDeltaY", { value: 7 });
+          at.dispatchEvent(event);
         }
       }
     }, [this.s, this.x, this.y, moves, keys, w, h, precise] as const);
