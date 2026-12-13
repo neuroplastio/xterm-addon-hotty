@@ -1304,6 +1304,7 @@ export class HottyAddon implements ITerminalAddon {
       pointerRelease: (x, y, e) => this.pointerRelease(x, y, e),
       modsKey: (e) => this.modsKey(e),
       touchCells: (e, frame) => this.touchCells(e, frame),
+      touchBelow: (x, y, above) => this.below(x, y, above),
       reportMouse: (kind, e, x, y, button, giveKeyboard) => this.reportMouse(kind, e, x, y, button, giveKeyboard),
     };
   }
@@ -1644,6 +1645,23 @@ export class HottyAddon implements ITerminalAddon {
     });
   }
 
+  /** The windows under a point of the page, topmost first: the layer
+   * stacks them by z, then by their order in it. */
+  private stackAt(x: number, y: number): Surface[] {
+    const under = [...this.surfaces.values()].filter((s) => s.under(x, y));
+    const order = (s: Surface) => Array.prototype.indexOf.call(this.layer?.children ?? [], s.box);
+    return under.sort((a, b) => b.stackZ - a.stackZ || order(b) - order(a));
+  }
+
+  /** The topmost window below `above` at a point of the page that takes
+   * the pointer there (SPEC §9.3): where a touch that `above` does not
+   * take goes, which has no move before it for `routePointer` to route.
+   * Null where it is the cells'. */
+  private below(x: number, y: number, above: Surface): Surface | null {
+    const under = this.stackAt(x, y);
+    return under.slice(under.indexOf(above) + 1).find((s) => s.takesPointerAt(x, y)) ?? null;
+  }
+
   /**
    * Where the pointer passes through (SPEC §9.3), at a point in the page,
    * for a mouse or a pen with no button held: of the windows under it, the
@@ -1655,15 +1673,8 @@ export class HottyAddon implements ITerminalAddon {
    * gesture stays where its press was.
    */
   private routePointer(x: number, y: number): Surface | null {
-    const under: Surface[] = [];
-    for (const s of this.surfaces.values()) {
-      if (s.under(x, y)) under.push(s);
-      else s.passThrough(false);
-    }
-    if (!under.length) return null;
-    // The layer stacks windows by z, then by their order in it.
-    const order = (s: Surface) => Array.prototype.indexOf.call(this.layer?.children ?? [], s.box);
-    under.sort((a, b) => b.stackZ - a.stackZ || order(b) - order(a));
+    for (const s of this.surfaces.values()) if (!s.under(x, y)) s.passThrough(false);
+    const under = this.stackAt(x, y);
     let taker: Surface | null = null;
     for (const s of under) {
       const takes: boolean = !taker && s.takesPointerAt(x, y);

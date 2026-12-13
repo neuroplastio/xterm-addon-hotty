@@ -180,6 +180,10 @@ export interface SurfaceHost {
   /** A touch on the surface where it takes no pointer (SPEC §9.3), each of
    *  its events: the cells', as if it had landed on them. */
   touchCells(e: TouchEvent, frame: HTMLIFrameElement): void;
+  /** The window a touch passes through to, from `above`, which takes no
+   *  pointer at that point in the page (SPEC §9.3): the topmost below it
+   *  that takes the pointer there, or null, the cells. */
+  touchBelow(pageX: number, pageY: number, above: Surface): Surface | null;
   reportMouse(kind: "down" | "move" | "up", e: MouseEvent, pageX: number, pageY: number, button: number, giveKeyboard?: boolean): void;
 }
 
@@ -240,6 +244,49 @@ interface LongPress {
   drag?: boolean;
   touched?: Element;
 }
+
+/** One finger of a touch from a window above (`Surface.touchFrom`), as a
+ * `Touch` has it, in this surface's document. */
+interface RelayedTouch {
+  identifier: number;
+  target: Element;
+  clientX: number;
+  clientY: number;
+  pageX: number;
+  pageY: number;
+  screenX: number;
+  screenY: number;
+  radiusX: number;
+  radiusY: number;
+  rotationAngle: number;
+  force: number;
+}
+
+/** A touch from a window above, while any finger of it is down. */
+interface Relayed {
+  /** The element each finger touched, which its events go to. */
+  targets: Map<number, Element>;
+  /** The first finger, where it touched in the page, and when. */
+  first: number;
+  x: number;
+  y: number;
+  time: number;
+  /** It went past the tap slop. */
+  far: boolean;
+  /** It had a second finger. */
+  many: boolean;
+  /** Its touchstart was cancelled, as the tap's mouse events are with it. */
+  cancelled: boolean;
+  /** The fingers down, as of its last event. */
+  down: RelayedTouch[];
+}
+
+/** The pointer ids of such a touch's fingers start here, clear of the
+ * browser's own. */
+const RELAYED_POINTER = 0x40000000;
+/** Two taps this close in time, and within twice the tap slop, are one run
+ * of clicks. */
+const TAP_RUN_MS = 500;
 
 /** A touch's pointer, whose events have the moves the browser coalesced
  * out of its touch events: where it was last, and those not yet taken. */
@@ -544,6 +591,15 @@ export class Surface {
   /** A touch that began where the surface takes no pointer (SPEC §9.3):
    *  the cells' until its last finger lifts. */
   private throughTouch = false;
+  /** Where that touch goes: the window below that takes the pointer where
+   * it began, or null, the cells (SPEC §9.3). */
+  private throughTo: Surface | null = null;
+  /** A touch a window above passes through to this one (`touchFrom`),
+   * from its first finger's touch to the last one's lift. */
+  private relayed: Relayed | null = null;
+  /** The last tap made of such a touch, for the next one's place in a run
+   * of clicks. */
+  private relayedTap: { x: number; y: number; time: number; count: number } | null = null;
   /** One cell, in CSS pixels: a drag's detail counts cells (SPEC §9.1). */
   private cellW = 9;
   private cellH = 17;
@@ -1271,6 +1327,7 @@ export class Surface {
   }
 
   destroy() {
+    this.endThrough();
     this.setFit(null);
     this.endPlacement();
     this.dropDrag();
@@ -2510,6 +2567,8 @@ export class Surface {
     if (this.engagedForHold) return false;
     this.touchTarget = el;
     this.touchRoutes = {};
+    // A touch from a window above has no pan of the browser's here.
+    if (this.relayed) return true;
     // The browser's own pan, for a scroll that snaps: panned step by step,
     // it would jump from target to target ahead of the finger.
     if (this.snapsNatively(el, ...mainAxis(dx, dy), pans)) return false;
@@ -2539,6 +2598,7 @@ export class Surface {
    * One on an element a long press drags is, for that long press alone. */
   private engages(e: TouchEvent): boolean {
     this.engagedForHold = false;
+    if (this.relayed) return true;
     if ((!this.axes && this.inScroller(e.target)) || !this.pansFreely(e.target)) return true;
     return (this.engagedForHold = !this.detachedState && !e.altKey && !!this.holdTarget(e.composedPath()));
   }
@@ -3035,26 +3095,166 @@ export class Surface {
   }
 
   /**
-   * A touch where the surface takes no pointer is the cells' (SPEC §9.3):
-   * its events go to the terminal's touch there, and the surface hears
-   * nothing of it: no press, click, focus or long press. Registered before
-   * the surface's own touch listeners, which it stops.
+   * A touch where the surface takes no pointer passes through it (SPEC
+   * §9.3), to the topmost window below that takes the pointer there, or
+   * else to the cells: its events go to that window (`touchFrom`) or to
+   * the terminal's touch, and this surface hears nothing of it: no press,
+   * click, focus or long press. Where it began decides, to its last
+   * finger's lift. Registered before the surface's own touch listeners,
+   * which it stops.
    */
   private passTouches(d: Document) {
     for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
       d.addEventListener(type, (ev) => {
         const e = ev as TouchEvent;
+        // A touch another window passes through to this one is its own.
+        if (!e.isTrusted && this.relayed) return;
+        // A touch with no finger from before: one that passed through and
+        // whose end was never heard (its node went) is over.
+        if (type === "touchstart" && e.touches.length === e.changedTouches.length) this.endThrough();
         if (type === "touchstart" && !this.throughTouch) {
           const t = e.touches.length === 1 ? e.touches[0] : undefined;
           this.throughTouch = !!t && !this.takesAt(t.target);
+          if (t && this.throughTouch) {
+            const r = this.frame.getBoundingClientRect();
+            this.throughTo = this.host.touchBelow(r.left + t.clientX, r.top + t.clientY, this);
+          }
         }
         if (!this.throughTouch) return;
         e.stopImmediatePropagation();
         if (e.cancelable) e.preventDefault();
-        this.host.touchCells(e, this.frame);
-        if ((type === "touchend" || type === "touchcancel") && e.touches.length === 0) this.throughTouch = false;
+        if (this.throughTo) this.throughTo.touchFrom(e, this.frame);
+        else this.host.touchCells(e, this.frame);
+        if ((type === "touchend" || type === "touchcancel") && e.touches.length === 0) {
+          this.throughTouch = false;
+          this.throughTo = null;
+        }
       }, { capture: true, passive: false });
     }
+  }
+
+  /** A touch that passes through this window ends here, unheard: the
+   * window it went to loses it, as it loses one the browser cancels. */
+  private endThrough() {
+    if (this.throughTouch) this.throughTo?.touchLost();
+    this.throughTouch = false;
+    this.throughTo = null;
+  }
+
+  /**
+   * A touch's event from a window above this one, which takes no pointer
+   * where the touch began, while this is the topmost below it that does
+   * (SPEC §9.3). The browser sends the whole touch to the frame it landed
+   * in, so it is made again here, at the same points of the page: the
+   * touch event, on the element under the finger where it touched, with
+   * the pointer event that comes before it, and after a lift the surface
+   * did not cancel, the mouse events and the click a tap ends with
+   * (`tapFrom`). From there it is this surface's touch, and what it does
+   * with its own it does with this one: a tap, a long press, a pan, a
+   * drag and a gesture. It pans by its own scroll alone, never the
+   * browser's.
+   */
+  touchFrom(e: TouchEvent, from: HTMLIFrameElement) {
+    const win = this.frame.contentWindow as (Window & typeof globalThis) | null;
+    if (!win || !this.frame.isConnected) return;
+    const a = from.getBoundingClientRect();
+    const b = this.frame.getBoundingClientRect();
+    const r = (this.relayed ??= { targets: new Map(), first: -1, x: 0, y: 0, time: 0, far: false, many: false, cancelled: false, down: [] });
+    const at = (t: Touch): RelayedTouch => {
+      const x = a.left + t.clientX - b.left;
+      const y = a.top + t.clientY - b.top;
+      let target = r.targets.get(t.identifier);
+      if (!target) r.targets.set(t.identifier, (target = this.doc.elementFromPoint(x, y) ?? this.doc.documentElement));
+      return {
+        identifier: t.identifier, target, clientX: x, clientY: y, pageX: x + win.scrollX, pageY: y + win.scrollY,
+        screenX: t.screenX, screenY: t.screenY, radiusX: t.radiusX, radiusY: t.radiusY, rotationAngle: t.rotationAngle, force: t.force,
+      };
+    };
+    const changed = Array.from(e.changedTouches, at);
+    const touches = Array.from(e.touches, at);
+    const lead = changed[0];
+    if (!lead) return;
+    const start = e.type === "touchstart";
+    if (r.first < 0) {
+      // One that began before this window was the one below does nothing.
+      if (!start) {
+        this.relayed = null;
+        return;
+      }
+      r.first = lead.identifier;
+      r.x = a.left + e.changedTouches[0]!.clientX;
+      r.y = a.top + e.changedTouches[0]!.clientY;
+      r.time = win.performance.now();
+    }
+    r.down = touches;
+    const keys = { shiftKey: e.shiftKey, ctrlKey: e.ctrlKey, altKey: e.altKey, metaKey: e.metaKey };
+    const prevented = this.relay(win, e.type, changed, touches, r.first, keys);
+    if (touches.length > 1) r.many = true;
+    if (start && prevented) r.cancelled = true;
+    if (e.type === "touchmove") {
+      const t = Array.from(e.changedTouches).find((t) => t.identifier === r.first);
+      if (t && Math.hypot(a.left + t.clientX - r.x, a.top + t.clientY - r.y) >= DRAG_SLOP) r.far = true;
+    }
+    if (start || e.type === "touchmove") return;
+    for (const t of changed) r.targets.delete(t.identifier);
+    if (touches.length) return;
+    this.relayed = null;
+    // The lift of a lone finger that stayed within the slop, sooner than a
+    // long press, and was not cancelled: a tap.
+    if (e.type === "touchend" && !r.many && !r.far && !r.cancelled && !prevented && win.performance.now() - r.time < LONG_PRESS_MS) {
+      this.tapFrom(win, lead, keys);
+    }
+  }
+
+  /** The window above that passed a touch through is gone, or never told
+   * of the touch's end: it is cancelled here, as the browser cancels one. */
+  touchLost() {
+    const r = this.relayed;
+    const win = this.frame.contentWindow as (Window & typeof globalThis) | null;
+    this.relayed = null;
+    if (!r?.down.length || !win || !this.frame.isConnected) return;
+    this.relay(win, "touchcancel", r.down, [], r.first, {});
+  }
+
+  /** One event of a touch made in this document (`touchFrom`): each
+   * changed finger's pointer event, then the touch event, on the element
+   * the first of them touched. Whether the touch event was cancelled. */
+  private relay(win: Window & typeof globalThis, type: string, changed: RelayedTouch[], touches: RelayedTouch[], first: number, keys: EventModifierInit): boolean {
+    const init = { bubbles: true, cancelable: true, composed: true, ...keys };
+    const kind = ({ touchstart: "pointerdown", touchmove: "pointermove", touchend: "pointerup", touchcancel: "pointercancel" } as const)[type as "touchstart"];
+    const down = type === "touchstart" || type === "touchmove";
+    for (const t of changed) {
+      t.target.dispatchEvent(new win.PointerEvent(kind, {
+        ...init, pointerId: RELAYED_POINTER + t.identifier, pointerType: "touch", isPrimary: t.identifier === first,
+        button: type === "touchmove" ? -1 : 0, buttons: down ? 1 : 0, clientX: t.clientX, clientY: t.clientY, screenX: t.screenX, screenY: t.screenY,
+      }));
+    }
+    // Not a TouchEvent of the browser's making: not every browser lets a
+    // page make one, and what reads it here reads only these.
+    const ev = new win.Event(type, init);
+    for (const [k, v] of Object.entries({ touches, targetTouches: touches, changedTouches: changed, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, ...keys })) {
+      Object.defineProperty(ev, k, { value: v });
+    }
+    changed[0]!.target.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  }
+
+  /** The mouse events and the click the browser makes of a tap, for one it
+   * made none of (`touchFrom`), on what is under the finger where it
+   * lifted: the surface's press, focus and click follow from them as from
+   * the browser's. */
+  private tapFrom(win: Window & typeof globalThis, t: RelayedTouch, keys: EventModifierInit) {
+    const el = this.doc.elementFromPoint(t.clientX, t.clientY);
+    if (!el || !this.takesAt(el)) return;
+    const now = win.performance.now();
+    const last = this.relayedTap;
+    const again = last && now - last.time < TAP_RUN_MS && Math.hypot(t.clientX - last.x, t.clientY - last.y) < 2 * DRAG_SLOP;
+    const count = again ? last.count + 1 : 1;
+    this.relayedTap = { x: t.clientX, y: t.clientY, time: now, count };
+    const at = { bubbles: true, cancelable: true, composed: true, ...keys, detail: count, button: 0, clientX: t.clientX, clientY: t.clientY, screenX: t.screenX, screenY: t.screenY };
+    el.dispatchEvent(new win.MouseEvent("mousedown", { ...at, buttons: 1 }));
+    el.dispatchEvent(new win.MouseEvent("mouseup", at));
+    el.dispatchEvent(new win.PointerEvent("click", { ...at, pointerId: RELAYED_POINTER + t.identifier, pointerType: "touch", isPrimary: true }));
   }
 
   // --- Presses with Alt (SPEC §9.2) ---------------------------------------
