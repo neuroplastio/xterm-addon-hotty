@@ -12,7 +12,8 @@ import { read } from "./msgpack.ts";
 /** How far a touch moves, in CSS pixels, before it is a drag, not a tap. */
 export const DRAG_SLOP = 8;
 /** A touch held still this long before it moves is a long press, which
- * never becomes a drag (SPEC §9.1); as long as a tap may last. */
+ * becomes a drag only where an element asks (`data-drag="hold"`, SPEC
+ * §9.1); as long as a tap may last. */
 export const LONG_PRESS_MS = 500;
 /** A fling's speed is multiplied by this every millisecond. */
 const FLING_DECAY = 0.996;

@@ -294,6 +294,15 @@ runs programs for whoever connects.
   click where it began. A long press, or Alt held at the touch, never
   drags. Any other touch pans as below.
 
+  With `hold` in the element's `data-drag`, a long press drags it too
+  (SPEC §9.1): held within the 8 px slop for 500 ms, or until the
+  browser's own long press if that comes first, the touch reports `press`
+  and `dragstart` and is the drag's to its lift, which is no click. The
+  long press is then no `contextmenu`, unless an element with
+  `contextmenu` is nearer the touched one. A lone finger's only, as every
+  long press here; before it, the touch pans or drags as above. A 0.11
+  session reads no `data-drag`.
+
   Each finger is decided on its own, while every other finger down drags
   or is still undecided (hotty 0.10, SPEC §9.1): it taps, long-presses or
   drags, and never pans. Each touch drag's events carry `finger`, the

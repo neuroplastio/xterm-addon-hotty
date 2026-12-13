@@ -180,6 +180,16 @@ export class Fingers {
     for (const f of this.fingers.values()) if (f.mode === "wait") f.mode = "taken";
   }
 
+  /** Finger `id`, alone and still undecided, is held as a long press that
+   * drags (SPEC §9.1): `start` begins its drag, and says whether it did.
+   * It is a drag to its lift then. */
+  hold(id: number, start: (finger: number, begin: TouchBegin, at: Point) => boolean): boolean {
+    const f = this.fingers.get(id);
+    if (!f || f.mode !== "wait" || this.gesture || this.over || !start(f.slot, f.begin, f.at)) return false;
+    f.mode = "drag";
+    return true;
+  }
+
   private slot(): number {
     const used = new Set([...this.fingers.values()].map((f) => f.slot));
     let n = 0;

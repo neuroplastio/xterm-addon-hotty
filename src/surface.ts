@@ -196,6 +196,9 @@ interface Drag {
   pointer: number;
   /** A touch drag's finger: the lowest number no finger down holds. */
   finger?: number;
+  /** A long press began it (`data-drag="hold"`, SPEC §9.1): its lift is
+   * no click. */
+  held?: boolean;
   button?: number;
   start: string;
   steps: Steps | null;
@@ -221,6 +224,21 @@ interface Drag {
   /** The `to` last told, or the one it began with; null where nothing asks
    * where it is heading. */
   aim: string | null;
+}
+
+/** A touch that may be held as a long press (SPEC §9.1): where it began,
+ * the element that takes it, and the keys held then. `drag`: the element
+ * is dragged by it (`data-drag="hold"`), as touched at `touched`. */
+interface LongPress {
+  id: number;
+  x: number;
+  y: number;
+  el: Element;
+  mods: number | undefined;
+  timer: ReturnType<typeof setTimeout> | null;
+  done: boolean;
+  drag?: boolean;
+  touched?: Element;
 }
 
 /** A touch's pointer, whose events have the moves the browser coalesced
@@ -490,6 +508,9 @@ export class Surface {
   /** The kind of pointer of the input under way: `mouse`, `pen` or
    * `touch`; "" from the keyboard. */
   private via = "";
+  /** Where the page scrolls: the touch under way is kept from the browser
+   * only for the long press that would drag its element. */
+  private engagedForHold = false;
   /** The wheel an element with `wheel` takes: its pixels summed
    * since the last `wheel` sent, and the frame that sends them. */
   /** The element the wheel gesture under way is for (`wheelFor`). */
@@ -507,7 +528,7 @@ export class Surface {
   /** A touch that may become a long press on an element that takes it
    * (SPEC §9.1): where and when it began, and the timer that makes it one.
    * `done` once it has: the touch is the surface's to its lift. */
-  private longPress: { id: number; x: number; y: number; el: Element; mods: number | undefined; timer: ReturnType<typeof setTimeout> | null; done: boolean } | null = null;
+  private longPress: LongPress | null = null;
   private buttonHold: ButtonHold | null = null;
   private suppressMouse = false;
   private mismatchedButton = false;
@@ -2354,7 +2375,7 @@ export class Surface {
     }
     this.dragReleased = true;
     setTimeout(() => (this.dragReleased = false), 0);
-    if (d.button === undefined && at && this.draggedAt(at) === d.start) this.reportClick(ancestry(at), d.clicks, mods, [x, y]);
+    if (d.button === undefined && !d.held && at && this.draggedAt(at) === d.start) this.reportClick(ancestry(at), d.clicks, mods, [x, y]);
   }
 
   /** The browser took the pointer away before the release. */
@@ -2484,6 +2505,9 @@ export class Surface {
     const el = begin.target && isElement(begin.target) ? begin.target : null;
     const pans = this.allowedPans(el);
     if (this.blocks(pans, dx, dy) && this.touchDragStart(e, begin, finger, at)) return "drag";
+    // A touch kept only for the long press that would drag it: the pan is
+    // the browser's, as it is where the surface leaves a touch alone.
+    if (this.engagedForHold) return false;
     this.touchTarget = el;
     this.touchRoutes = {};
     // The browser's own pan, for a scroll that snaps: panned step by step,
@@ -2509,6 +2533,28 @@ export class Surface {
   private claimTouchDrag(dx: number, dy: number, e: TouchEvent, begin: TouchBegin, finger: number, at: Point): boolean {
     const el = begin.target && isElement(begin.target) ? begin.target : null;
     return this.blocks(this.allowedPans(el), dx, dy) && this.touchDragStart(e, begin, finger, at);
+  }
+
+  /** Where the page scrolls: whether a touch is the surface's to decide.
+   * One on an element a long press drags is, for that long press alone. */
+  private engages(e: TouchEvent): boolean {
+    this.engagedForHold = false;
+    if ((!this.axes && this.inScroller(e.target)) || !this.pansFreely(e.target)) return true;
+    return (this.engagedForHold = !this.detachedState && !e.altKey && !!this.holdTarget(e.composedPath()));
+  }
+
+  /** The element a long press of a touch along `path` drags (SPEC §9.1):
+   * the nearest with `drag` in its `data-on`, where it has an id and
+   * `hold` in its `data-drag`, and no element with `contextmenu` is
+   * nearer. A 0.11 session reads no `data-drag`. */
+  private holdTarget(path: EventTarget[]): Element | undefined {
+    if (!this.host.speaks012()) return undefined;
+    for (const el of path) {
+      if (!isElement(el)) continue;
+      if (listens(el, "drag")) return el.getAttribute("id") && dragsOn(el, "hold") ? el : undefined;
+      if (listens(el, "contextmenu")) return undefined;
+    }
+    return undefined;
   }
 
   /** Whether a first move of dx, dy goes no way the touch-action pans: a
@@ -2559,10 +2605,10 @@ export class Surface {
    * in and has an id, in a surface not detached. It presses at this moment
    * as a mouse does: `press`, then `dragstart`, both for where it began,
    * then what the press causes; then a `drag` if the finger is by now over
-   * another element.
+   * another element. `held`: the long press itself began it.
    */
-  private touchDragStart(e: TouchEvent, begin: TouchBegin, finger: number, at: Point): boolean {
-    if (this.detachedState || begin.altKey || e.timeStamp - begin.time >= LONG_PRESS_MS) return false;
+  private touchDragStart(e: TouchEvent, begin: TouchBegin, finger: number, at: Point, held = false): boolean {
+    if (this.detachedState || begin.altKey || (!held && e.timeStamp - begin.time >= LONG_PRESS_MS)) return false;
     const el = begin.target && isElement(begin.target) ? begin.target : null;
     let start: Element | null = null;
     for (let n = el; n; n = n.parentElement) {
@@ -2581,7 +2627,7 @@ export class Surface {
     // The touch's own events have its start as their target, so the
     // press's path is the touched element's.
     this.reportPress(e, el, [begin.x, begin.y]);
-    const d: Drag = { pointer: NaN, finger, start: id, steps: stepsOf(start!), target: id, c, r, mods, step: {}, tstep: {}, clicks: 1, ...this.feedbackFor(start!, begin.x, begin.y, begin.time) };
+    const d: Drag = { pointer: NaN, finger, held, start: id, steps: stepsOf(start!), target: id, c, r, mods, step: {}, tstep: {}, clicks: 1, ...this.feedbackFor(start!, begin.x, begin.y, begin.time) };
     d.step = this.stepIn(d, begin.x, begin.y);
     d.path = this.pathFor(start!, d, begin.time, false);
     this.touchDrags.set(finger, d);
@@ -3321,6 +3367,12 @@ export class Surface {
     if (down === null) return;
     const pointer = (e as PointerEvent).pointerType;
     const touch = pointer === "touch" || (down?.type === "touch" && !pointer);
+    // The browser's own long press on an element it drags: the same hold.
+    if (touch && this.longPress?.drag) {
+      e.preventDefault();
+      this.longPressed(this.longPress);
+      return;
+    }
     if (this.detachedState || e.shiftKey || e.altKey || !(touch || e.button === 2) || this.drag) return;
     const el = this.buttonTarget(e.composedPath(), 2);
     if (!el || !touch) return;
@@ -3341,24 +3393,46 @@ export class Surface {
    * so the surface times it. The touch is then the surface's to its lift:
    * it scrolls nothing (`Touch.take`) and its lift is cancelled, so the
    * browser makes no click of it. Shift or Alt held at the touch is the
-   * terminal's (§9.2).
+   * terminal's (§9.2). Over an element a long press drags
+   * (`holdTarget`), the long press is its drag instead, with Shift too.
    */
   private longPressStart(e: TouchEvent) {
     this.endLongPress();
     const t = e.touches.length === 1 ? e.touches[0] : undefined;
-    if (!t || this.detachedState || e.shiftKey || e.altKey) return;
-    const el = this.buttonTarget(e.composedPath(), 2);
+    if (!t || this.detachedState || e.altKey) return;
+    const path = e.composedPath();
+    const drag = this.holdTarget(path);
+    const el = drag ?? (e.shiftKey ? undefined : this.buttonTarget(path, 2));
     if (!el) return;
-    const lp = { id: t.identifier, x: t.clientX, y: t.clientY, el, mods: modsOf(e), timer: null as ReturnType<typeof setTimeout> | null, done: false };
-    lp.timer = setTimeout(() => {
-      lp.timer = null;
-      if (this.longPress !== lp || this.detachedState || !el.isConnected) return;
-      lp.done = true;
+    const touched = path.find(isElement);
+    const lp: LongPress = { id: t.identifier, x: t.clientX, y: t.clientY, el, mods: modsOf(e), timer: null, done: false, drag: !!drag, touched };
+    lp.timer = setTimeout(() => this.longPressed(lp), LONG_PRESS_MS);
+    this.longPress = lp;
+  }
+
+  /** The host takes the touch as a long press: a `contextmenu`, or the
+   * drag of an element that asked for one (SPEC §9.1). */
+  private longPressed(lp: LongPress) {
+    if (lp.timer) clearTimeout(lp.timer);
+    lp.timer = null;
+    if (this.longPress !== lp || lp.done || this.detachedState || !lp.el.isConnected) return;
+    lp.done = true;
+    if (!lp.drag) {
       this.finger?.take();
       const [c, r] = this.cellAt(lp.x, lp.y);
-      this.reportContext(el, { c, r, mods: lp.mods }, [lp.x, lp.y]);
-    }, LONG_PRESS_MS);
-    this.longPress = lp;
+      this.reportContext(lp.el, { c, r, mods: lp.mods }, [lp.x, lp.y]);
+      return;
+    }
+    // No event of the touch's is at hand: the press is the touched
+    // element's, now, with the keys held when it touched.
+    const touched = lp.touched?.isConnected ? lp.touched : lp.el;
+    const path = ancestry(touched);
+    const now = performanceNow(this.doc);
+    const dragged = this.finger?.hold(lp.id, (finger, begin, at) => {
+      const e = { timeStamp: now, target: touched, composedPath: () => path, shiftKey: begin.shiftKey, ctrlKey: begin.ctrlKey, altKey: begin.altKey, metaKey: begin.metaKey };
+      return this.touchDragStart(e as unknown as TouchEvent, { ...begin, target: touched }, finger, at, true);
+    });
+    if (!dragged) this.endLongPress();
   }
 
   private longPressMove(e: TouchEvent) {
@@ -3655,7 +3729,7 @@ export class Surface {
       },
       // Where the page scrolls, the browser pans it from a touch the
       // surface leaves alone.
-      this.host.pageScrolls ? (e) => (!this.axes && this.inScroller(e.target)) || !this.pansFreely(e.target) : undefined,
+      this.host.pageScrolls ? (e) => this.engages(e) : undefined,
     );
     // The frame's own focus gives no keyboard: an element in it that takes
     // focus does (`onFocusIn`), or the program (SPEC §10.1).
@@ -4687,6 +4761,11 @@ function nearestWith(target: EventTarget | null, what: string): Element | null {
 /** Whether `el`'s `data-on` lists `what`. */
 function listens(el: Element, what: string): boolean {
   return (el.getAttribute("data-on") ?? "").split(/\s+/).includes(what);
+}
+
+/** Whether `el`'s `data-drag` lists `what` (SPEC §9.1). */
+function dragsOn(el: Element, what: string): boolean {
+  return (el.getAttribute("data-drag") ?? "").split(/\s+/).includes(what);
 }
 
 /** The steps of a drag of `el`, from its `data-steps` when the drag starts

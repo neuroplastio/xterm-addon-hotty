@@ -440,6 +440,119 @@ test.describe("§9.1: a touch drags where touch-action allows no pan its way", (
     await expect.poll(() => box.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
     expect(evs((await take(page)).msgs)).toEqual([]);
   });
+
+  /** A list in a box that scrolls: each row dragged by a long press, with
+   * a context menu and a click of its own. */
+  const LIST =
+    `<style>body{margin:0}#box{height:calc(3*var(--hotty-cell-h));overflow:auto}#box>div{height:calc(2*var(--hotty-cell-h));width:calc(20*var(--hotty-cell-w))}</style>` +
+    `<div id=box>${[1, 2, 3, 4, 5].map((i) => `<div id=r${i} data-on="drag drop click contextmenu" data-drag=hold>row ${i}</div>`).join("")}</div>`;
+
+  async function list(page: Page) {
+    await send(page, { a: "doc", s: "x", scroll: "1", q: "2" }, LIST);
+    await send(page, { a: "place", s: "x", c: "30", r: "3", q: "2" });
+    await take(page);
+    return (await surface(page, "x").locator("#r1").boundingBox())!;
+  }
+
+  test(`data-drag="hold": a touch held on the element is its drag, with no contextmenu, and its lift is no click`, async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "touch input comes from CDP");
+    const r = await list(page);
+    const box = surface(page, "x").locator("#box");
+    const f = await finger(page);
+    const got = async () => evs((await take(page)).msgs).map((e) => [e[1], e[2], e[3]]);
+    // Held still: the long press picks the row up, before any move.
+    await f.down(r.x + 10, r.y + 5);
+    await page.waitForTimeout(700);
+    expect(await got()).toEqual([["dragstart", "r1", { c: 1, r: 0, finger: 0, pointer: "touch" }]]);
+    // Down the list, the way a swipe would have scrolled it: the drag's.
+    await f.move(0, r.height);
+    expect((await got()).map((e) => [e[0], e[1]])).toEqual([["drag", "r2"]]);
+    await f.up();
+    expect((await got()).map((e) => [e[0], e[1]])).toEqual([["dragend", "r2"]]);
+    expect(await box.evaluate((el) => el.scrollTop)).toBe(0);
+    // Held and let go where it was: a drag that went nowhere, and no click.
+    await f.down(r.x + 10, r.y + 5);
+    await page.waitForTimeout(700);
+    await f.up();
+    await page.waitForTimeout(100);
+    expect(await got()).toEqual([
+      ["dragstart", "r1", { c: 1, r: 0, finger: 0, pointer: "touch" }],
+      ["dragend", "r1", { c: 1, r: 0, finger: 0 }],
+    ]);
+  });
+
+  test(`data-drag="hold": a quick swipe on the element pans and drags nothing, and a tap is a click`, async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "touch input comes from CDP");
+    const r = await list(page);
+    const box = surface(page, "x").locator("#box");
+    const f = await finger(page);
+    await f.down(r.x + 10, r.y + r.height - 4);
+    await f.move(0, -20);
+    await f.up();
+    await expect.poll(() => box.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+    // Long after the swipe, too: its long press was never due.
+    await page.waitForTimeout(700);
+    expect(evs((await take(page)).msgs)).toEqual([]);
+    await box.evaluate((el) => (el.scrollTop = 0));
+    await f.down(r.x + 10, r.y + 5);
+    await f.up();
+    await expect.poll(async () => evs((await take(page)).msgs).map((e) => [e[1], e[2]])).toEqual([["click", "r1"]]);
+  });
+
+  test(`data-drag="hold": a touch that moves off before the long press is due is no drag when held there`, async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "touch input comes from CDP");
+    const r = await list(page);
+    const f = await finger(page);
+    await f.down(r.x + 10, r.y + r.height - 4);
+    await f.move(0, -20);
+    await page.waitForTimeout(700);
+    await f.move(0, -6);
+    await f.up();
+    expect(evs((await take(page)).msgs)).toEqual([]);
+  });
+
+  test(`data-drag="hold": a 0.11 session reads none of it, and the long press is the contextmenu`, async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "touch input comes from CDP");
+    await send(page, { a: "q", n: "0", v: "0.11" });
+    const r = await list(page);
+    const f = await finger(page);
+    await f.down(r.x + 10, r.y + 5);
+    await page.waitForTimeout(700);
+    await f.move(0, r.height);
+    await f.up();
+    expect(evs((await take(page)).msgs).filter((e) => e[0] === "x").map((e) => [e[1], e[2]])).toEqual([["contextmenu", "r1"]]);
+  });
+
+  test(`data-drag="hold": where the page scrolls, a swipe on the element is the browser's pan, and a hold still drags`, async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "touch input comes from CDP");
+    await open(page, "?pty=0&scroll=page");
+    await write(page, "top\r\n");
+    await send(page, { a: "doc", s: "x", q: "2" }, `<style>body{margin:0}div{height:calc(2*var(--hotty-cell-h));width:calc(20*var(--hotty-cell-w))}</style><div id=r1 data-on="drag click" data-drag=hold>row 1</div><div id=r2 data-on=drop>row 2</div>`);
+    await send(page, { a: "place", s: "x", c: "30", r: "4", q: "2" });
+    await take(page);
+    const scrollY = () => page.evaluate(() => window.scrollY);
+    const f = await finger(page);
+    let r = (await surface(page, "x").locator("#r1").boundingBox())!;
+    await f.down(r.x + 10, r.y + r.height - 4);
+    await f.move(0, -90);
+    await page.waitForTimeout(150);
+    await f.up();
+    await expect.poll(scrollY).toBeGreaterThan(40);
+    expect(evs((await take(page)).msgs)).toEqual([]);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await expect.poll(scrollY).toBe(0);
+    r = (await surface(page, "x").locator("#r1").boundingBox())!;
+    await f.down(r.x + 10, r.y + 5);
+    await page.waitForTimeout(700);
+    await f.move(0, r.height);
+    await f.up();
+    expect(evs((await take(page)).msgs).map((e) => [e[1], e[2]])).toEqual([
+      ["dragstart", "r1"],
+      ["drag", "r2"],
+      ["dragend", "r2"],
+    ]);
+    expect(await scrollY()).toBe(0);
+  });
 });
 
 test.describe("§9.2: a press with Alt is the program's", () => {
