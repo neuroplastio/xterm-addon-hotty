@@ -1,0 +1,178 @@
+// A touch where the upper of two windows takes no pointer (SPEC §9.3): it
+// passes through to the topmost window below that takes the pointer
+// there, as a mouse's press does, and is that surface's touch from then
+// on: a tap, a long press, a pan and a drag. The finger is the browser's
+// own, from CDP, so these run in Chromium.
+import { expect, test, type Page } from "@playwright/test";
+import { mouseReports, open, screenPoint, send, surface, take, write, type Report } from "./helpers.ts";
+
+test.use({ hasTouch: true });
+test.skip(({ browserName }) => browserName !== "chromium", "a touch inside a surface's frame needs the browser's own finger, from CDP");
+
+/** Surface `lo`, 20×10 cells at the screen's top left, a row or two for
+ * each thing a touch does. */
+const LO =
+  "<style>body{margin:0}body>*{display:block;box-sizing:border-box;width:calc(12*var(--hotty-cell-w));height:var(--hotty-cell-h);border:0;padding:0}" +
+  "#b{height:calc(2*var(--hotty-cell-h))}#box{height:calc(3*var(--hotty-cell-h));overflow:auto}#tall{height:calc(12*var(--hotty-cell-h))}</style>" +
+  "<div id=b data-on=\"click contextmenu\">b</div>" + // rows 0–1
+  "<input id=in>" + // row 2
+  "<div id=d data-on=\"drag drop click\" data-steps=12 style=\"touch-action:none\">d</div>" + // row 3
+  "<div id=h data-on=\"drag click\" data-drag=hold>h</div>" + // row 4
+  "<div id=box><div id=tall>tall</div></div>"; // rows 5–7
+
+/** Surface `hi`, over the same cells and ten columns more: it takes no
+ * pointer but over its own #t, right of `lo`. */
+const HI =
+  "<style>html{pointer-events:none}body{margin:0}#t{pointer-events:auto;position:absolute;top:0;left:calc(24*var(--hotty-cell-w));" +
+  "width:calc(4*var(--hotty-cell-w));height:var(--hotty-cell-h)}</style><div id=t data-on=click>t</div>";
+
+async function stacked(page: Page) {
+  await open(page);
+  await write(page, "\x1b[?1000h\x1b[?1006h\x1b[H");
+  await send(page, { a: "doc", s: "lo", scroll: "1", q: "2" }, LO);
+  await send(page, { a: "place", s: "lo", c: "20", r: "10", q: "2" });
+  await write(page, "\x1b[H");
+  await send(page, { a: "doc", s: "hi", q: "2" }, HI);
+  await send(page, { a: "place", s: "hi", c: "30", r: "10", q: "2" });
+  await take(page);
+}
+
+/** One finger, on the screen's cells. */
+async function finger(page: Page) {
+  const cdp = await page.context().newCDPSession(page);
+  let at = { x: 0, y: 0 };
+  const fire = (type: "touchStart" | "touchMove" | "touchEnd", points: { x: number; y: number }[]) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points });
+  const point = async (c: number, r: number) => {
+    const [x, y] = await screenPoint(page, [c, r]);
+    return { x, y };
+  };
+  return {
+    down: async (c: number, r: number) => {
+      at = await point(c, r);
+      await fire("touchStart", [at]);
+    },
+    /** To the centre of [c, r], in steps of 3 pixels. */
+    move: async (c: number, r: number) => {
+      const from = at;
+      const to = await point(c, r);
+      const n = Math.max(1, Math.ceil(Math.hypot(to.x - from.x, to.y - from.y) / 3));
+      for (let i = 1; i <= n; i++) await fire("touchMove", [{ x: from.x + ((to.x - from.x) * i) / n, y: from.y + ((to.y - from.y) * i) / n }]);
+      at = to;
+    },
+    up: () => fire("touchEnd", []),
+  };
+}
+
+/** What the program heard and read since the last look: each surface event
+ * as "event surface target", but the terminal's `pointer`, and the mouse's
+ * reports. */
+async function look(page: Page): Promise<{ events: string[]; mouse: Report[] }> {
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  const { msgs, raw } = await take(page);
+  const events = msgs.filter((m) => m.get("a") === "ev" && m.get("e") !== "pointer").map((m) => `${m.get("e")} ${m.get("s") ?? ""} ${m.get("t") ?? ""}`.trim());
+  return { events, mouse: mouseReports(raw) };
+}
+
+/** Everything heard until `want` is. */
+async function until(page: Page, want: string): Promise<string[]> {
+  let all: string[] = [];
+  await expect.poll(async () => (all = [...all, ...(await look(page)).events])).toContain(want);
+  return all;
+}
+
+test("a tap is the lower window's where it takes the pointer, the upper one's where that does, and the cells' where neither does", async ({ page }) => {
+  await stacked(page);
+  const f = await finger(page);
+  await f.down(2, 0);
+  await f.up();
+  expect(await until(page, "click lo b")).toEqual(["click lo b"]);
+  await page.waitForTimeout(300);
+  expect(await look(page)).toEqual({ events: [], mouse: [] });
+
+  await f.down(25, 0);
+  await f.up();
+  expect(await until(page, "click hi t")).toEqual(["click hi t"]);
+
+  await f.down(22, 4);
+  await f.up();
+  await page.waitForTimeout(300);
+  expect(await look(page)).toEqual({ events: [], mouse: [["down", 22, 4], ["up", 22, 4]] });
+});
+
+test("a tap on a field below gives it the keyboard", async ({ page }) => {
+  await stacked(page);
+  const f = await finger(page);
+  await f.down(2, 2);
+  await f.up();
+  expect(await until(page, "focus lo in")).toEqual(["focus lo in"]);
+  await page.keyboard.type("ab");
+  await expect(surface(page, "lo").locator("#in")).toHaveValue("ab");
+  expect((await look(page)).mouse).toEqual([]);
+});
+
+test("a long press is the lower window's contextmenu, and its lift is no click", async ({ page }) => {
+  await stacked(page);
+  const f = await finger(page);
+  await f.down(2, 1);
+  await page.waitForTimeout(700);
+  expect((await look(page)).events).toEqual(["contextmenu lo b"]);
+  await f.up();
+  await page.waitForTimeout(300);
+  expect(await look(page)).toEqual({ events: [], mouse: [] });
+});
+
+test("a pan scrolls the box under the finger in the lower window", async ({ page }) => {
+  await stacked(page);
+  const f = await finger(page);
+  const box = surface(page, "lo").locator("#box");
+  await f.down(2, 7);
+  await f.move(2, 5);
+  await f.up();
+  await expect.poll(() => box.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+  await page.waitForTimeout(300);
+  expect(await look(page)).toEqual({ events: [], mouse: [] });
+});
+
+test("a touch drags an element of the lower window, and one held there drags an element with hold in its data-drag", async ({ page }) => {
+  await stacked(page);
+  const f = await finger(page);
+  await f.down(2, 3);
+  await f.move(8, 3);
+  let got = (await look(page)).events;
+  expect(got[0]).toBe("dragstart lo d");
+  expect(got.length).toBeGreaterThan(1);
+  expect(new Set(got.slice(1))).toEqual(new Set(["drag lo d"]));
+  await f.up();
+  // Lifted on the element it began on, the drag is a click too (§9.1).
+  expect((await look(page)).events).toEqual(["dragend lo d", "click lo d"]);
+
+  // Swiped, the element a long press drags pans; held, it is dragged.
+  await f.down(2, 4);
+  await f.move(8, 4);
+  await f.up();
+  await page.waitForTimeout(700);
+  expect((await look(page)).events).toEqual([]);
+  await f.down(2, 4);
+  await page.waitForTimeout(700);
+  expect((await look(page)).events).toEqual(["dragstart lo h"]);
+  await f.move(2, 3);
+  expect((await look(page)).events).toEqual(["drag lo d"]);
+  await f.up();
+  await page.waitForTimeout(300);
+  expect(await look(page)).toEqual({ events: ["dragend lo d"], mouse: [] });
+});
+
+test("the upper window goes while a touch passes through it: the lower one's drag ends cut, and the next touch is its own", async ({ page }) => {
+  await stacked(page);
+  const f = await finger(page);
+  await f.down(2, 3);
+  await f.move(8, 3);
+  await look(page);
+  await send(page, { a: "del", s: "hi" });
+  await expect.poll(async () => (await look(page)).events).toEqual(["dragend lo"]);
+  await f.up();
+  await f.down(2, 0);
+  await f.up();
+  expect(await until(page, "click lo b")).toEqual(["click lo b"]);
+});
