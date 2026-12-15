@@ -42,6 +42,18 @@ export function isUrlAttr(name: string): boolean {
   return URL_ATTRS.has(name.toLowerCase());
 }
 
+/** What the WHATWG URL parser strips before reading a scheme: leading and
+ * trailing C0 controls and spaces, plus ASCII tabs and newlines anywhere. */
+export function normalizeUrlForScheme(value: string): string {
+  return value.replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, "").replace(/[\t\n\r]+/g, "");
+}
+
+/** Whether a URL carries a script-executing scheme (`javascript:` or
+ * `vbscript:`), after the same control stripping the URL parser performs. */
+export function isScriptUrl(value: string): boolean {
+  return /^(?:javascript|vbscript):/i.test(normalizeUrlForScheme(value));
+}
+
 function isCss(mime: string): boolean {
   return mime.split(";", 1)[0]!.trim().toLowerCase() === "text/css";
 }
@@ -113,7 +125,7 @@ export class Store {
    * different policies) nothing from the network is allowed. */
   rewriteCss(css: string, names: Set<string>, ctx?: UrlContext): string {
     const one = (raw: string, d: Directive[]): string => {
-      const v = raw.trim();
+      const v = normalizeUrlForScheme(raw);
       if (/^cid:/i.test(v)) {
         names.add(v.slice(4));
         return this.url(v.slice(4), d.includes("style-src")) ?? INVALID;
@@ -135,7 +147,7 @@ export class Store {
   /** Resolves one attribute value; `names` collects the resources it names.
    * `d` is the directive that covers the attribute, if it fetches. */
   resolveUrl(value: string, names: Set<string>, ctx?: UrlContext, d?: Directive | null): string {
-    const v = value.trim();
+    const v = normalizeUrlForScheme(value);
     if (/^cid:/i.test(v)) {
       const name = v.slice(4);
       names.add(name);

@@ -8,7 +8,10 @@
 // free of things that could navigate, load or steal focus.
 
 import { directiveFor } from "./network.ts";
-import { INVALID, isUrlAttr, type Store, type UrlContext } from "./resources.ts";
+import { INVALID, isScriptUrl, isUrlAttr, type Store, type UrlContext } from "./resources.ts";
+
+const XLINK_NS = "http://www.w3.org/1999/xlink";
+const HTML_NS = "http://www.w3.org/1999/xhtml";
 
 /** Elements that never enter a surface. */
 const DROP = new Set(["script", "iframe", "frame", "frameset", "object", "embed", "applet", "base", "meta", "portal", "fencedframe"]);
@@ -68,7 +71,7 @@ export class Resolver {
     for (const a of Array.from(el.attributes)) {
       const n = a.name.toLowerCase();
       if (n.startsWith("on") || DROP_ATTRS.has(n)) {
-        el.removeAttribute(a.name);
+        el.removeAttributeNode(a);
       } else if (isUrlAttr(n) || n === "style") {
         this.set(el, a.name, a.value);
       }
@@ -138,9 +141,13 @@ export class Resolver {
     // Links keep their href, resolved by the browser against the document's
     // base, so they show and copy as the links they are. They never navigate:
     // clicks are events (SPEC §9), and the sandbox has no allow-popups.
-    if ((el.localName === "a" || el.localName === "area") && n === "href") live = value;
+    // Script schemes are still replaced with `about:invalid` in the live DOM
+    // as defence in depth when the iframe carries `allow-scripts` (WebKit
+    // bug 218086); `remember` keeps the program's value for `click` events.
+    if ((el.localName === "a" || el.localName === "area") && n === "href") live = isScriptUrl(value) ? INVALID : value;
     try {
-      el.setAttribute(name, live);
+      if (n === "xlink:href" && el.namespaceURI !== HTML_NS) el.setAttributeNS(XLINK_NS, name, live);
+      else el.setAttribute(name, live);
     } catch {
       return; // an invalid attribute name from the parser's point of view
     }
@@ -149,9 +156,11 @@ export class Resolver {
   }
 
   remove(el: Element, name: string): void {
+    const n = name.toLowerCase();
+    if (n === "xlink:href" && el.namespaceURI !== HTML_NS) el.removeAttributeNS(XLINK_NS, "href");
     el.removeAttribute(name);
     this.orig.get(el)?.delete(name);
-    this.own.get(el)?.delete(name.toLowerCase());
+    this.own.get(el)?.delete(n);
   }
 
   /** A `<style>`'s CSS as the program wrote it. */

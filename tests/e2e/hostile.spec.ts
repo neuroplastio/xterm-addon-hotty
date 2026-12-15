@@ -54,6 +54,8 @@ test("script, requests, navigation, popups and focus theft all fail", async ({ p
   <a id="link" href="${L("nav")}" ping="${L("ping")}">link</a>
   <a id="blank" href="${L("blank")}" target="_blank">blank</a>
   <a id="js" href="javascript:parent.document.title='pwned-js'">js</a>
+  <a id="tab-js" href="java&#x09;script:parent.document.title='pwned-tab'">tab-js</a>
+  <svg width="20" height="20"><a id="svg-js" xlink:href="javascript:parent.document.title='pwned-svg-js'"><rect width="20" height="20"/></a></svg>
   <form id="f" action="${L("form")}" method="post"><input name="a" value="1"><button id="go">go</button></form>
 </body>`;
   await send(page, { a: "doc", s: "h", q: "2" }, doc);
@@ -95,6 +97,10 @@ test("script, requests, navigation, popups and focus theft all fail", async ({ p
       .filter((h) => !/^<meta charset="utf-8">$|^<meta http-equiv="Content-Security-Policy"|^<base href="[^"]*">$/.test(h)),
     handlers: [...root.querySelectorAll("*")].flatMap((el) => [...el.attributes].filter((a) => a.name.startsWith("on")).map((a) => a.name)),
     ping: root.querySelector("#link")?.getAttribute("ping") ?? null,
+    jsHref: root.querySelector("#js")?.getAttribute("href") ?? null,
+    tabJsHref: root.querySelector("#tab-js")?.getAttribute("href") ?? null,
+    svgJsHref: root.querySelector("#svg-js")?.getAttributeNS("http://www.w3.org/1999/xlink", "href") ?? null,
+    sandbox: root.ownerDocument.defaultView?.frameElement?.getAttribute("sandbox") ?? null,
     fixed: (() => {
       const r = root.querySelector("#fixed")!.getBoundingClientRect();
       return [r.width, r.height];
@@ -104,16 +110,98 @@ test("script, requests, navigation, popups and focus theft all fail", async ({ p
   expect(live.dropped).toEqual([]);
   expect(live.handlers).toEqual([]);
   expect(live.ping).toBeNull();
+  expect(live.jsHref).toBe("about:invalid");
+  expect(live.tabJsHref).toBe("about:invalid");
+  expect(live.svgJsHref).toBe("about:invalid");
+  expect(live.sandbox).toBe("allow-same-origin allow-forms");
   // position: fixed stays inside the surface's own viewport.
   expect(live.fixed).toEqual(live.viewport);
 
-  // The program still hears the user: the link click and the form.
+  // The program still hears the user: the link click, the javascript: link's
+  // original href, and the form.
   const { msgs } = await take(page);
   const evs = msgs.filter((m) => m.get("a") === "ev").map((m) => `${m.get("e")}:${m.get("t")}`);
   expect(evs).toContain("click:link");
+  expect(evs).toContain("click:js");
   expect(evs).toContain("submit:f");
   const link = msgs.find((m) => m.get("e") === "click" && m.get("t") === "link")!;
   expect((link.body as { href: string }).href).toBe(L("nav"));
+  const jsLink = msgs.find((m) => m.get("e") === "click" && m.get("t") === "js")!;
+  expect((jsLink.body as { href: string }).href).toBe("javascript:parent.document.title='pwned-js'");
+});
+
+test("WebKit fallback (allow-scripts): CSP blocks scripts on its own while input keeps working", async ({ page, context }) => {
+  // Simulate WebKit bug 218086: suppress the sandbox probe's event before
+  // any surface is created, forcing the addon onto the allow-scripts fallback.
+  await page.addInitScript(() => {
+    const orig = EventTarget.prototype.dispatchEvent;
+    EventTarget.prototype.dispatchEvent = function (ev: Event) {
+      if (ev.type === "hotty-probe") return true;
+      return orig.call(this, ev);
+    };
+  });
+  await open(page, "?pty=0");
+  const before = await leaks(page);
+  const L = (t: string) => abs(page, t);
+  const doc = `
+<body>
+  <script>parent.document.title = "pwned-fallback-script"</script>
+  <img src="${L("fb-img")}" onerror="parent.document.title='pwned-fallback-onerror'">
+  <a id="js" href="javascript:parent.document.title='pwned-fallback-js'">js</a>
+  <button id="ok">ok</button>
+</body>`;
+  await send(page, { a: "doc", s: "fb", q: "2" }, doc);
+  await send(page, { a: "place", s: "fb", c: "40", r: "6", q: "2" });
+
+  // Verify the fallback sandbox was selected.
+  const sandbox = await page.evaluate(() =>
+    document.querySelector<HTMLIFrameElement>('.hotty-surface[data-surface="fb"] iframe')!.getAttribute("sandbox"),
+  );
+  expect(sandbox).toBe("allow-same-origin allow-forms allow-scripts");
+
+  // Bypass the sanitizer directly on the live iframe document to prove the
+  // parser-inserted CSP alone stops script elements, data: scripts, inline
+  // handlers and javascript: URLs even with allow-scripts set.
+  const violations = await page.evaluate(async () => {
+    const frame = document.querySelector<HTMLIFrameElement>('.hotty-surface[data-surface="fb"] iframe')!;
+    const d = frame.contentDocument!;
+    const blocked: string[] = [];
+    d.addEventListener("securitypolicyviolation", (e) => {
+      blocked.push(e.effectiveDirective || e.violatedDirective);
+    });
+    const inlineScript = d.createElement("script");
+    inlineScript.textContent = `parent.document.title = "pwned-csp-script"`;
+    d.body.append(inlineScript);
+    const dataScript = d.createElement("script");
+    dataScript.src = `data:text/javascript,parent.document.title="pwned-csp-data-script"`;
+    d.body.append(dataScript);
+    const img = d.createElement("img");
+    img.setAttribute("onerror", `parent.document.title = "pwned-csp-onerror"`);
+    img.src = "about:invalid";
+    d.body.append(img);
+    const a = d.createElement("a");
+    a.id = "raw-js";
+    a.setAttribute("href", "javascript:parent.document.title='pwned-csp-js'");
+    a.textContent = "raw";
+    d.body.append(a);
+    await new Promise((r) => setTimeout(r, 100));
+    return blocked;
+  });
+  expect(violations.filter((d) => d.startsWith("script-src")).length).toBeGreaterThanOrEqual(2);
+
+  const d = surface(page, "fb");
+  await d.locator("#raw-js").click();
+  await d.locator("#ok").click();
+  await page.waitForTimeout(300);
+
+  expect(await page.title()).toBe("hotty in xterm.js");
+  expect(context.pages()).toHaveLength(1);
+  const got = (await leaks(page)).slice(before.length).filter((p) => p.startsWith("/leak/hostile/"));
+  expect(got).toEqual([]);
+
+  const { msgs } = await take(page);
+  const evs = msgs.filter((m) => m.get("a") === "ev").map((m) => `${m.get("e")}:${m.get("t")}`);
+  expect(evs).toContain("click:ok");
 });
 
 test("a document that declares contextmenu gets its own event and nothing beyond it", async ({ page, context, browserName }) => {

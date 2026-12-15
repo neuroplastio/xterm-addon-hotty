@@ -6,12 +6,12 @@ document in a sandboxed iframe. It shares no code with hotty-blitz, the
 other implementation, and passes the same conformance vectors. The hotty
 repository's example programs run unchanged in a browser tab.
 
-**Safari (WebKit) is not supported for input**, on iPhone, iPad or Mac:
-surfaces show, but hear no tap, click, gesture or key. The addon listens on
-each surface's document from the page, and WebKit runs no listener on a
-document in a frame sandboxed without scripts
-([WebKit bug 218086](https://bugs.webkit.org/show_bug.cgi?id=218086)). The
-sandbox stays without them (see Security).
+On **Safari and iOS/iPadOS browsers (WebKit)**, WebKit suppresses parent-attached
+event listeners on a document inside an iframe sandboxed without `allow-scripts`
+([WebKit bug 218086](https://bugs.webkit.org/show_bug.cgi?id=218086)). The addon
+probes its first surface frame once and adds `allow-scripts` only on engines that
+exhibit the bug; the sanitizer and the iframe's parser-inserted
+`script-src 'none'` CSP remain as two independent script barriers (see Security).
 
 ```
 npm install @neuroplastio/xterm-addon-hotty @xterm/xterm
@@ -752,7 +752,10 @@ test checks each one (`tests/e2e/hostile.spec.ts`):
 1. **The sanitizer** (`resolver.ts`) works on inert parses. It removes
    `script`, `iframe`, `object`, `embed`, `base`, `meta` and any `link` that
    is not a stylesheet. It also removes `on*`, `srcdoc`, `autofocus` and
-   `ping`. URL attributes resolve to `blob:` for `cid:`, stay as they are for
+   `ping`, and rewrites `javascript:`/`vbscript:` link `href`s (including
+   namespaced `xlink:href` and control-character obfuscations) to
+   `about:invalid` in the live DOM while keeping the program's value for
+   events. URL attributes resolve to `blob:` for `cid:`, stay as they are for
    `data:`, become absolute URLs where the network policy allows them (the
    page's grant and the document's request, both), and fail closed as
    `about:invalid` for everything else. A document's `<base>` and
@@ -760,15 +763,21 @@ test checks each one (`tests/e2e/hostile.spec.ts`):
 2. **The iframe:**
    - `sandbox="allow-same-origin allow-forms"`: no scripts, popups or
      navigation. `allow-forms` is there only so that `submit` fires; the
-     submission is cancelled.
+     submission is cancelled. On engines affected by
+     [WebKit bug 218086](https://bugs.webkit.org/show_bug.cgi?id=218086)
+     (detected once by probing the first surface frame; fails closed), the addon
+     adds `allow-scripts` so parent-attached listeners can run, keeping all
+     other sandbox restrictions intact and relying on the sanitizer and CSP as
+     the two independent script barriers.
    - A CSP `<meta>` written by the parser before any program markup:
-     `default-src 'none'`, with `data:` and `blob:` allowed for images,
-     media and fonts, and the page's `network` grant; inline styles allowed,
-     and `form-action 'none'`. It holds the page's grant on its own: a
-     reference the sanitizer misses reaches nothing the page did not grant.
-     Network URLs inside `cid:` stylesheets are not fetched (a stylesheet
-     resource serves surfaces with different policies); a `<link>` to the
-     stylesheet on the network, or a `<style>`, is.
+     `default-src 'none'`, `script-src 'none'`, `object-src 'none'`, with
+     `data:` and `blob:` allowed for images, media and fonts, and the page's
+     `network` grant; inline styles allowed, and `form-action 'none'`. It holds
+     both script blocking and the page's grant on its own: a script or
+     reference the sanitizer misses cannot run or reach anything the page did
+     not grant. Network URLs inside `cid:` stylesheets are not fetched (a
+     stylesheet resource serves surfaces with different policies); a `<link>`
+     to the stylesheet on the network, or a `<style>`, is.
 
 With the CSP removed, 9 requests get through, all from CSS (`@import`, `url()`
 and `@font-face`). With the sanitizer passing URLs through, the CSP alone

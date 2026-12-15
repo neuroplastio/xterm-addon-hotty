@@ -1,7 +1,7 @@
 // A store belongs to one session (SPEC §7.1, §12).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Store } from "../../src/resources.ts";
+import { INVALID, isScriptUrl, Store } from "../../src/resources.ts";
 import { Assembler } from "../../src/wire.ts";
 
 const bytes = (s: string) => new TextEncoder().encode(s);
@@ -42,5 +42,32 @@ test("only CSS resources resolve in stylesheet positions", async () => {
   store.put("theme", "text/css-invalid", bytes("p {color:red}"));
   assert.equal(resolveStyle(), "about:invalid");
   assert.ok(names.has("theme"));
+  store.clear();
+});
+
+test("script URLs and control-char scheme smuggling fail closed", () => {
+  for (const evil of [
+    "javascript:alert(1)",
+    "JAVASCRIPT:alert(1)",
+    "  javascript:alert(1)",
+    "\x01javascript:alert(1)",
+    "java\tscript:alert(1)",
+    "java\nscript:alert(1)",
+    "java\rscript:alert(1)",
+    "vbscript:msgbox(1)",
+    "\x00\t vb\nscript:x",
+  ]) {
+    assert.equal(isScriptUrl(evil), true, evil);
+  }
+  for (const ok of ["https://example.com", "/path", "#frag", "mailto:a@b", "data:image/png;base64,AA==", "javascript-guide.html"]) {
+    assert.equal(isScriptUrl(ok), false, ok);
+  }
+
+  const store = new Store();
+  const names = new Set<string>();
+  for (const evil of ["\x01javascript:alert(1)", "java\tscript:alert(1)", " \r\nhttp://evil.example/x"]) {
+    assert.equal(store.resolveUrl(evil, names, undefined, null), INVALID, evil);
+  }
+  assert.equal(store.resolveUrl("/local/path", names, undefined, null), "/local/path");
   store.clear();
 });

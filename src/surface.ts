@@ -2,11 +2,17 @@
 //
 // The iframe is same-origin without scripts (`sandbox="allow-same-origin
 // allow-forms"`), so the addon can change its document directly and nothing
-// inside it can run. Its CSP allows `data:` and `blob:` resources, inline
-// styles, and from the network only what the embedder granted (the host's
-// half of the network policy, SPEC §7.2). `allow-forms` is there only so that
-// `submit` fires (a sandbox without it cancels submission before the event);
-// the submission itself is cancelled here and blocked by `form-action 'none'`.
+// inside it can run. WebKit drops parent-attached event listeners on a frame
+// sandboxed without `allow-scripts` (WebKit bug 218086, affecting macOS Safari
+// and all iOS/iPadOS browsers), so a one-time feature probe adds
+// `allow-scripts` only on engines that exhibit that bug; the inert sanitizer
+// (`Resolver`) and the parser-inserted `script-src 'none'` CSP remain as two
+// independent script barriers. Its CSP allows `data:` and `blob:` resources,
+// inline styles, and from the network only what the embedder granted (the
+// host's half of the network policy, SPEC §7.2). `allow-forms` is there only
+// so that `submit` fires (a sandbox without it cancels submission before the
+// event); the submission itself is cancelled here and blocked by `form-action
+// 'none'`.
 //
 // The iframe never moves in the DOM (moving an iframe reloads it): it sits
 // in the addon's layer, and placement only changes the position of its box.
@@ -31,6 +37,35 @@ import { edited, type FieldState, History, type Run, runOf, stateOf, step } from
 import { byteAt, clusterStart, type FieldChange, FieldError, readField, type Sel, unitAt, wireSel } from "./field.ts";
 import { chars, INSERT, inputKeys, isBreak, isSpace, type InputKey, type Keymap, type KeyReader, keyText, MULTILINE_ACTIONS, NOT_KEYS, type Platform, plan, pressNames, resolve, ROW_ACTIONS, type Rows, type Text } from "./keys.ts";
 
+const SANDBOX = "allow-same-origin allow-forms";
+const SANDBOX_FALLBACK = "allow-same-origin allow-forms allow-scripts";
+
+let cachedSandbox: string | null = null;
+
+/** Tests whether a parent-attached listener runs on a sandboxed surface
+ * document. Returns `SANDBOX` when it fires (Chromium, Firefox),
+ * `SANDBOX_FALLBACK` when the engine suppresses it (WebKit bug 218086), or
+ * `null` if probing throws (caller fails closed to `SANDBOX`). */
+export function probeDocumentSandbox(doc: Document): string | null {
+  let fired = false;
+  const onProbe = () => {
+    fired = true;
+  };
+  try {
+    doc.addEventListener("hotty-probe", onProbe, { once: true });
+    doc.dispatchEvent(new Event("hotty-probe"));
+  } catch {
+    return null;
+  } finally {
+    try {
+      doc.removeEventListener("hotty-probe", onProbe);
+    } catch {
+      /* ignore */
+    }
+  }
+  return fired ? SANDBOX : SANDBOX_FALLBACK;
+}
+
 /** A surface's CSP: nothing from the network but what the host grants, and
  * the host's font (`fonts`, a directory, or ""). The `<base>` is the addon's
  * own (a document's is read, then dropped), so any http(s) base is allowed. */
@@ -38,6 +73,8 @@ export function csp(host: Policy, fonts = ""): string {
   const with_ = (fixed: string, d: keyof Policy) => [fixed, cspSources(host, d)].filter(Boolean).join(" ");
   return [
     "default-src 'none'",
+    "script-src 'none'",
+    "object-src 'none'",
     with_("img-src data: blob:", "img-src"),
     with_("media-src data: blob:", "media-src"),
     with_(["font-src data: blob:", cspPath(fonts)].filter(Boolean).join(" "), "font-src"),
@@ -727,39 +764,61 @@ export class Surface {
       pointerEvents: "auto",
       visibility: "hidden",
     });
-    this.frame = document.createElement("iframe");
-    this.frame.setAttribute("sandbox", "allow-same-origin allow-forms");
-    this.frame.setAttribute("title", `hotty surface ${name}`);
-    // The document is the whole surface; the box shows its window (SPEC §5.2).
-    // The frame's colour scheme is the document's (the host stylesheet's,
-    // from the theme): were they to differ, the browser would paint the
-    // frame an opaque canvas, and a document with a transparent background
-    // could not show the cells beneath it.
-    Object.assign(this.frame.style, {
-      border: "0",
-      position: "absolute",
-      left: "0px",
-      top: "0px",
-      width: "100%",
-      height: "100%",
-      display: "block",
-      colorScheme: scheme,
-    });
-    this.box.append(this.frame);
-    host.layer.append(this.box);
+    const makeFrame = (sandbox: string) => {
+      const frame = document.createElement("iframe");
+      frame.setAttribute("sandbox", sandbox);
+      frame.setAttribute("title", `hotty surface ${name}`);
+      // The document is the whole surface; the box shows its window (SPEC §5.2).
+      // The frame's colour scheme is the document's (the host stylesheet's,
+      // from the theme): were they to differ, the browser would paint the
+      // frame an opaque canvas, and a document with a transparent background
+      // could not show the cells beneath it.
+      Object.assign(frame.style, {
+        border: "0",
+        position: "absolute",
+        left: "0px",
+        top: "0px",
+        width: "100%",
+        height: "100%",
+        display: "block",
+        colorScheme: scheme,
+      });
+      return frame;
+    };
+    const writeSkeleton = (frame: HTMLIFrameElement): Document => {
+      // The initial about:blank document exists as soon as the iframe is
+      // connected; writing it through the parser makes the CSP <meta> a
+      // parser-inserted policy, in force before any program markup arrives.
+      const doc = frame.contentDocument;
+      if (!doc) throw new Error("surface iframe has no document");
+      doc.open();
+      doc.write(
+        `<!doctype html><html><head><meta charset="utf-8">` +
+          `<meta http-equiv="Content-Security-Policy" content="${csp(host.policy, host.fonts)}">` +
+          `<base href="${NO_BASE}"><style id="hotty-host"></style></head><body></body></html>`,
+      );
+      doc.close();
+      return doc;
+    };
 
-    // The initial about:blank document exists as soon as the iframe is
-    // connected; writing it through the parser makes the CSP <meta> a
-    // parser-inserted policy, in force before any program markup arrives.
-    const doc = this.frame.contentDocument;
-    if (!doc) throw new Error("surface iframe has no document");
-    doc.open();
-    doc.write(
-      `<!doctype html><html><head><meta charset="utf-8">` +
-        `<meta http-equiv="Content-Security-Policy" content="${csp(host.policy, host.fonts)}">` +
-        `<base href="${NO_BASE}"><style id="hotty-host"></style></head><body></body></html>`,
-    );
-    doc.close();
+    let frame = makeFrame(cachedSandbox ?? SANDBOX);
+    this.box.append(frame);
+    host.layer.append(this.box);
+    let doc = writeSkeleton(frame);
+    if (cachedSandbox === null) {
+      const probed = probeDocumentSandbox(doc);
+      if (probed !== null) cachedSandbox = probed;
+      if (probed === SANDBOX_FALLBACK) {
+        // WebKit bug 218086: replace the first frame with one created with
+        // allow-scripts so parent-attached listeners run; CSP script-src 'none'
+        // and the inert sanitizer remain in force.
+        const next = makeFrame(SANDBOX_FALLBACK);
+        frame.replaceWith(next);
+        frame = next;
+        doc = writeSkeleton(frame);
+      }
+    }
+    this.frame = frame;
     this.doc = doc;
     this.hostStyle = doc.getElementById("hotty-host") as HTMLStyleElement;
     this.css = hostCss;
