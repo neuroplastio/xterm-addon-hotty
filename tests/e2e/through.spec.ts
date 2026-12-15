@@ -176,3 +176,80 @@ test("the upper window goes while a touch passes through it: the lower one's dra
   await f.up();
   expect(await until(page, "click lo b")).toEqual(["click lo b"]);
 });
+
+test("WebKit touch quirks: click with pointerType=mouse keeps touch, Text Touch.target is not swallowed, and passthrough to cells works without TouchEvent constructor", async ({ page }) => {
+  await open(page);
+  await write(page, "\x1b[?1000h\x1b[?1006h\x1b[H");
+  await send(
+    page,
+    { a: "doc", s: "nav", q: "2" },
+    `<style>html,body{margin:0;pointer-events:none}#settings{pointer-events:auto;position:absolute;top:0;left:0;width:calc(4*var(--hotty-cell-w));height:var(--hotty-cell-h)}</style>` +
+      `<button id="settings" type="button" data-on="click drag drop secondary contextmenu"><span id="ic">⚙</span></button>`,
+  );
+  await send(page, { a: "place", s: "nav", c: "20", r: "4", q: "2" });
+  await take(page);
+
+  // 1. WebKit sets click.pointerType === "mouse" after a touch pointerdown:
+  //    the reported click must still carry pointer: "touch".
+  await page.evaluate(() => {
+    const frame = document.querySelector<HTMLIFrameElement>('.hotty-surface[data-surface="nav"] iframe')!;
+    const doc = frame.contentDocument!;
+    const win = frame.contentWindow as Window & typeof globalThis;
+    const btn = doc.getElementById("settings")!;
+    const r = btn.getBoundingClientRect();
+    const at = { bubbles: true, cancelable: true, composed: true, button: 0, clientX: r.left + 4, clientY: r.top + 4 };
+    btn.dispatchEvent(new win.PointerEvent("pointerdown", { ...at, pointerId: 1, pointerType: "touch", isPrimary: true, buttons: 1 }));
+    btn.dispatchEvent(new win.PointerEvent("pointerup", { ...at, pointerId: 1, pointerType: "touch", isPrimary: true, buttons: 0 }));
+    btn.dispatchEvent(new win.MouseEvent("mousedown", { ...at, detail: 1, buttons: 1 }));
+    btn.dispatchEvent(new win.MouseEvent("mouseup", { ...at, detail: 1, buttons: 0 }));
+    btn.dispatchEvent(new win.PointerEvent("click", { ...at, detail: 1, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+  });
+  let { msgs } = await take(page);
+  const touchClick = msgs.find((m) => m.get("e") === "click" && m.get("t") === "settings");
+  expect((touchClick?.body as { pointer?: string } | undefined)?.pointer).toBe("touch");
+
+  // A subsequent real mouse click (with a mouse pointerdown) reports "mouse".
+  await page.evaluate(() => {
+    const frame = document.querySelector<HTMLIFrameElement>('.hotty-surface[data-surface="nav"] iframe')!;
+    const doc = frame.contentDocument!;
+    const win = frame.contentWindow as Window & typeof globalThis;
+    const btn = doc.getElementById("settings")!;
+    const r = btn.getBoundingClientRect();
+    const at = { bubbles: true, cancelable: true, composed: true, button: 0, clientX: r.left + 4, clientY: r.top + 4 };
+    btn.dispatchEvent(new win.PointerEvent("pointerdown", { ...at, pointerId: 2, pointerType: "mouse", isPrimary: true, buttons: 1 }));
+    btn.dispatchEvent(new win.PointerEvent("pointerup", { ...at, pointerId: 2, pointerType: "mouse", isPrimary: true, buttons: 0 }));
+    btn.dispatchEvent(new win.PointerEvent("click", { ...at, detail: 1, pointerId: 2, pointerType: "mouse", isPrimary: true }));
+  });
+  ({ msgs } = await take(page));
+  const mouseClick = msgs.find((m) => m.get("e") === "click" && m.get("t") === "settings");
+  expect((mouseClick?.body as { pointer?: string } | undefined)?.pointer).toBe("mouse");
+
+  // 2. WebKit sets Touch.target to a Text node when tapping an icon glyph:
+  //    passTouches must recognize its parent Element and NOT swallow it.
+  const prevented = await page.evaluate(() => {
+    const frame = document.querySelector<HTMLIFrameElement>('.hotty-surface[data-surface="nav"] iframe')!;
+    const doc = frame.contentDocument!;
+    const win = frame.contentWindow as Window & typeof globalThis;
+    const text = doc.getElementById("ic")!.firstChild!;
+    const r = doc.getElementById("settings")!.getBoundingClientRect();
+    const touch = { identifier: 7, target: text, clientX: r.left + 4, clientY: r.top + 4, screenX: 0, screenY: 0 };
+    const ev = new win.Event("touchstart", { bubbles: true, cancelable: true, composed: true });
+    for (const [k, v] of Object.entries({ touches: [touch], targetTouches: [touch], changedTouches: [touch] })) {
+      Object.defineProperty(ev, k, { value: v });
+    }
+    text.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  });
+  expect(prevented).toBe(false);
+
+  // 3. Passthrough touches onto terminal cells still work when TouchEvent is
+  //    not constructible (as on Safari/iOS WebKit).
+  await page.evaluate(() => {
+    (window as unknown as { TouchEvent?: unknown }).TouchEvent = undefined;
+  });
+  const f = await finger(page);
+  await f.down(12, 2);
+  await f.up();
+  await page.waitForTimeout(200);
+  expect((await look(page)).mouse).toEqual([["down", 12, 2], ["up", 12, 2]]);
+});

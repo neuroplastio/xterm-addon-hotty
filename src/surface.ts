@@ -2618,7 +2618,7 @@ export class Surface {
    * the box itself.
    */
   private claimTouch(dx: number, dy: number, e: TouchEvent, begin: TouchBegin, finger: number, at: Point): boolean | "drag" {
-    const el = begin.target && isElement(begin.target) ? begin.target : null;
+    const el = targetElement(begin.target);
     const pans = this.allowedPans(el);
     if (this.blocks(pans, dx, dy) && this.touchDragStart(e, begin, finger, at)) return "drag";
     // A touch kept only for the long press that would drag it: the pan is
@@ -2649,7 +2649,7 @@ export class Surface {
   /** A finger beside others drags where a first finger would;
    * it never pans. */
   private claimTouchDrag(dx: number, dy: number, e: TouchEvent, begin: TouchBegin, finger: number, at: Point): boolean {
-    const el = begin.target && isElement(begin.target) ? begin.target : null;
+    const el = targetElement(begin.target);
     return this.blocks(this.allowedPans(el), dx, dy) && this.touchDragStart(e, begin, finger, at);
   }
 
@@ -2685,7 +2685,7 @@ export class Surface {
 
   /** Whether the touch-action that counts at `target` allows every pan. */
   private pansFreely(target: EventTarget | null): boolean {
-    const p = this.allowedPans(target && isElement(target) ? target : null);
+    const p = this.allowedPans(targetElement(target));
     return p.x && p.y;
   }
 
@@ -2728,7 +2728,7 @@ export class Surface {
    */
   private touchDragStart(e: TouchEvent, begin: TouchBegin, finger: number, at: Point, held = false): boolean {
     if (this.detachedState || begin.altKey || (!held && e.timeStamp - begin.time >= LONG_PRESS_MS)) return false;
-    const el = begin.target && isElement(begin.target) ? begin.target : null;
+    const el = targetElement(begin.target);
     let start: Element | null = null;
     for (let n = el; n; n = n.parentElement) {
       if (listens(n, "drag")) {
@@ -2842,7 +2842,8 @@ export class Surface {
   private gestureFor(a: TouchBegin, b: TouchBegin): Element | null {
     if (this.detachedState || a.altKey) return null;
     const n = nearestWith(a.target, "gesture");
-    if (!n?.getAttribute("id") || !b.target || !isElement(b.target) || !n.contains(b.target)) return null;
+    const bEl = targetElement(b.target);
+    if (!n?.getAttribute("id") || !bEl || !n.contains(bEl)) return null;
     return n;
   }
 
@@ -3097,9 +3098,10 @@ export class Surface {
    * the pointer. An event says so by its target, not its point: the window
    * may have moved since the browser picked it (a scroll that goes on). */
   private takesAt(target: EventTarget | null): boolean {
-    if (!target || !isElement(target)) return false;
-    if (target !== this.doc.documentElement) return true;
-    return this.frame.contentWindow?.getComputedStyle(target).pointerEvents !== "none";
+    const el = targetElement(target);
+    if (!el) return false;
+    if (el !== this.doc.documentElement) return true;
+    return this.frame.contentWindow?.getComputedStyle(el).pointerEvents !== "none";
   }
 
   /** Whether a point in the page is in the window, which is shown. */
@@ -4185,7 +4187,7 @@ export class Surface {
    * gives the gesture to it before the page, and nothing in a surface
    * scrolls (SPEC §5.3), so the gesture would go nowhere. */
   private inScroller(target: EventTarget | null): boolean {
-    for (let n = target && isElement(target) ? target : null; n; n = n.parentElement) {
+    for (let n = targetElement(target); n; n = n.parentElement) {
       const s = n.ownerDocument.defaultView!.getComputedStyle(n);
       const y = /auto|scroll/.test(s.overflowY) && n.scrollHeight > n.clientHeight;
       const x = /auto|scroll/.test(s.overflowX) && n.scrollWidth > n.clientWidth;
@@ -4475,9 +4477,12 @@ export class Surface {
       return;
     }
     // From the keyboard, no pointer; else the click's own kind, where the
-    // browser gives it one.
+    // browser gives it one. WebKit/Safari reports `pointerType: "mouse"` on a
+    // touch or pen tap's `click`, so keep `pointerdown`'s kind when `click`
+    // only claims `"mouse"`.
+    const pt = (e as PointerEvent).pointerType;
     if (e.detail === 0) this.via = "";
-    else if ((e as PointerEvent).pointerType) this.via = (e as PointerEvent).pointerType;
+    else if (pt && !(pt === "mouse" && this.lastDown?.type && this.lastDown.type !== "mouse")) this.via = pt;
     this.reportClick(e.composedPath(), e.detail, modsOf(e), e.detail > 0 ? [e.clientX, e.clientY] : undefined);
   }
 
@@ -4951,6 +4956,14 @@ function isElement(n: EventTarget): n is Element {
   return (n as Node).nodeType === 1;
 }
 
+/** An event target's element: WebKit sets `Touch.target` to a Text node
+ * (`nodeType === 3`) when a finger lands on text or an icon glyph. */
+function targetElement(n: EventTarget | null): Element | null {
+  if (!n) return null;
+  if (isElement(n)) return n;
+  return (n as Node).nodeType === 3 ? (n as Node).parentElement : null;
+}
+
 /** The Pointer Events `buttons` bit for a DOM button number. */
 export function buttonMask(button: number): number {
   return button === 1 ? 4 : button === 2 ? 2 : button === 0 ? 1 : 1 << button;
@@ -5013,7 +5026,7 @@ function precise(e: WheelEvent): boolean {
 
 /** The nearest element from `target` outward whose `data-on` lists `what`. */
 function nearestWith(target: EventTarget | null, what: string): Element | null {
-  for (let n = target && isElement(target) ? target : null; n; n = n.parentElement) if (listens(n, what)) return n;
+  for (let n = targetElement(target); n; n = n.parentElement) if (listens(n, what)) return n;
   return null;
 }
 

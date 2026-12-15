@@ -1793,9 +1793,9 @@ export class HottyAddon implements ITerminalAddon {
   private touchCells(e: TouchEvent, frame: HTMLIFrameElement) {
     const el = this.term.element;
     const win = el?.ownerDocument.defaultView as (Window & typeof globalThis) | null;
-    if (!el || !win || typeof win.Touch !== "function" || typeof win.TouchEvent !== "function") return;
+    if (!el || !win) return;
     const r = frame.getBoundingClientRect();
-    const at = (list: TouchList) => Array.from(list, (t) => new win.Touch({
+    const at = (list: TouchList) => Array.from(list, (t) => ({
       identifier: t.identifier,
       target: el,
       clientX: r.left + t.clientX,
@@ -1806,10 +1806,14 @@ export class HottyAddon implements ITerminalAddon {
       screenY: t.screenY,
       radiusX: t.radiusX,
       radiusY: t.radiusY,
+      rotationAngle: t.rotationAngle,
       force: t.force,
     }));
+    // Plain Event rather than TouchEvent: WebKit (iOS/iPadOS Safari) has no
+    // constructible TouchEvent, and `Touch` in touch.ts reads only these.
     const touches = at(e.touches);
-    el.dispatchEvent(new win.TouchEvent(e.type, {
+    const ev = new win.Event(e.type, { bubbles: true, cancelable: true, composed: true });
+    for (const [k, v] of Object.entries({
       touches,
       targetTouches: touches,
       changedTouches: at(e.changedTouches),
@@ -1817,9 +1821,10 @@ export class HottyAddon implements ITerminalAddon {
       ctrlKey: e.ctrlKey,
       altKey: e.altKey,
       metaKey: e.metaKey,
-      bubbles: true,
-      cancelable: true,
-    }));
+    })) {
+      Object.defineProperty(ev, k, { value: v });
+    }
+    el.dispatchEvent(ev);
   }
 
   private relayCellPointer(e: PointerEvent, frame: HTMLIFrameElement): boolean {

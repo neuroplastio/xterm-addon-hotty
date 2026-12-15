@@ -130,6 +130,9 @@ export function hostCss(theme: ITheme | undefined, m: Metrics): string {
     // document's CSS (SPEC §9.1, §11): important in the host's layer, the
     // first, wins over every rule of the document's.
     "[data-on~=drag], [data-on~=drag] * { -webkit-user-select: none !important; user-select: none !important; }",
+    // Mobile Safari only dispatches delegated `click` events on non-button
+    // elements (divs, spans) that look clickable (`cursor: pointer`).
+    "@media (pointer: coarse) { :where([data-on~=click]) { cursor: pointer; } }",
     // The rows a document needs are measured with no scrollbar of the root's
     // in the way (`r=auto`, `fit`, SPEC §5.2).
     `:root[${MEASURE}] { overflow: hidden !important; }`,
