@@ -115,6 +115,24 @@ test("ink follows a finger over a canvas and goes with the answer", async ({ pag
   expect(await painted()).toBe(0);
 });
 
+test("ink is as wide as the transforms around its element draw it", async ({ page }) => {
+  touches();
+  await place(page, `<style>html{transform-origin:0 0;transform:scale(1.5)}</style><div id=k data-on="drag" data-ink style="--hotty-ink: 4px red;width:200px;height:60px;touch-action:none"></div>`);
+  const f = await finger(page);
+  const k = await centre(page, "k");
+  await f.down(k.x - 60, k.y);
+  await f.move(k.x + 60, k.y);
+  const thick = await page.evaluate(() => {
+    const c = document.querySelector<HTMLCanvasElement>("canvas.hotty-ink")!;
+    const d = c.getContext("2d")!.getImageData(c.width >> 1, 0, 1, c.height).data;
+    let n = 0;
+    for (let i = 3; i < d.length; i += 4) n += d[i]! / 255;
+    return n / devicePixelRatio;
+  });
+  expect(thick).toBeCloseTo(6, 0);
+  await f.up();
+});
+
 // Sentinels past the edges of a stage that clips: one 50 px right of it, one
 // 150 px right, and one that asks with a margin.
 const STAGE =
