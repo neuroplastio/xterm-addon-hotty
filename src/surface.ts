@@ -29,7 +29,7 @@ import { Hold, type Part } from "./hold.ts";
 import { Ink } from "./ink.ts";
 import { Live } from "./live.ts";
 import { Motion } from "./motion.ts";
-import { type Geometry, AIM, parseRelease, parseWheel, parseZoom, type Release, settle, type Settled, settleZoom } from "./release.ts";
+import { type Geometry, AIM, parseRelease, parseWheel, parseZoom, type Release, rootScale, settle, type Settled, settleZoom } from "./release.ts";
 import { type Body, type Float, float, type Value } from "./msgpack.ts";
 import { cspSources, intersect, parse, type Policy } from "./network.ts";
 import { NO_BASE, type Store } from "./resources.ts";
@@ -2320,6 +2320,7 @@ export class Surface {
     return {
       box: { left: box.left, top: box.top, width: box.width, height: box.height },
       surface: { width: root.clientWidth, height: root.clientHeight },
+      root: rootScale(el),
       value: release?.kind === "snap" ? this.doc.defaultView!.getComputedStyle(el).getPropertyValue(release.prop) : "",
     };
   }

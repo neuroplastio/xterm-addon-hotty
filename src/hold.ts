@@ -5,7 +5,7 @@
 import { at, done, rest, type Coast } from "./coast.ts";
 import type { Ink } from "./ink.ts";
 import type { Live } from "./live.ts";
-import { onGrid, parseZoom, type Settled } from "./release.ts";
+import { onGrid, parseZoom, rootScale, type Settled } from "./release.ts";
 
 export interface Part {
   el: Element;
@@ -394,8 +394,9 @@ export class Hold {
       const o = origin ?? [0, 0];
       const moved = at(o);
       const grid = on[on.length - 1]!.grid;
+      const root = rootScale(el);
       for (const [i, name] of [[0, "--hotty-translate-x"], [1, "--hotty-translate-y"]] as const) {
-        const t = moved[i] - o[i];
+        const t = (moved[i] - o[i]) / root[i];
         props.set(name, number(grid ? onGrid(t, grid) : t));
       }
       if (on.some((p) => p.transform)) {

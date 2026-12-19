@@ -37,6 +37,9 @@ export interface Notch {
 export interface Geometry {
   box: { left: number; top: number; width: number; height: number };
   surface: { width: number; height: number };
+  /** The root's scale: a grid's steps are the properties', which leave it
+   * out. */
+  root: [number, number];
   /** The property's computed value. */
   value: string;
 }
@@ -170,6 +173,18 @@ function parseOne(text: string): Release | null {
 
 const px = (l: Length, along: number) => (l.percent ? (l.n / 100) * along : l.n);
 
+/** The root element's scale across and down, for an element inside it: what
+ * `--hotty-translate-x/-y` leaves out (SPEC §9.11). 1 for the root itself,
+ * which its own `translate` moves unscaled. */
+export function rootScale(el: Element): [number, number] {
+  const root = el.ownerDocument.documentElement;
+  if (el === root) return [1, 1];
+  const { transform, scale } = el.ownerDocument.defaultView!.getComputedStyle(root);
+  const [sx = 1, sy = sx] = !scale || scale === "none" ? [] : scale.split(" ").map(Number);
+  const m = new DOMMatrixReadOnly(transform === "none" ? "" : transform);
+  return [Math.hypot(sx * m.a, sy * m.b) || 1, Math.hypot(sx * m.c, sy * m.d) || 1];
+}
+
 /** `n` on `grid`'s steps. */
 export function onGrid(n: number, step: number): number {
   return Math.round(n / step) * step + 0;
@@ -185,7 +200,7 @@ export function settle(r: Release, translation: [number, number], velocity: [num
     case "return":
       return { translate: [0, 0] };
     case "grid":
-      return { translate: [onGrid(tx, r.n), onGrid(ty, r.n)] };
+      return { translate: [onGrid(tx, r.n * g.root[0]), onGrid(ty, r.n * g.root[1])] };
     case "dismiss": {
       const i = r.axis === "x" ? 0 : 1;
       const travel = translation[i]! + velocity[i]! * PROJECT_MS;
