@@ -174,12 +174,13 @@ function parseOne(text: string): Release | null {
 const px = (l: Length, along: number) => (l.percent ? (l.n / 100) * along : l.n);
 
 /** The root element's scale across and down, for an element inside it: what
- * `--hotty-translate-x/-y` leaves out (SPEC §9.11). 1 for the root itself,
+ * the properties, `origin` and `offset` leave out (SPEC §9.11). 1 for the root itself,
  * which its own `translate` moves unscaled. */
 export function rootScale(el: Element): [number, number] {
   const root = el.ownerDocument.documentElement;
-  if (el === root) return [1, 1];
-  const { transform, scale } = el.ownerDocument.defaultView!.getComputedStyle(root);
+  const view = el.ownerDocument.defaultView;
+  if (el === root || !view) return [1, 1];
+  const { transform, scale } = view.getComputedStyle(root);
   const [sx = 1, sy = sx] = !scale || scale === "none" ? [] : scale.split(" ").map(Number);
   const m = new DOMMatrixReadOnly(transform === "none" ? "" : transform);
   return [Math.hypot(sx * m.a, sy * m.b) || 1, Math.hypot(sx * m.c, sy * m.d) || 1];

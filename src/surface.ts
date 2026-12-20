@@ -2862,6 +2862,13 @@ export class Surface {
     return out;
   }
 
+  /** `by`, a distance as drawn, in `el`'s CSS pixels: less the root's
+   * scale. */
+  private unscaled(el: Element, by: [number, number]): [number, number] {
+    const [x, y] = rootScale(el);
+    return [by[0] / x, by[1] / y];
+  }
+
   /** `el`'s border box as the document lays it out, before any transform of
    * its own: the frame `transform-origin` counts in. */
   private layoutRect(el: Element): DOMRect {
@@ -2973,7 +2980,7 @@ export class Surface {
       return notch.scale;
     }));
     const held = [...(g.part ? [g.part] : []), ...(settled ? [settled] : [])];
-    const moved = this.host.speaks012() ? { translation: pair(g.travel), origin: pair(g.origin) } : {};
+    const moved = this.host.speaks012() ? { translation: pair(g.travel), origin: pair(this.unscaled(g.el, g.origin)) } : {};
     this.emit("gestureend", g.id, { ...this.turnNamed(g.now as Body), ...moved, to }, this.markGesture(held));
     const parts = [...this.takenOver.splice(0), ...held];
     for (const part of parts) {
@@ -4179,7 +4186,7 @@ export class Surface {
       if (s.y) at.y = stepAt(w.y - box.top, box.height, s.y);
     }
     this.via = "mouse";
-    const offset = w.box ? [w.x - w.box.left - w.less[0], w.y - w.box.top - w.less[1]].map((n) => float(Math.round(n * 100) / 100)) : undefined;
+    const offset = w.box ? this.unscaled(w.el, [w.x - w.box.left - w.less[0], w.y - w.box.top - w.less[1]]).map((n) => float(Math.round(n * 100) / 100)) : undefined;
     this.emit("wheel", w.id, { dx: float(Math.round(w.dx * 100) / 100), dy: float(Math.round(w.dy * 100) / 100), ...at, mods: w.mods, precise: w.precise, offset }, w.part && !w.held ? this.hold.markEnd(w.part) : undefined);
   }
 

@@ -404,8 +404,8 @@ export class Hold {
         props.set("--hotty-rotate", number(rotate));
       }
       if (origin) {
-        props.set("--hotty-origin-x", number(origin[0]));
-        props.set("--hotty-origin-y", number(origin[1]));
+        props.set("--hotty-origin-x", number(origin[0] / root[0]));
+        props.set("--hotty-origin-y", number(origin[1] / root[1]));
       }
     }
     for (const p of on) if (p.prop) props.set(...p.prop);
