@@ -1,10 +1,9 @@
 # Pod canvas in xterm.js
 
-This is a local experiment on the pod-motion branch. It uses the same
-layout, transcripts, VT output and MessagePack motion plans as the native
-hotty-blitz example. It opts into the experimental `x-blitz-motion` and
-`x-blitz-cells` features on Hotty 0.12. The proposed 0.13 cell surface
-declaration is still a design item.
+A canvas of panes on a motion stage (hotty 0.13, SPEC §5.6), whose visits
+are the browser's history. It uses the same layout, transcripts, VT output
+and motion plans as hotty-blitz's `examples/pod_canvas`, and needs the
+features `motion` and `cells`.
 
 ## Run
 
@@ -18,12 +17,12 @@ examples/pod-canvas/run.sh
 Open [the local page](http://127.0.0.1:8773/). Set `POD_PORT` to change the
 port. The script builds the Go WASM controller and the page, then serves
 only the demo files and the renderer on the loopback interface. Stop with
-Ctrl+C. For this workspace it resolves these inputs automatically.
+Ctrl+C. It finds these inputs in a workspace of worktrees, or where you set them.
 
 | Setting | Input |
 | --- | --- |
-| `POD_CLIENT` | hotty-blitz at 0648bf6, directory examples/pod_canvas |
-| `HOTTY_DIR` | hotty checkout containing clients/python |
+| `POD_CLIENT` | hotty-blitz's directory `examples/pod_canvas`, with hotty 0.13 |
+| `HOTTY_DIR` | hotty checkout with `clients/python`, 0.13 or later |
 | `POD_CANVAS` | Trusted local pod-canvas fixture directory used by the native example |
 
 The fixture adapter evaluates the local fixture files in Node. They are
@@ -56,13 +55,12 @@ touch via emulated input.
 
 ## Ownership
 
-- The opt-in addon stage projects the views and clips, resolves hit targets,
+- The addon's stage projects the views and clips, resolves hit targets,
   captures pointers and drives gestures and animations locally. At rest an
   opening exposes xterm's cells. During a flight a clipped copy of the
   rendered rows moves with the scene while the live terminal keeps parsing.
-  The experiment supports one full-screen stage with one active cell region
-  and the DOM renderer. A repeated HTML source can require another sandboxed
-  iframe. There is no shared GPU texture cache here.
+  There is one stage, with one live region of cells, on the DOM renderer. A repeated HTML source can require another sandboxed
+  iframe.
 - The Python adapter runs the native example's layout and action logic per
   tab. It receives the current and preceding visit to prepare routes. It
   has no independent navigation stack. A committed action can wait for

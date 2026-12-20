@@ -630,14 +630,15 @@ async function point(page: Page, s: string, at: string | [number, number]): Prom
 // `steps`, `drop`, `view`), a history in its fields (`undo`), edit commands
 // (`commands`, §10.6), a terminal that reports the mouse (`mouse`, §9.6),
 // `speaks-0.11` (HOST.md §5), and `touch` (§9.1, §16) where this runner can touch it, in Chromium,
-// through CDP: Playwright gives Firefox no touch moves. It draws no
+// through CDP: Playwright gives Firefox no touch moves. `motion` and `cells`
+// (§5.6) are its DOM renderer's. It draws no
 // backdrop (§5.2, `backdrop`). A browser reports no
 // touchpad pinch but as Ctrl and the wheel, so `pinch` and `pinch-pan`
 // (§9.8) are not its.
 const primaryDisplay = process.platform === "linux" ? process.env.HOTTY_PRIMARY_DISPLAY : undefined;
 const reported = (browser: string) => new Set([
   "passthrough", "scroll", "steps", "drop", "view", "count", "menu", "hover", "undo", "commands",
-  "pressed", "mouse", "layout", "menu-key", "speaks-0.11", "feedback",
+  "pressed", "mouse", "layout", "menu-key", "speaks-0.11", "feedback", "motion", "cells",
   ...(browser === "chromium" ? ["touch"] : []),
   ...(primaryDisplay ? ["middle-paste"] : []),
 ]);

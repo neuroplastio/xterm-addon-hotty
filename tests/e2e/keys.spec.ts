@@ -305,7 +305,7 @@ test("a paste command brings the clipboard's text, from the browser's paste; wit
 
 test("the capabilities report the key settings and the menu", async ({ page }) => {
   await open(page, "?pty=0");
-  await send(page, { a: "q", v: "0.11,0.12" });
+  await send(page, { a: "q", v: "0.11,0.12,0.13" });
   const caps = (await take(page)).msgs[0]!.body as Record<string, unknown>;
   expect(caps.mod).toBe("ctrl");
   expect(caps.edit).toEqual({ "select-all": ["ctrl+a"], copy: ["ctrl+c"], cut: ["ctrl+x"], paste: ["ctrl+v"], undo: ["ctrl+z"], redo: ["ctrl+shift+z", "ctrl+y"] });
@@ -508,7 +508,7 @@ test("the unclaimed menu key uses Kitty on a surface and falls back in legacy mo
 test("with pace=1 on a=edit, a held key's repeats wait while a round is out and go as one command with times; a new press goes at once", async ({ page }) => {
   await open(page, "?pty=0&pace-window=1");
   await page.evaluate(() => window.hotty.term.focus());
-  await send(page, { a: "q", v: "0.11,0.12" });
+  await send(page, { a: "q", v: "0.11,0.12,0.13" });
   await send(page, { a: "edit", take: "undo", pace: "1", q: "2" });
   await take(page);
   const commands = async () => (await take(page)).msgs.filter((m) => m.get("e") === "command").map((m) => m.body);

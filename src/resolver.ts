@@ -178,6 +178,24 @@ export class Resolver {
     if (names.size > 0) this.track(el, names);
   }
 
+  /** Gives `copy`, a deep copy of `node`, the program's own attributes and
+   * CSS, without the host's. */
+  unresolve(node: Node, copy: Node): void {
+    if (node.nodeType === 1) {
+      const [el, to] = [node as Element, copy as Element];
+      for (const name of this.own.get(el) ?? []) to.removeAttribute(name);
+      // By its node: an `xlink:href` keeps its namespace.
+      for (const [name, value] of this.orig.get(el) ?? []) {
+        const a = to.getAttributeNode(name);
+        if (a) a.value = value;
+      }
+      const css = this.css.get(el);
+      if (css !== undefined) to.textContent = css;
+      if (el.localName === "template") this.unresolve((el as HTMLTemplateElement).content, (to as HTMLTemplateElement).content);
+    }
+    for (let a = node.firstChild, b = copy.firstChild; a && b; a = a.nextSibling, b = b.nextSibling) this.unresolve(a, b);
+  }
+
   /** Re-resolves everything that names one of `names` (a resource changed);
    * whether anything did. */
   refresh(names: Set<string>, loading: (link: HTMLLinkElement, href: string) => void): boolean {

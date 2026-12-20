@@ -4,23 +4,43 @@
 
 type Point = [number, number];
 
+/** A point of the stroke, and how wide it is there, as a part of the
+ * stroke's width. */
+interface Dot {
+  at: Point;
+  wide: number;
+}
+
+/** How wide variable ink is at a sample (SPEC §9.11), as a part of its
+ * width: a pen's pressure where it has one, else by its speed, in CSS
+ * pixels a millisecond. */
+export function inkWidth(pressure: number | null, speed: number): number {
+  const p = pressure === null ? 1 / (1 + speed) : Math.min(Math.max(pressure, 0), 1);
+  return 0.25 + 0.75 * p;
+}
+
 export class Ink {
   private el: Element;
   private readonly frame: HTMLIFrameElement;
   private readonly canvas: HTMLCanvasElement;
   private readonly width: number;
   private readonly color: string;
+  /** `data-ink="variable"`: each point has a width of its own. */
+  private readonly variable: boolean;
   /** The points not yet trimmed, from the element's border box. */
-  private points: Point[] = [];
+  private dots: Dot[] = [];
   /** The point trimmed last, which the line's curve at the front needs. */
   private before: Point | undefined;
+  /** The last sample, in the surface's viewport: a speed is from it. */
+  private last: { x: number; y: number; t: number } | null = null;
   /** How many were trimmed off the front. */
   private trimmed = 0;
   private raf = 0;
 
-  constructor(el: Element, frame: HTMLIFrameElement) {
+  constructor(el: Element, frame: HTMLIFrameElement, variable = false) {
     this.el = el;
     this.frame = frame;
+    this.variable = variable;
     [this.width, this.color] = pen(el);
     this.canvas = frame.ownerDocument.createElement("canvas");
     this.canvas.className = "hotty-ink";
@@ -36,24 +56,34 @@ export class Ink {
 
   /** Every point the stroke has had. */
   get length(): number {
-    return this.trimmed + this.points.length;
+    return this.trimmed + this.dots.length;
   }
 
-  /** A point of the surface's document, in its viewport's pixels. */
-  add(x: number, y: number) {
+  /** The widths of the points not yet trimmed, in CSS pixels. */
+  get widths(): number[] {
+    return this.dots.map((d) => d.wide * this.width);
+  }
+
+  /** A point of the surface's document, in its viewport's pixels, at `t`
+   * on the document's clock, with a pen's pressure. */
+  add(x: number, y: number, t: number, pressure: number | null) {
+    const from = this.last;
+    this.last = { x, y, t };
     const box = this.el.getBoundingClientRect();
-    const last = this.points[this.points.length - 1];
-    const p: Point = [x - box.left, y - box.top];
-    if (last && last[0] === p[0] && last[1] === p[1]) return;
-    this.points.push(p);
+    const end = this.dots[this.dots.length - 1]?.at;
+    const at: Point = [x - box.left, y - box.top];
+    if (end && end[0] === at[0] && end[1] === at[1]) return;
+    const dt = from ? t - from.t : 0;
+    const speed = from && dt > 0 ? Math.hypot(x - from.x, y - from.y) / dt : 0;
+    this.dots.push({ at, wide: this.variable ? inkWidth(pressure, speed) : 1 });
     this.schedule();
   }
 
   /** The program has the first `n` points: all but the last of them go. */
   trim(n: number) {
-    const drop = Math.min(n - 1 - this.trimmed, this.points.length);
+    const drop = Math.min(n - 1 - this.trimmed, this.dots.length);
     if (drop <= 0) return;
-    this.before = this.points.splice(0, drop).pop();
+    this.before = this.dots.splice(0, drop).pop()!.at;
     this.trimmed += drop;
     this.schedule();
   }
@@ -80,18 +110,27 @@ export class Ink {
     if (!g) return;
     g.setTransform(1, 0, 0, 1, 0, 0);
     g.clearRect(0, 0, w, h);
-    const first = this.points[0];
+    const first = this.dots[0];
     if (!first || !this.width) return;
     g.setTransform(scale, 0, 0, scale, 0, 0);
+    const points = this.dots.map((d) => d.at);
+    const pieces = curve(points, this.before);
+    if (this.variable) {
+      g.fillStyle = this.color;
+      g.beginPath();
+      brush(g, first.at, pieces, this.widths);
+      g.fill();
+      return;
+    }
     g.strokeStyle = this.color;
     g.lineWidth = this.width;
     g.lineCap = "round";
     g.lineJoin = "round";
     g.beginPath();
-    g.moveTo(...first);
+    g.moveTo(...first.at);
     // A lone point is a dot.
-    if (this.points.length === 1) g.lineTo(...first);
-    for (const [a, b, p] of curve(this.points, this.before)) g.bezierCurveTo(...a, ...b, ...p);
+    if (points.length === 1) g.lineTo(...first.at);
+    for (const [a, b, p] of pieces) g.bezierCurveTo(...a, ...b, ...p);
     g.stroke();
   }
 
@@ -100,6 +139,55 @@ export class Ink {
     this.raf = 0;
     this.canvas.remove();
   }
+}
+
+/** The outline of a stroke from `from` along `pieces`, `widths[i]` wide at
+ * its point `i`: discs, and the four-sided pieces between them, all turning
+ * the same way, so that one fill covers what they cover once and a
+ * transparent colour has no seams. */
+export function brush(path: Pick<CanvasPath, "moveTo" | "lineTo" | "closePath" | "arc">, from: Point, pieces: [Point, Point, Point][], widths: number[]) {
+  const disc = ([x, y]: Point, r: number) => {
+    path.moveTo(x + r, y);
+    path.arc(x, y, r, 0, 2 * Math.PI);
+    path.closePath();
+  };
+  let p = from;
+  let r = widths[0]! / 2;
+  disc(p, r);
+  pieces.forEach(([a, b, to], i) => {
+    const start = p;
+    const [w0, w1] = [widths[i]! / 2, widths[i + 1]! / 2];
+    const steps = Math.min(Math.max(Math.ceil(Math.hypot(to[0] - start[0], to[1] - start[1]) / BRUSH_STEP), 1), BRUSH_STEPS);
+    for (let k = 1; k <= steps; k++) {
+      const t = k / steps;
+      const q = along(start, a, b, to, t);
+      const s = w0 + (w1 - w0) * t;
+      const [dx, dy] = [q[0] - p[0], q[1] - p[1]];
+      const d = Math.hypot(dx, dy);
+      if (d > 0) {
+        const [nx, ny] = [-dy / d, dx / d];
+        path.moveTo(p[0] - nx * r, p[1] - ny * r);
+        path.lineTo(q[0] - nx * s, q[1] - ny * s);
+        path.lineTo(q[0] + nx * s, q[1] + ny * s);
+        path.lineTo(p[0] + nx * r, p[1] + ny * r);
+        path.closePath();
+      }
+      disc(q, s);
+      [p, r] = [q, s];
+    }
+  });
+}
+
+/** How far apart a brush's discs are, in CSS pixels, and the most of them
+ * between two points. */
+const BRUSH_STEP = 3;
+const BRUSH_STEPS = 32;
+
+/** A cubic Bézier at `t`. */
+function along(p: Point, a: Point, b: Point, q: Point, t: number): Point {
+  const u = 1 - t;
+  const [i, j, k, l] = [u ** 3, 3 * u * u * t, 3 * u * t * t, t ** 3];
+  return [i * p[0] + j * a[0] + k * b[0] + l * q[0], i * p[1] + j * a[1] + k * b[1] + l * q[1]];
 }
 
 /** The line through `points` as Béziers, each with its handles and its end:

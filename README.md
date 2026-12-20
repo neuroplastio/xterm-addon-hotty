@@ -23,19 +23,20 @@ The package is an ES module with its TypeScript declarations, for xterm.js
 released by its hash (`#<commit>`): npm builds it as it installs it
 (`prepare`).
 
-It implements hotty 0.12 and speaks 0.11 as well (SPEC §15, HOST.md §5).
-A query lists the program's versions (`a=q:n=1:v=0.11,0.12`, SPEC §4), and
+It implements hotty 0.13 and speaks 0.12 and 0.11 as well (SPEC §15, HOST.md
+§5). A query lists the program's versions (`a=q:n=1:v=0.11,0.12,0.13`, SPEC §4), and
 gets the highest shared version's capabilities (`v`, `cellcss`, `scale`,
 `scheme`, `mod`, `features`, `limits`, `net`, `edit`, `host`, `version`).
-A query sharing neither gets `EVERSION`, with detail `0.11,0.12`, so the
+A query sharing none gets `EVERSION`, with detail `0.11,0.12,0.13`, so the
 program falls back to text. The session speaks the version last answered
-until RIS ends it. A 0.11 session has no local feedback (below): no
+until RIS ends it. Motion stages, cells surfaces, variable ink and a pan's
+gain (below) need a query answered in 0.13. A 0.11 session has no local feedback (below): no
 `translation`, `velocity` or `origin`, no view margin, and a gesture's turn
 is `angle` rather than `rotation` (HOST.md §5).
 A query (`a=q` or `a=hit`) is always answered unless `q` says otherwise;
 other commands are quiet unless they carry `n` or `q=0`.
 
-0.12.x speaks hotty 0.12 and 0.11; the patch number is this repository's own.
+0.13.x speaks hotty 0.13, 0.12 and 0.11; the patch number is this repository's own.
 
 ```ts
 import { Terminal } from "@xterm/xterm";
@@ -112,7 +113,7 @@ new HottyAddon({ fonts: "/static/xterm-addon-hotty/fonts/" });
 
 ## Local feedback
 
-On a surface placed with `pace=1` in a 0.12 session, the addon shows drags,
+On a surface placed with `pace=1` in a 0.12 or later session, the addon shows drags,
 gestures, coasts and wheel moves itself until the program answers
 ([SPEC §9.11](https://github.com/neuroplastio/hotty/blob/main/SPEC.md#911-local-feedback)); `features` lists `feedback`.
 
@@ -123,6 +124,10 @@ gestures, coasts and wheel moves itself until the program answers
   `"move hold"` to hold its moves until `wheelend` is answered), that a
   drag draws a stroke (`data-ink`), and how far ahead `view` reports
   (`data-view-margin`).
+- **In a 0.13 session** `data-ink="variable"` draws each part of the stroke
+  as wide as the pen presses there, or as the pointer is slow without a pen,
+  and `data-pan-gain` (0.1 to 10) says how far a touchpad's pan of an
+  element with `data-wheel="move"` goes, its `dx` and `dy` reported so.
 - **The addon writes** `--hotty-translate-x`, `--hotty-translate-y`,
   `--hotty-scale`, `--hotty-rotate`, `--hotty-origin-x` and
   `--hotty-origin-y` on the element, with `data-hotty-moving` while it moves
@@ -133,6 +138,36 @@ gestures, coasts and wheel moves itself until the program answers
 
 `:active` is the browser's own: it lasts to the release, a drag cut short
 included.
+
+## Motion stages
+
+In a 0.13 session a program can hand the addon its views and where each
+gesture takes them ([SPEC §5.6, §9.12](https://github.com/neuroplastio/hotty/blob/main/SPEC.md#56-motion-stages-and-native-cells)):
+the addon moves them itself, under the hand, and tells the program once the
+user has chosen. `features` lists `motion`, and `cells` while xterm.js draws
+with its DOM renderer: the WebGL renderer's cells can't be copied, and its
+pages get the program's fallback.
+
+- **A source** (`a=doc` with `source`) is a surface in the stage, drawn with
+  a CSS transform, `inert`, and never laid out again for its size on it. A
+  second view of one source is a second iframe with the same document, the
+  same sandbox and the same deltas. There are at most `maxSurfaces` of those,
+  and a view past them isn't drawn.
+- **Live cells** (`a=cells`) are a hole in the stage, over which xterm.js
+  has the pointer as anywhere. While a gesture or a move is under way, the
+  stage shows a copy of the rows as they were painted, and the terminal goes
+  on underneath.
+- **The wheel over a stage** is the stage's, but over live cells the
+  terminal's. Ctrl and the wheel, as a touchpad's pinch comes, is the
+  stage's over live cells too where the plan has a camera or a `reveal`.
+- **`prefers-reduced-motion`** has each move done at once.
+- **For the page**: `addon.cancelMotion()` takes a gesture or a move under
+  way back to the plan's own views, as a page's Back wants, and
+  `addon.motionCamera` is where the user has the camera now, which the last
+  `camera` event may be behind.
+
+[`examples/pod-canvas`](examples/pod-canvas/README.md) puts a stage's visits
+in the browser's history, from Go in WebAssembly.
 
 ## Try it
 
@@ -164,6 +199,7 @@ runs programs for whoever connects.
 | touch | `src/touch.ts` | SPEC §9, §9.1, §9.6: a finger's drag as wheel events and its fling, a tap, a drag a surface claims, and reading the areas a program names in the cells |
 | reveal and view | `src/view.ts` | SPEC §6.1, §9.5: the boxes that hold an element, scrolling it into view in them, and whether some of it is shown |
 | resources | `src/resources.ts`, `src/resolver.ts` | `cid:` as `blob:` URLs; sanitizing everything before it reaches a live document |
+| motion | `src/plan.ts`, `src/stage.ts` | SPEC §5.6, §9.12: a plan checked whole, then its views drawn, moved and picked, the gestures that scrub them, and the cells frozen while they move |
 | host stylesheet | `src/hostcss.ts` | §8 from `term.options` (theme, font, cell size), in a cascade layer: the palette, `--hotty-accent`, and controls, their focus ring, links and selection in the terminal's colours; a focused container has no ring, not even the browser's |
 
 - **Placement.** On the normal buffer a surface hangs from a marker, which is
@@ -848,7 +884,7 @@ Measured 2026-09-29 in headless Chromium 153 (`bench/`):
 
 ## Tests
 
-By default, the vectors come from the hotty checkout at tag `v0.12.0`.
+By default, the vectors come from the hotty checkout at tag `v0.13.0`.
 Set `HOTTY_DIR` explicitly to test the vectors, examples and reference
 client from a specific checkout, including an untagged development
 checkout. `npm run check` runs:

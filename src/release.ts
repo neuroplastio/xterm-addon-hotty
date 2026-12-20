@@ -107,6 +107,15 @@ export function parseWheel(text: string | null): "move" | "hold" | null {
   return words[1] === "hold" ? "hold" : null;
 }
 
+/** How far `data-pan-gain` says a touchpad's pan of an element goes, times
+ * what the touchpad gives (SPEC §9.11): a plain decimal from 0.1 to 10, and
+ * 1 for anything else. */
+export function panGain(text: string | null): number {
+  const t = text?.trim() ?? "";
+  const n = /^(\d+(\.\d*)?|\.\d+)$/.test(t) ? Number(t) : 1;
+  return n >= 0.1 && n <= 10 ? n : 1;
+}
+
 const POLICY = /[a-z]+(?:\s*\([^()]*\))?/g;
 
 /** The policies of a `data-release`, space-separated; none where it holds

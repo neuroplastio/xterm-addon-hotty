@@ -29,7 +29,7 @@ import { Hold, type Part } from "./hold.ts";
 import { Ink } from "./ink.ts";
 import { Live } from "./live.ts";
 import { Motion } from "./motion.ts";
-import { type Geometry, AIM, parseRelease, parseWheel, parseZoom, type Release, rootScale, settle, type Settled, settleZoom } from "./release.ts";
+import { type Geometry, AIM, panGain, parseRelease, parseWheel, parseZoom, type Release, rootScale, settle, type Settled, settleZoom } from "./release.ts";
 import { type Body, type Float, float, type Value } from "./msgpack.ts";
 import { cspSources, intersect, parse, type Policy } from "./network.ts";
 import { NO_BASE, type Store } from "./resources.ts";
@@ -41,6 +41,9 @@ const SANDBOX = "allow-same-origin allow-forms";
 const SANDBOX_FALLBACK = "allow-same-origin allow-forms allow-scripts";
 
 let cachedSandbox: string | null = null;
+
+/** How many documents the surfaces have had (`Surface.generation`). */
+let generations = 0;
 
 /** Tests whether a parent-attached listener runs on a sandboxed surface
  * document. Returns `SANDBOX` when it fires (Chromium, Firefox),
@@ -113,6 +116,9 @@ export interface Window {
 
 export interface SurfaceHost {
   layer: HTMLElement;
+  /** Whether the session speaks 0.13, whose feedback has variable ink and a
+   * pan's gain (SPEC §9.11). */
+  speaks013(): boolean;
   /** Whether the session speaks 0.12 (HOST.md §5): an 0.11 one gets none
    * of what 0.12 added. */
   speaks012(): boolean;
@@ -521,6 +527,10 @@ export class Surface {
   private programFocus = false;
   /** The document's base URL (SPEC §7.3). */
   private base = NO_BASE;
+  /** The network the document asks for (SPEC §7.2). */
+  private request: Policy = {};
+  /** Which document it is, of every surface's: each `a=doc` is another. */
+  generation = 0;
   private keyboard = false;
   /** `a=focus` came while the page's focus was outside the terminal: the
    * surface has the keyboard, and takes the browser's focus, at this
@@ -638,8 +648,8 @@ export class Surface {
    * of clicks. */
   private relayedTap: { x: number; y: number; time: number; count: number } | null = null;
   /** One cell, in CSS pixels: a drag's detail counts cells (SPEC §9.1). */
-  private cellW = 9;
-  private cellH = 17;
+  cellW = 9;
+  cellH = 17;
   private css = "";
   /** Keys whose keydown went to the program, so their keyup follows. */
   private forwarded = new Set<string>();
@@ -851,18 +861,37 @@ export class Surface {
    * is the program's again (SPEC §5.1, §5.5). `axes` (`scroll`) are the
    * axes it scrolls along, 0 for none (§5.3). */
   setDocument(html: string, detached = false, axes = 0) {
-    this.scrollDestinations.clear();
-    if (detached) this.detach();
-    this.hold.clear();
-    const scrolled = this.axes !== 0;
-    this.axes = axes;
     const parsed = new DOMParser().parseFromString(html, "text/html");
     // The document's base and its network request (SPEC §7.2, §7.3) are read
     // before the resolver drops its <base> and <meta> elements; deltas can
     // add neither, so both hold until the next a=doc.
     this.base = baseOf(parsed);
-    const request = parse(parsed.querySelector('meta[name="hotty-network" i]')?.getAttribute("content") ?? "");
-    this.resolver.ctx = { base: this.base, policy: intersect(this.host.policy, request) };
+    this.request = parse(parsed.querySelector('meta[name="hotty-network" i]')?.getAttribute("content") ?? "");
+    this.adopt(parsed, detached, axes);
+  }
+
+  /** Takes `from`'s document, as its program has it now. */
+  copy(from: Surface) {
+    this.base = from.base;
+    this.request = from.request;
+    const parsed = document.implementation.createHTMLDocument();
+    from.asProgram(() => {
+      const root = parsed.importNode(from.doc.documentElement, true);
+      from.resolver.unresolve(from.doc.documentElement, root);
+      parsed.documentElement.replaceWith(root);
+    });
+    parsed.getElementById("hotty-host")?.remove();
+    this.adopt(parsed, from.detachedState, from.axes);
+  }
+
+  private adopt(parsed: Document, detached: boolean, axes: number) {
+    this.generation = ++generations;
+    this.scrollDestinations.clear();
+    if (detached) this.detach();
+    this.hold.clear();
+    const scrolled = this.axes !== 0;
+    this.axes = axes;
+    this.resolver.ctx = { base: this.base, policy: intersect(this.host.policy, this.request) };
     const ours = this.doc.head.querySelector("base");
     if (ours && ours.getAttribute("href") !== this.base) ours.setAttribute("href", this.base);
     this.resolver.adopt(parsed.documentElement);
@@ -918,7 +947,8 @@ export class Surface {
     this.hold.answered(ack);
   }
 
-  /** The surface is paced no more: it shows nothing of its own. */
+  /** The surface is paced no more, or the session speaks another version:
+   * it shows nothing of its own. */
   dropFeedback() {
     this.dropWheelRests();
     this.hold.clear();
@@ -2285,7 +2315,7 @@ export class Surface {
     if (!id) return;
     const [c, r] = this.cellOf(e);
     const mods = modsOf(e);
-    const d: Drag = { pointer: e.pointerId, button, start: id, steps: stepsOf(start), target: id, c, r, mods, step: {}, tstep: {}, clicks: 1, ...this.feedbackFor(start, e.clientX, e.clientY, e.timeStamp) };
+    const d: Drag = { pointer: e.pointerId, button, start: id, steps: stepsOf(start), target: id, c, r, mods, step: {}, tstep: {}, clicks: 1, ...this.feedbackFor(start, e.clientX, e.clientY, e.timeStamp, pressureOf(e)) };
     d.step = this.stepIn(d, e.clientX, e.clientY);
     d.path = this.pathFor(start, d, e.timeStamp, e.pointerType === "pen");
     this.drag = d;
@@ -2297,14 +2327,14 @@ export class Surface {
   /** What a drag of `el` that began at (x, y), time `t`, keeps for what
    * the host shows of it (SPEC §9.11): nothing but its motion where the
    * surface is not paced. */
-  private feedbackFor(el: Element, x: number, y: number, t: number): Pick<Drag, "motion" | "part" | "release" | "geometry" | "aim"> {
+  private feedbackFor(el: Element, x: number, y: number, t: number, pressure: number | null = null): Pick<Drag, "motion" | "part" | "release" | "geometry" | "aim"> {
     const motion = new Motion(x, y, t);
     if (!this.feeds()) return { motion, part: null, release: null, geometry: null, aim: null };
     const release = parseRelease(el.getAttribute("data-release"));
     const rect = el.getBoundingClientRect();
     const geometry = this.geometry(el, rect, release);
-    const ink = el.hasAttribute("data-ink") ? new Ink(el, this.frame) : null;
-    ink?.add(x, y);
+    const ink = el.hasAttribute("data-ink") ? new Ink(el, this.frame, this.host.speaks013() && el.getAttribute("data-ink") === "variable") : null;
+    ink?.add(x, y, t, pressure);
     const aims = (release?.kind === "dismiss" || release?.kind === "snap") && listens(el, AIM);
     return {
       motion,
@@ -2335,9 +2365,9 @@ export class Surface {
   }
 
   /** A position the platform reported of a drag under way. */
-  private follow(d: Drag, x: number, y: number, t: number) {
+  private follow(d: Drag, x: number, y: number, t: number, pressure: number | null = null) {
     d.motion.add(x, y, t);
-    d.part?.ink?.add(x, y);
+    d.part?.ink?.add(x, y, t, pressure);
   }
 
   /** After the events of a move at time `t`: where the element shows, and
@@ -2376,7 +2406,7 @@ export class Surface {
     const d = this.drag;
     if (!d || e.pointerId !== d.pointer) return;
     for (const p of coalesced(e)) {
-      this.follow(d, p.clientX, p.clientY, p.timeStamp);
+      this.follow(d, p.clientX, p.clientY, p.timeStamp, pressureOf(p));
       if (d.path) this.addPoint(d, p.clientX, p.clientY, p.timeStamp, p.pressure);
     }
     this.showDrag(d, e.timeStamp, this.moveDrag(d, e.clientX, e.clientY, modsOf(e)));
@@ -2472,7 +2502,7 @@ export class Surface {
     this.drag = null;
     const [c, r] = this.cellOf(e);
     this.releasePoint(d, e.clientX, e.clientY, e.timeStamp, e.pressure);
-    this.follow(d, e.clientX, e.clientY, e.timeStamp);
+    this.follow(d, e.clientX, e.clientY, e.timeStamp, pressureOf(e));
     // The browser's click goes where the capture was (the root), or to
     // where the press and the release meet: the drag reports its own.
     this.endDrag(d, e.clientX, e.clientY, c, r, this.elementAt(e, c, r), modsOf(e), e.timeStamp);
@@ -4085,9 +4115,13 @@ export class Surface {
       w = { el, id, dx: 0, dy: 0, mods: modsOf(e), precise: kind, x: 0, y: 0, raf: 0, box: moves && this.feeds() ? this.layoutRect(el) : null, part: null, held: false, less: [0, 0] };
       this.wheelIn = w;
     }
-    w.dx += e.deltaX * ux;
-    w.dy += e.deltaY * uy;
-    if (moves) this.wheelMove(w, e, e.deltaX * ux, e.deltaY * uy, kind);
+    // What the host pans itself goes `data-pan-gain` times as far, and is
+    // reported so (SPEC §9.11).
+    const gain = w.box && kind && !e.ctrlKey && this.host.speaks013() ? panGain(el.getAttribute("data-pan-gain")) : 1;
+    const [dx, dy] = [e.deltaX * ux * gain, e.deltaY * uy * gain];
+    w.dx += dx;
+    w.dy += dy;
+    if (moves) this.wheelMove(w, e, dx, dy, kind);
     w.x = e.clientX;
     w.y = e.clientY;
     const win = this.frame.contentWindow;
@@ -5073,6 +5107,12 @@ function stepInTarget(t: Element | null, x: number, y: number): TargetStep {
 function coalesced(e: PointerEvent): PointerEvent[] {
   const all = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [];
   return all.length ? all : [e];
+}
+
+/** A pen's pressure, 0 included; null for a pointer that has none. A mouse
+ * reports a constant that means nothing. */
+function pressureOf(e: PointerEvent): number | null {
+  return e.pointerType === "pen" ? e.pressure : null;
 }
 
 /** Now, on the clock of the document's events' `timeStamp`s. */

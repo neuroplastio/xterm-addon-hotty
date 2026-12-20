@@ -1,0 +1,501 @@
+// The motion stage and the cells surfaces (SPEC §5.6, §9.12): what moves,
+// who hears, what stays live, and what ends it. The shared vectors check
+// what a plan is refused for (conformance.spec.ts).
+
+import { expect, test, type Page } from "@playwright/test";
+import { float, Writer, type Body } from "../../src/msgpack.ts";
+import type { Float } from "../../src/msgpack.ts";
+import { cell, delta, open, send, surface, take, write } from "./helpers.ts";
+
+const stage = (page: Page) => page.locator(".hotty-motion");
+const copies = (page: Page, s: string) => page.locator(`.hotty-motion > .hotty-surface[data-surface="${s}"]`);
+
+type View = Record<string, unknown>;
+interface Plan extends Record<string, unknown> {
+  views: View[];
+}
+
+/** Places the stage with a plan, and gives what it was answered. */
+async function plan(page: Page, rev: number, body: Plan, more: Record<string, string> = {}): Promise<string> {
+  await write(page, "\x1b[H");
+  await send(page, { a: "place", s: "scene", c: "60", r: "20", C: "1", motion: "1", n: "1", ...more }, new Writer().body({ rev, ...body } as Body));
+  return (await answers(page)).at(-1)!;
+}
+
+async function answers(page: Page): Promise<string[]> {
+  return (await take(page)).msgs.filter((m) => m.get("a") !== "ev").map((m) => (m.get("a") === "ok" ? "ok" : (m.body as { code: string }).code));
+}
+
+const moves = async (page: Page, kind = "motion") =>
+  (await take(page)).msgs.filter((m) => m.get("e") === kind).map((m) => ({ t: m.get("t"), s: m.get("s"), ...(m.body as object) }) as Record<string, unknown>);
+
+const values = (v: unknown) => (v as Float[]).map((f) => Math.round(f.value * 100) / 100);
+
+/** The program on the alternate screen, with a document for the stage and
+ * two sources of 20 by 10 cells. */
+async function start(page: Page, v = "0.11,0.12,0.13") {
+  await open(page);
+  await write(page, "\x1b[?1049h\x1b[H");
+  await send(page, { a: "q", v });
+  await send(page, { a: "doc", s: "scene" }, "<p id=own>the stage's own</p>");
+  for (const s of ["one", "two"]) await send(page, { a: "doc", s, source: "scene", c: "20", r: "10" }, `<body style="margin:0"><p id=p>${s}</p>`);
+  await take(page);
+  const { w, h } = await cell(page);
+  return { w, h, r: [0, 0, 20 * w, 10 * h].map(float) };
+}
+
+/** Where a thing of the page is from the stage's top left, rounded. */
+const at = async (page: Page, sel: string) => {
+  const o = (await stage(page).boundingBox())!;
+  const b = (await page.locator(sel).first().boundingBox())!;
+  return [b.x - o.x, b.y - o.y, b.width, b.height].map(Math.round);
+};
+const box = (s: string) => `.hotty-motion > .hotty-surface[data-surface="${s}"]`;
+
+/** What the pointer is over at a point of the stage. */
+async function over(page: Page, x: number, y: number): Promise<string> {
+  const o = (await stage(page).boundingBox())!;
+  return page.evaluate(([x, y]) => {
+    const el = document.elementFromPoint(x!, y!)!;
+    return el.closest(".hotty-motion, .hotty-motion-shield") ? "stage" : el.closest(".xterm-screen") ? "cells" : el.className;
+  }, [o.x + x, o.y + y]);
+}
+
+async function grab(page: Page, x: number, y: number, dx: number, dy: number) {
+  const o = (await stage(page).boundingBox())!;
+  await page.mouse.move(o.x + x, o.y + y);
+  await page.mouse.down();
+  await page.mouse.move(o.x + x + dx, o.y + y + dy, { steps: 5 });
+}
+
+const still = (page: Page) =>
+  page.waitForFunction(() => {
+    const w = window as unknown as { was?: string; same?: number };
+    const now = [...document.querySelectorAll<HTMLElement>(".hotty-motion > *")].map((e) => e.style.cssText).join();
+    w.same = now === w.was ? (w.same ?? 0) + 1 : 0;
+    w.was = now;
+    return w.same > 4;
+  });
+
+test("a tap goes its route at once and is told once; its answer, named by ack, replays nothing", async ({ page }) => {
+  const { r } = await start(page);
+  const pose = { views: [{ id: "a", src: "one", r, hit: { tap: "go" } }], routes: { go: { views: [{ id: "a", src: "one", r: [100, 50, 90, 80] }] } } };
+  expect(await plan(page, 1, pose)).toBe("ok");
+  await expect(page.locator('.hotty-surface[data-surface="scene"]')).not.toBeInViewport();
+  const o = (await stage(page).boundingBox())!;
+  await page.mouse.click(o.x + 30, o.y + 30);
+  await still(page);
+  expect(await at(page, box("one"))).toEqual([100, 50, 90, 80]);
+  const [told, ...rest] = await moves(page);
+  expect(rest).toEqual([]);
+  expect(told).toMatchObject({ s: "scene", t: "go", rev: 1, drop: "" });
+  expect([values(told!.travel), values(told!.camera)]).toEqual([[0, 0], [0, 0, 1]]);
+  // The stage waits for the program: another tap is nothing.
+  await page.mouse.click(o.x + 130, o.y + 80);
+  expect(await moves(page)).toEqual([]);
+  expect(await plan(page, 2, { ack: "go", views: [{ id: "a", src: "one", r: [100, 50, 90, 80] }] })).toBe("ok");
+  expect(await at(page, box("one"))).toEqual([100, 50, 90, 80]);
+  await expect(stage(page)).toHaveAttribute("data-rev", "2");
+});
+
+test("a drag scrubs its route and comes back with the pointer; it is told past the threshold only", async ({ page }) => {
+  const { r } = await start(page);
+  await plan(page, 1, {
+    views: [{ id: "a", src: "one", r, hit: { left: "go" } }],
+    routes: { go: { distance: 100, threshold: 40, views: [{ id: "a", src: "two", r: [-100, 0, 150, 100] }] } },
+  });
+  const [x0, , w0] = await at(page, box("one"));
+  await grab(page, 150, 60, -50, 4);
+  const half = await at(page, box("one"));
+  expect(half[0]).toBeLessThan(x0! - 40);
+  expect(half[2]).toBeLessThan(w0!);
+  // Past 65% it is the source it goes to.
+  const o = (await stage(page).boundingBox())!;
+  await page.mouse.move(o.x + 80, o.y + 64);
+  await expect(page.locator(box("two"))).toBeVisible();
+  await expect(page.locator(box("one"))).toBeHidden();
+  await page.mouse.move(o.x + 130, o.y + 62, { steps: 4 });
+  await page.mouse.up();
+  await still(page);
+  expect(await at(page, box("one"))).toEqual([x0, 0, w0, Math.round((r[3] as Float).value)]);
+  expect(await moves(page)).toEqual([]);
+
+  await grab(page, 150, 60, -45, 0);
+  await page.mouse.up();
+  const [told] = await moves(page);
+  expect([told!.t, values(told!.travel)]).toEqual(["go", [-45, 0]]);
+});
+
+test("views of one source are the same document, its deltas and its resources in each", async ({ page }) => {
+  const { r } = await start(page);
+  await delta(page, { s: "one" }, { op: "text", t: "p", v: "before" }, { op: "attr", t: "p", k: "class", v: "x" });
+  await plan(page, 1, { views: [{ id: "a", src: "one", r }, { id: "b", src: "one", r: [200, 100, 50, 50] }] });
+  await expect(copies(page, "one")).toHaveCount(2);
+  const texts = () => Promise.all([0, 1].map((i) => copies(page, "one").nth(i).frameLocator("iframe").locator("#p").textContent()));
+  expect(await texts()).toEqual(["before", "before"]);
+  await delta(page, { s: "one" }, { op: "text", t: "p", v: "after" });
+  expect(await texts()).toEqual(["after", "after"]);
+  await send(page, { a: "doc", s: "one", source: "scene", c: "20", r: "10" }, "<p id=p>again</p>");
+  expect(await texts()).toEqual(["again", "again"]);
+  await send(page, { a: "doc", s: "one", source: "scene", c: "20", r: "10" }, "<link rel=stylesheet href=cid:look><p id=p>styled</p>");
+  for (const color of ["rgb(1, 2, 3)", "rgb(4, 5, 6)"]) {
+    await send(page, { a: "res", id: "look", type: "text/css" }, `p { color: ${color} }`);
+    for (const i of [0, 1]) await expect(copies(page, "one").nth(i).frameLocator("iframe").locator("#p")).toHaveCSS("color", color);
+  }
+  await send(page, { a: "del", s: "one" });
+  await expect(copies(page, "one")).toHaveCount(0);
+});
+
+test("a source, and every copy of it, is sandboxed and cleaned as a surface is, and takes no input", async ({ page }) => {
+  const { r } = await start(page);
+  const html = `<meta name=hotty-network content="img-src https://evil.test"><script>top.pwned=1</script>
+    <img src="x" onerror="top.pwned=1"><a id=a href="javascript:top.pwned=1">a</a><input id=i autofocus>`;
+  await send(page, { a: "doc", s: "one", source: "scene", c: "20", r: "10" }, html);
+  await delta(page, { s: "one" }, { op: "append", t: "a", v: "<img src=y onload='top.pwned=1'>" });
+  await plan(page, 1, { views: [{ id: "a", src: "one", r }, { id: "b", src: "one", r: [200, 100, 50, 50] }, { id: "c", src: "one", r: [300, 100, 50, 50] }] });
+  const seen = await page.evaluate(() =>
+    [...document.querySelectorAll<HTMLElement>('.hotty-motion > .hotty-surface[data-surface="one"]')].map((b) => {
+      const f = b.querySelector("iframe")!;
+      const d = f.contentDocument!;
+      return {
+        sandbox: f.getAttribute("sandbox"), inert: b.inert, events: b.style.pointerEvents, scripts: d.querySelectorAll("script").length,
+        handlers: [...d.querySelectorAll("*")].flatMap((e) => e.getAttributeNames()).filter((n) => n.startsWith("on")),
+        href: d.getElementById("a")!.getAttribute("href"), csp: d.querySelectorAll("meta[http-equiv]").length,
+      };
+    }),
+  );
+  const plain = await page.evaluate(() => document.querySelector('.hotty-surface[data-surface="scene"] iframe')!.getAttribute("sandbox"));
+  expect(seen).toHaveLength(3);
+  for (const s of seen) expect(s).toEqual({ sandbox: plain, inert: true, events: "none", scripts: 0, handlers: [], href: "about:invalid", csp: seen[0]!.csp });
+  expect(await page.evaluate(() => (window as unknown as { pwned?: number }).pwned)).toBeUndefined();
+  expect(await page.evaluate(() => document.activeElement?.tagName)).not.toBe("IFRAME");
+});
+
+test("a source costs no document until it is drawn, or changed", async ({ page }) => {
+  const { r } = await start(page);
+  for (let i = 0; i < 40; i++) await send(page, { a: "doc", s: `s${i}`, source: "scene", c: "20", r: "10" }, `<p id=p>${i}</p>`);
+  const made = page.locator(".hotty-motion iframe");
+  await expect(made).toHaveCount(0);
+  await plan(page, 1, { views: [{ id: "a", src: "s3", r }, { id: "far", src: "s4", r: [5000, 0, 10, 10] }], routes: { go: { views: [{ id: "a", src: "s5", r }] } } });
+  await expect(made).toHaveCount(1);
+  await send(page, { a: "delta", s: "s7", n: "1" }, new Writer().body({ ops: [{ op: "text", t: "none", v: "x" }] }));
+  expect(await answers(page)).toEqual(["ENOTARGET"]);
+  await delta(page, { s: "s7" }, { op: "text", t: "p", v: "changed" });
+  await plan(page, 2, { ms: 0, views: [{ id: "a", src: "s7", r }] });
+  await expect(copies(page, "s7").frameLocator("iframe").locator("#p")).toHaveText("changed");
+  // Each counts as a surface all the same.
+  for (let i = 40; i < 61; i++) await send(page, { a: "doc", s: `s${i}`, source: "scene", c: "20", r: "10" }, "<p>x</p>");
+  await take(page);
+  await send(page, { a: "doc", s: "more", source: "scene", c: "20", r: "10", n: "1" }, "<p>x</p>");
+  expect(await answers(page)).toEqual(["EQUOTA"]);
+  await send(page, { a: "del", s: "s60", n: "1" });
+  await send(page, { a: "doc", s: "more", source: "scene", c: "20", r: "10", n: "1" }, "<p>x</p>");
+  expect(await answers(page)).toEqual(["ok", "ok"]);
+});
+
+test("the program hears nothing of a source, whatever its document asks for", async ({ page }) => {
+  const { r } = await start(page);
+  await send(page, { a: "doc", s: "one", source: "scene", c: "20", r: "10", scroll: "1" },
+    `<div id=all data-on="view click press hover move wheel drag focus" style="height:900px"><input id=i data-on="input focus caret" autofocus></div>`);
+  await plan(page, 1, { views: [{ id: "a", src: "one", r }, { id: "b", src: "one", r: [200, 100, 50, 50] }] });
+  await grab(page, 40, 40, 30, 30);
+  await page.mouse.up();
+  await page.mouse.wheel(0, 40);
+  await page.keyboard.press("x");
+  const { msgs, raw } = await take(page);
+  expect(raw).toBe("x");
+  expect(msgs.map((m) => m.get("e")).filter((e) => e !== "pointer")).toEqual([]);
+});
+
+test("a plan of many views holds no more copies than surfaces", async ({ page }) => {
+  await start(page);
+  const views = Array.from({ length: 200 }, (_, i) => ({ id: `v${i}`, src: "one", r: [(i % 20) * 10, Math.floor(i / 20) * 10, 9, 9] }));
+  expect(await plan(page, 1, { views })).toBe("ok");
+  expect(await copies(page, "one").count()).toBeLessThanOrEqual(65);
+});
+
+/** The stage with the cells live in a region of 20 by 5 at (2, 1). */
+async function live(page: Page, more: View[] = [], view: View = {}) {
+  const s = await start(page);
+  await send(page, { a: "cells", s: "grid" });
+  await write(page, "\x1b[2;3H");
+  await send(page, { a: "place", s: "grid", c: "20", r: "5", C: "1" });
+  await write(page, "\x1b[2;3Hlive cells");
+  const pose = {
+    views: [{ id: "a", cells: "grid", ...view }, ...more, { id: "bar", r: [0, 200, 300, 60], src: "two", hit: { left: "go" } }],
+    routes: { go: { distance: 100, views: [{ id: "a", src: "two", r: [0, 0, 400, 300] }] } },
+  };
+  expect(await plan(page, 1, pose)).toBe("ok");
+  return { ...s, pose };
+}
+
+test("cells stay the terminal's at rest, and move as they were painted while the terminal goes on", async ({ page }) => {
+  const { w, h } = await live(page, [{ id: "top", src: "one", r: [60, 30, 40, 20], hit: { tap: "go" } }]);
+  expect(await over(page, 3 * w, 1.5 * h)).toBe("cells");
+  expect(await over(page, 80, 40)).toBe("stage");
+  expect(await over(page, w, h / 2)).toBe("stage");
+  await write(page, "\x1b[?1000h\x1b[?1006h");
+  const o = (await stage(page).boundingBox())!;
+  await page.mouse.click(o.x + 4.5 * w, o.y + 1.5 * h);
+  expect((await take(page)).raw).toContain("\x1b[<0;5;2M");
+  // A press on the stage is the stage's alone.
+  await page.mouse.click(o.x + w / 2, o.y + h / 2);
+  expect((await take(page)).raw).toBe("");
+
+  await grab(page, 250, 230, -50, 0);
+  const frozen = page.locator(".hotty-frozen");
+  await expect(frozen).toBeVisible();
+  expect(await over(page, 3 * w, 1.5 * h)).toBe("stage");
+  await write(page, "\x1b[2;3Hnew  cells");
+  await expect(frozen).toContainText("live cells");
+  await expect(page.locator(".xterm-screen > .xterm-rows")).toContainText("new  cells");
+  await page.mouse.move(o.x + 250, o.y + 230, { steps: 4 });
+  await page.mouse.up();
+  await expect(frozen).toHaveCount(0);
+  expect(await over(page, 3 * w, 1.5 * h)).toBe("cells");
+  expect(await moves(page)).toEqual([]);
+});
+
+test("a drag that begins on the cells ends there wherever it is let go, over the stage too", async ({ page }) => {
+  const { w, h } = await live(page);
+  await write(page, "\x1b[?1002h\x1b[?1006h");
+  const o = (await stage(page).boundingBox())!;
+  await page.mouse.move(o.x + 4.5 * w, o.y + 1.5 * h);
+  await page.mouse.down();
+  await page.mouse.move(o.x + 5 * w, o.y + 12.5 * h, { steps: 3 });
+  await page.mouse.up();
+  const { raw, msgs } = await take(page);
+  expect(raw).toMatch(/\x1b\[<0;\d+;13m$/);
+  expect(msgs.filter((m) => m.get("e") === "motion")).toEqual([]);
+});
+
+test("hidden cells leave the view its source, and the plan needs them placed again", async ({ page }) => {
+  const { w, h, pose } = await live(page, [], { src: "one" });
+  await expect(page.locator(box("one"))).toBeHidden();
+  await send(page, { a: "hide", s: "grid" });
+  await expect(page.locator(box("one"))).toBeVisible();
+  expect(await over(page, 3 * w, 1.5 * h)).toBe("stage");
+  expect(await plan(page, 2, pose)).toBe("EINVAL");
+  await expect(stage(page)).toHaveAttribute("data-rev", "1");
+});
+
+test("a camera pans and zooms by hand, and is told a few times, not a frame each", async ({ page }) => {
+  await start(page);
+  await plan(page, 4, { camera: [0, 0, float(0.5)], views: [{ id: "a", src: "one", r: [100, 100, 100, 100], world: true, hit: { tap: "in" } }] });
+  expect(await at(page, box("one"))).toEqual([50, 50, 50, 50]);
+  await grab(page, 300, 200, 40, 20);
+  await page.waitForTimeout(200);
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  const told = await moves(page, "camera");
+  expect(told.length).toBeGreaterThan(0);
+  expect(told.length).toBeLessThan(5);
+  expect(told.at(-1)).toMatchObject({ s: "scene", t: undefined, rev: 4 });
+  expect(values(told.at(-1)!.camera)).toEqual([40, 20, 0.5]);
+  expect((await page.evaluate(() => window.hotty.addon.motionCamera))!.map((n) => Math.round(n * 100) / 100)).toEqual([40, 20, 0.5]);
+  // Ctrl and the wheel zoom about the pointer, and not the page.
+  const o = (await stage(page).boundingBox())!;
+  await page.mouse.move(o.x + 90, o.y + 70);
+  await page.keyboard.down("Control");
+  await page.mouse.wheel(0, -20);
+  await page.keyboard.up("Control");
+  const [x, y, size] = await at(page, box("one"));
+  expect([x, y]).toEqual([90, 70]);
+  expect(size).toBeGreaterThan(50);
+});
+
+test("with reduced motion a tap is where it goes at once", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const { r } = await start(page);
+  await plan(page, 1, { views: [{ id: "a", src: "one", r, hit: { tap: "go" } }], routes: { go: { views: [{ id: "a", src: "one", r: [100, 50, 90, 80] }] } } });
+  const o = (await stage(page).boundingBox())!;
+  await page.mouse.click(o.x + 30, o.y + 30);
+  expect(await at(page, box("one"))).toEqual([100, 50, 90, 80]);
+  expect(await moves(page)).toHaveLength(1);
+});
+
+test("a press on the stage gives the terminal the keyboard", async ({ page }) => {
+  const { r } = await start(page);
+  await plan(page, 1, { views: [{ id: "a", src: "one", r }] });
+  await page.evaluate(() => (document.activeElement as HTMLElement).blur());
+  const o = (await stage(page).boundingBox())!;
+  await page.mouse.click(o.x + 30, o.y + 30);
+  await page.keyboard.press("x");
+  expect((await take(page)).raw).toBe("x");
+});
+
+test("the sources and the stage follow the cell's size and the theme", async ({ page }) => {
+  await live(page, [{ id: "top", src: "one", r: [60, 30, 40, 20] }]);
+  await page.evaluate(() => {
+    const t = (window.hotty as unknown as { term: { options: { fontSize: number; theme: object } } }).term;
+    t.options.fontSize += 4;
+    t.options.theme = { background: "#102030" };
+  });
+  const { w, h } = await cell(page);
+  await expect.poll(async () => {
+    const b = (await stage(page).boundingBox())!;
+    return [Math.round(b.width), Math.round(b.height)];
+  }).toEqual([Math.round(60 * w), Math.round(20 * h)]);
+  await expect(stage(page)).toHaveCSS("background-color", "rgb(16, 32, 48)");
+  expect(await at(page, box("one"))).toEqual([60, 30, 40, 20]);
+  expect(await over(page, 21.5 * w, 5.5 * h)).toBe("cells");
+  expect(await over(page, 22.5 * w, 5.5 * h)).toBe("stage");
+});
+
+test("with the WebGL renderer, or none whose rows can be copied, there are no cells surfaces", async ({ page }) => {
+  await start(page);
+  await page.evaluate(() => document.querySelector(".xterm-screen > .xterm-rows")!.remove());
+  await send(page, { a: "q", v: "0.13", n: "1" });
+  const caps = (await take(page)).msgs[0]!.body as { features: string[] };
+  expect(caps.features).toContain("motion");
+  expect(caps.features).not.toContain("cells");
+  await send(page, { a: "cells", s: "grid", n: "1" });
+  expect(await answers(page)).toEqual(["EINVAL"]);
+});
+
+test.describe("touch", () => {
+  test.use({ hasTouch: true });
+  test.beforeEach(({ browserName }) => test.skip(browserName !== "chromium", "Playwright gives Firefox no touch moves"));
+
+  const fingers = async (page: Page) => {
+    const cdp = await page.context().newCDPSession(page);
+    const o = (await stage(page).boundingBox())!;
+    return (type: "touchStart" | "touchMove" | "touchEnd" | "touchCancel", ...points: [number, number][]) =>
+      cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y], id) => ({ x: o.x + x, y: o.y + y, id })) });
+  };
+
+  test("a finger scrubs, holds and carries, and two pinch; none of it reaches the terminal", async ({ page }) => {
+    const { r } = await start(page);
+    await write(page, "\x1b[?1002h\x1b[?1006h");
+    const pose = {
+      reveal: "out",
+      views: [{ id: "a", src: "one", r, hit: { left: "go", reorder: "a" } }, { id: "b", src: "two", r: [250, 0, 80, 80], hit: { reorder: "b" } }],
+      routes: { go: { views: [] }, out: { views: [] } },
+    };
+    await plan(page, 1, pose);
+    const touch = await fingers(page);
+    const told = async () => {
+      const { msgs, raw } = await take(page);
+      expect(raw).toBe("");
+      return msgs.filter((m) => m.get("e") === "motion").map((m) => [m.get("t"), (m.body as { drop: string }).drop]);
+    };
+    await touch("touchStart", [150, 50]);
+    await touch("touchMove", [120, 50]);
+    await touch("touchMove", [70, 50]);
+    await touch("touchEnd");
+    expect(await told()).toEqual([["go", ""]]);
+    await plan(page, 2, { ...pose, ack: "go", ms: 0 });
+    // A cancelled touch is no action.
+    await touch("touchStart", [150, 50]);
+    await touch("touchMove", [60, 50]);
+    await touch("touchCancel");
+    await still(page);
+    expect(await told()).toEqual([]);
+    await touch("touchStart", [150, 50]);
+    await page.waitForTimeout(450);
+    await touch("touchMove", [280, 40]);
+    await touch("touchEnd");
+    expect(await told()).toEqual([["a", "b"]]);
+    await plan(page, 3, { ...pose, ack: "a", ms: 0 });
+    await touch("touchStart", [40, 50], [160, 50]);
+    await touch("touchMove", [70, 50], [130, 50]);
+    await touch("touchMove", [90, 50], [110, 50]);
+    await touch("touchEnd");
+    expect(await told()).toEqual([["out", ""]]);
+  });
+});
+
+const ends: [string, (page: Page) => Promise<unknown>, "shown" | "gone" | "hidden"][] = [
+  ["a plain placement", (page) => send(page, { a: "place", s: "scene", c: "30", r: "5" }), "shown"],
+  ["a new document", (page) => send(page, { a: "doc", s: "scene" }, "<p id=own>new</p>"), "shown"],
+  ["a=detach", (page) => send(page, { a: "detach", s: "scene" }), "shown"],
+  ["a=hide", (page) => send(page, { a: "hide", s: "scene" }), "hidden"],
+  ["a=del", (page) => send(page, { a: "del", s: "scene" }), "gone"],
+  ["a=del of everything", (page) => send(page, { a: "del" }), "gone"],
+  ["leaving the alternate screen", (page) => write(page, "\x1b[?1049l"), "gone"],
+  ["a reset", (page) => write(page, "\x1bc"), "gone"],
+  ["a session in 0.12", (page) => send(page, { a: "q", v: "0.12" }), "shown"],
+];
+for (const [how, end, own] of ends) {
+  test(`${how} ends the motion, under way or not`, async ({ page }) => {
+    await live(page);
+    await grab(page, 250, 230, -50, 0);
+    await expect(page.locator(".hotty-frozen")).toBeVisible();
+    await end(page);
+    await expect(page.locator(".hotty-frozen")).toHaveCount(0);
+    expect(await page.locator(".hotty-motion:visible").count()).toBe(0);
+    const doc = page.locator('.hotty-surface[data-surface="scene"]');
+    if (own === "gone") await expect(doc).toHaveCount(0);
+    else if (own === "hidden") await expect(doc).toBeHidden();
+    else await expect(doc).toBeVisible();
+    await take(page);
+    await page.mouse.up();
+    expect(await moves(page)).toEqual([]);
+  });
+}
+
+test("a new document of the stage's needs its sources again, and its plans start over", async ({ page }) => {
+  const { r } = await start(page);
+  const views = [{ id: "a", src: "one", r }];
+  expect(await plan(page, 5, { views })).toBe("ok");
+  await send(page, { a: "doc", s: "scene" }, "<p>new</p>");
+  expect(await plan(page, 6, { views })).toBe("EINVAL");
+  await send(page, { a: "doc", s: "one", source: "scene", c: "20", r: "10" }, "<p>one</p>");
+  expect(await plan(page, 1, { views })).toBe("ok");
+});
+
+test("a stage is at the top left of the alternate screen, whole, and the only one", async ({ page }) => {
+  const { r } = await start(page);
+  const views = [{ id: "a", src: "one", r }];
+  for (const more of [{ C: "0" }, { r: "auto" }, { b: "1" }, { x: "0", y: "0", w: "5", h: "5" }, { c: "1001" }, { c: "1000", r: "1000" }] as Record<string, string>[]) {
+    expect(await plan(page, 1, { views }, more), JSON.stringify(more)).toBe("EINVAL");
+  }
+  await write(page, "\x1b[2;2H");
+  await send(page, { a: "place", s: "scene", c: "60", r: "20", C: "1", motion: "1", n: "1" }, new Writer().body({ rev: 1, views } as unknown as Body));
+  expect(await answers(page)).toEqual(["EINVAL"]);
+  expect(await plan(page, 1, { views })).toBe("ok");
+  await send(page, { a: "doc", s: "late" }, "<p>late</p>");
+  expect(await plan(page, 1, { views: [] }, { s: "late" })).toBe("EINVAL");
+  await send(page, { a: "place", s: "one", c: "5", r: "5", n: "1" });
+  await send(page, { a: "focus", s: "one", n: "1" });
+  expect(await answers(page)).toEqual(["EINVAL", "EINVAL"]);
+  await write(page, "\x1b[?1049l\x1b[H");
+  await send(page, { a: "doc", s: "scene" }, "<p>main</p>");
+  expect(await plan(page, 1, { views: [] })).toBe("EINVAL");
+});
+
+test("an earlier session, or one that has not asked, has no motion and no cells", async ({ page }) => {
+  await open(page);
+  for (const v of ["", "0.12"]) {
+    if (v) {
+      await send(page, { a: "q", v, n: "1" });
+      const caps = (await take(page)).msgs[0]!.body as { features: string[] };
+      expect(caps.features).not.toContain("motion");
+      expect(caps.features).not.toContain("cells");
+    }
+    await write(page, "\x1b[?1049h\x1b[H");
+    await send(page, { a: "cells", s: "grid", n: "1" });
+    expect(await answers(page)).toEqual(["EINVAL"]);
+    // The keys are none it knows: a document, and a placement of it.
+    await send(page, { a: "doc", s: "plain", source: "scene", c: "20", r: "10" }, "<p id=p>plain</p>");
+    await send(page, { a: "place", s: "plain", c: "20", r: "2", motion: "1", C: "1", n: "1" });
+    expect(await answers(page)).toEqual(["ok"]);
+    await expect(surface(page, "plain").locator("#p")).toBeVisible();
+    await expect(stage(page)).toHaveCount(0);
+    await write(page, "\x1b[?1049l");
+  }
+});
+
+test("a frame in synchronized output is the cells, their placement and the plan at once", async ({ page }) => {
+  const { w, h } = await start(page);
+  await write(page, "\x1b[?2026h");
+  await send(page, { a: "cells", s: "grid" });
+  await write(page, "\x1b[3;4H");
+  await send(page, { a: "place", s: "grid", c: "10", r: "2", C: "1" });
+  await write(page, "synced\x1b[H");
+  await send(page, { a: "place", s: "scene", c: "60", r: "20", C: "1", motion: "1", n: "1" }, new Writer().body({ rev: 1, views: [{ id: "a", cells: "grid" }] } as unknown as Body));
+  await write(page, "\x1b[?2026l");
+  await expect.poll(() => answers(page)).toEqual(["ok"]);
+  expect(await over(page, 5 * w, 2.5 * h)).toBe("cells");
+  expect(await over(page, 2 * w, 2.5 * h)).toBe("stage");
+});

@@ -45,7 +45,7 @@ async function hand(page: Page) {
 }
 
 async function place(page: Page, html: string, rows = "8") {
-  await send(page, { a: "q", n: "0", v: "0.11,0.12" });
+  await send(page, { a: "q", n: "0", v: "0.11,0.12,0.13" });
   await send(page, { a: "doc", s: "x", q: "2" }, html);
   await send(page, { a: "place", s: "x", c: "40", r: rows, q: "2" });
   await take(page);

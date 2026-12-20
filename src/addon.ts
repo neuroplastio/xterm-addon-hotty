@@ -13,7 +13,6 @@
 // scrollback. On the alternate buffer, where markers do not work (as
 // xterm.js's own image addon notes), it sits on fixed cells.
 
-import { MotionStage } from "./stage.ts";
 import type { IBufferRange, IDisposable, IMarker, ITerminalAddon, Terminal } from "@xterm/xterm";
 import { boxBackground, hostCss, palette } from "./hostcss.ts";
 import { DeltaError, readDelta } from "./delta.ts";
@@ -23,6 +22,8 @@ import { clean, type Policy } from "./network.ts";
 import { Store } from "./resources.ts";
 import { displayKey, EDIT_ACTIONS, editAction, editOf, type Platform, pressNames, readKey } from "./keys.ts";
 import { entries, find, hides, isGroup, type Menu, type MenuEntry, Menus, readMenu, readSeq, shownLevel } from "./menu.ts";
+import { type Plan, PlanError, readPlan, type Rect } from "./plan.ts";
+import { MotionStage } from "./stage.ts";
 import { buttonMask, type KeySettings, type Route, type Scheme, Surface, type SurfaceHost } from "./surface.ts";
 import { areaAt, areaDrags, LONG_PRESS_MS, readTouchAreas, Touch, type TouchArea, type TouchBegin } from "./touch.ts";
 import { HOST, VERSION } from "./version.ts";
@@ -30,8 +31,6 @@ import { Assembler, Control, encode, MAX_COMMAND, OSC, strictText, type Command,
 import { DEFAULT_FRAME, Pacer, readAck, type PaceEvent } from "./pace.ts";
 
 export interface HottyOptions {
-  /** Experimental full-screen x-blitz-motion stage. DOM renderer only. */
-  experimentalMotion?: boolean;
   /** Most surfaces at once (reported under `limits`). Default 64. */
   maxSurfaces?: number;
   /** Bytes of resources (reported under `limits`). Default 64 MB. */
@@ -166,7 +165,7 @@ const GESTURE_MS = 150;
 
 /** The hotty versions the addon speaks (SPEC §4), highest first. The first
  * is VERSION's MAJOR.MINOR (gov P-5 rule 6). */
-export const SPEAKS = ["0.12", "0.11"];
+export const SPEAKS = ["0.13", "0.12", "0.11"];
 
 /**
  * The version a query is answered in (SPEC §4): the highest the addon
@@ -174,7 +173,7 @@ export const SPEAKS = ["0.12", "0.11"];
  * spelling (`major.minor`, no leading zeros), so an entry is one only
  * exactly: `0.20` is not 0.2. None, as with no `v` at all, is `EVERSION`,
  * its detail the versions the addon speaks (§3.6), lowest first as a query
- * lists them (`0.11,0.12`).
+ * lists them (`0.11,0.12,0.13`).
  */
 function answerIn(v: string | undefined): string {
   const listed = (v ?? "").split(",");
@@ -209,6 +208,16 @@ interface Placement {
   row: number;
   marker?: IMarker;
   disposables: IDisposable[];
+  /** It is the motion stage (SPEC §5.6). */
+  motion: boolean;
+}
+
+/** Where a cells surface (SPEC §5.6) is placed. */
+interface Grid {
+  spot: Spot;
+  cols: number;
+  rows: number;
+  gone?: IDisposable;
 }
 
 /** A command held while synchronized output is on, and for `a=place`,
@@ -224,6 +233,29 @@ class Failure extends Error {
     super(detail);
     this.code = code;
   }
+}
+
+/** The most pixels of the display a stage or a source has. */
+const MAX_PIXELS = 16_777_216;
+
+/** A size that is given whole, as a stage, a source and cells have it. */
+function fixedSize(c: Control): { cols: number; rows: number } {
+  const size = (k: string) => {
+    const text = c.get(k) ?? "";
+    const n = Number(text);
+    if (!/^[0-9]+$/.test(text) || n < 1 || n > 1000) throw new Failure("EINVAL", `${k} is a whole number from 1 to 1000`);
+    return n;
+  };
+  return { cols: size("c"), rows: size("r") };
+}
+
+/** What `a=place` does not take for a cells surface. */
+const NOT_OF_CELLS = ["x", "y", "w", "h", "z", "b", "p", "f", "v", "pace", "motion"];
+
+function gridSize(c: Control): { cols: number; rows: number } {
+  const other = NOT_OF_CELLS.find((k) => c.get(k) !== undefined);
+  if (other) throw new Failure("EINVAL", `cells are placed without ${other}`);
+  return fixedSize(c);
 }
 
 /** The optional features the addon has (SPEC §4). It lets the pointer pass
@@ -257,24 +289,15 @@ type MouseLike = Keys & Pick<MouseEvent, "screenX" | "screenY" | "buttons" | "de
 
 export class HottyAddon implements ITerminalAddon {
   private term!: Terminal;
-  private motion?: MotionStage;
-
-  /** The embedding page can interrupt a gesture on a visit traversal. */
-  cancelMotion() { this.motion?.cancel(); }
-
-  /** Last local position, including movement since the last camera event. */
-  get motionCamera() { return this.motion?.cameraPosition; }
-
-  private motionStage() {
-    return this.motion ??= new MotionStage(this.ensureLayer(),
-      (name, layer) => new Surface(name, { ...this.host(), layer }, this.hostCss(), this.scheme()),
-      () => this.cell(),
-      // Snapshot only the painted DOM rows. xterm keeps consuming VT in place.
-      () => this.term.element?.querySelector(".xterm-screen > .xterm-rows")?.cloneNode(true) as HTMLElement | undefined,
-      (event, token, body) => this.term.input(encode(new Control([["e", event], ["s", "scene"], ["t", token]]),
-        new Writer().body(body)), false),
-      () => this.term.focus(), this.opts.maxSurfaces);
-  }
+  /** The motion stage and its sources (SPEC §5.6), once a program has one. */
+  private motion: MotionStage | null = null;
+  /** The cells surfaces (SPEC §5.6), and where each is placed. */
+  private readonly grids = new Map<string, Grid | null>();
+  /** The sources (SPEC §5.6) whose surfaces are not made yet. */
+  private readonly drafts = new Map<string, { html: string; cols: number; rows: number }>();
+  /** The session's query was answered in 0.13, which its motion and cells
+   * need: what a program sends before one has none. */
+  private motions = false;
   private readonly opts: Required<Pick<HottyOptions, "maxSurfaces" | "resourceQuota">> & HottyOptions;
   private readonly store: Store;
   private readonly surfaces = new Map<string, Surface>();
@@ -300,7 +323,7 @@ export class HottyAddon implements ITerminalAddon {
   /** A mouse gesture that started on the cells can cross into an iframe. */
   private cellHold: { pointer: number; buttons: number } | null = null;
   private readonly cellPointerDown = (e: PointerEvent) => {
-    if (e.pointerType === "touch" || e.button < 0 || !(e.buttons & buttonMask(e.button))) return;
+    if (e.pointerType === "touch" || e.button < 0 || !(e.buttons & buttonMask(e.button)) || this.motion?.contains(e.target)) return;
     this.cellHold = { pointer: e.pointerId, buttons: e.buttons };
     // Keep xterm's native mouse listeners in the parent document.
     if (this.term.modes.mouseTrackingMode !== "none" && e.target instanceof Element) {
@@ -408,6 +431,7 @@ export class HottyAddon implements ITerminalAddon {
     this.pacer.limit = options.paceWindow ?? 0;
     this.store.onChange = (names) => {
       for (const s of this.surfaces.values()) s.refresh(names);
+      for (const s of this.motion?.allCopies() ?? []) s.refresh(names);
     };
   }
 
@@ -471,6 +495,7 @@ export class HottyAddon implements ITerminalAddon {
         this.store.clear();
         this.assembler.reset();
         this.version = SPEAKS[0]!; // the session ends with the reset
+        this.motions = false;
         this.taken.normal.clear();
         this.taken.alternate.clear();
         this.editPace.normal = this.editPace.alternate = false;
@@ -563,6 +588,19 @@ export class HottyAddon implements ITerminalAddon {
     return this.surfaces.get(surface)?.look(id, props) ?? null;
   }
 
+  /** Stops what the motion stage (SPEC §5.6) has under way, a gesture or a
+   * flight, and shows its plan's own pose: for a page that takes the user
+   * elsewhere meanwhile, as its Back does. */
+  cancelMotion(): void {
+    this.motion?.cancel();
+  }
+
+  /** The motion stage's camera where the user has it now, which the last
+   * `camera` event may be behind; undefined without one. */
+  get motionCamera(): number[] | undefined {
+    return this.motion?.camera;
+  }
+
   // --- Wire -----------------------------------------------------------------
 
   private onOsc(data: string): boolean | Promise<boolean> {
@@ -611,6 +649,11 @@ export class HottyAddon implements ITerminalAddon {
     try {
       // A surface the batch creates before it is placed too.
       const name = this.surfaceName(c);
+      if (this.cellsHeld(name)) {
+        at.rows = gridSize(c).rows;
+        this.moveCursorBelow(at.rows);
+        return at;
+      }
       if (!this.surfaces.has(name) && !this.held.some((h) => h.cmd.control.get("a") === "doc" && h.cmd.control.get("s") === name)) return at;
       const { cellW, cellH } = this.cell();
       const { rows, win } = this.measure(c, (cols) => this.existing(c).contentRows(cols, cellW, cellH));
@@ -623,6 +666,13 @@ export class HottyAddon implements ITerminalAddon {
       // It fails as it is applied.
     }
     return at;
+  }
+
+  /** Whether `name` is a cells surface once what the batch holds is
+   * applied. */
+  private cellsHeld(name: string): boolean {
+    const last = this.held.findLast(({ cmd }) => ["doc", "cells"].includes(cmd.control.get("a") ?? "") && cmd.control.get("s") === name);
+    return last ? last.cmd.control.get("a") === "cells" : this.grids.has(name);
   }
 
   private release() {
@@ -823,22 +873,6 @@ export class HottyAddon implements ITerminalAddon {
 
   private dispatch(action: string, cmd: Command, at?: Spot): Reply | void | Promise<Reply | void> {
     const c = cmd.control;
-    if (this.opts.experimentalMotion) {
-      if (action === "doc" && c.get("x-blitz-source") === "scene") {
-        this.motionStage().source(this.surfaceName(c), Number(c.get("c")), Number(c.get("r")), cmd.payload);
-        return;
-      }
-      if (action === "place" && c.get("x-blitz-motion") === "1" && c.get("s") === "scene") {
-        this.motionStage().place(cmd.payload);
-        return;
-      }
-      if (action === "delta" && this.motion?.delta(c.get("s") ?? "", cmd.payload)) return;
-      if (action === "del" && this.motion?.forget(c.get("s") ?? "")) return;
-      if (action === "del" && !c.get("id") && (!c.get("s") || c.get("s") === "scene")) {
-        this.motion?.dispose();
-        this.motion = undefined;
-      }
-    }
     switch (action) {
       case "q":
         // Answered at once, `late=1` or not: the addon is attached to its
@@ -861,9 +895,19 @@ export class HottyAddon implements ITerminalAddon {
         // A document that is not UTF-8 changes nothing (SPEC §3.3).
         const doc = strictText(cmd.payload);
         if (doc === null) throw new Failure("EINVAL", "payload is not UTF-8");
+        const source = this.motions ? c.get("source") : undefined;
+        const bound = source === undefined ? null : this.sourceOf(name, source, c);
+        // Another type of surface by its name goes first (SPEC §5.6), and
+        // the stage's plan with the document it was for.
+        if (this.grids.has(name) || (this.motion?.isSource(name) ?? false) !== (bound !== null)) this.remove(name);
+        else this.endMotion(name);
+        if (bound) {
+          this.defineSource(name, source!, bound, doc);
+          return;
+        }
         let s = this.surfaces.get(name);
         if (!s) {
-          if (this.surfaces.size >= this.opts.maxSurfaces) throw new Failure("EQUOTA", `at most ${this.opts.maxSurfaces} surfaces`);
+          this.room();
           s = new Surface(name, this.host(), this.hostCss(), this.scheme());
           this.surfaces.set(name, s);
           // Its events count from here (SPEC §9.10).
@@ -878,8 +922,20 @@ export class HottyAddon implements ITerminalAddon {
         s.setDocument(doc, c.get("d") === "1", scroll === "1" || scroll === "2" || scroll === "3" ? Number(scroll) : 0);
         return;
       }
+      case "cells": {
+        if (!this.motions || !this.paintsCells()) throw new Failure("EINVAL", "unknown action a=cells");
+        const name = this.surfaceName(c);
+        if (cmd.payload.length || ["c", "r", "x", "y", "w", "h"].some((k) => c.get(k) !== undefined)) throw new Failure("EINVAL", "a=cells has no size and no payload");
+        if (this.grids.has(name)) return;
+        if (this.surfaces.has(name) || this.drafts.has(name)) this.remove(name);
+        this.room();
+        this.grids.set(name, null);
+        return;
+      }
       case "place":
         try {
+          if (this.grids.has(c.get("s") ?? "")) return this.placeCells(this.surfaceName(c), c, at);
+          if (this.motions && c.get("motion") === "1") return this.placeStage(this.existing(c), c, cmd.payload, at);
           return this.place(this.existing(c), c, at);
         } catch (e) {
           at?.marker?.dispose();
@@ -888,6 +944,10 @@ export class HottyAddon implements ITerminalAddon {
       case "hide": {
         // The document stays; the keyboard goes back to the terminal (§5.4),
         // and a drag under way ends (§9.1).
+        if (this.grids.has(c.get("s") ?? "")) {
+          this.unplaceCells(c.get("s")!);
+          return;
+        }
         const s = this.existing(c);
         s.cancelDrag();
         if (s.hasKeyboard()) s.blur();
@@ -898,7 +958,9 @@ export class HottyAddon implements ITerminalAddon {
         // Checked whole first, then applied in order as one unit; the first
         // op that failed is the error (SPEC §6.1).
         const s = this.existing(c);
-        const failed = s.delta(readDelta(cmd.payload));
+        const ops = readDelta(cmd.payload);
+        const failed = s.delta(ops);
+        this.motion?.delta(s.name, ops);
         if (failed) throw failed;
         return;
       }
@@ -923,7 +985,7 @@ export class HottyAddon implements ITerminalAddon {
           this.reset();
           return;
         }
-        if (!this.surfaces.has(name)) throw new Failure("ENOENT", `no surface ${name}`);
+        if (!this.surfaces.has(name) && !this.grids.has(name) && !this.drafts.has(name)) throw new Failure("ENOENT", `no surface ${name}`);
         this.remove(name);
         return;
       }
@@ -931,10 +993,12 @@ export class HottyAddon implements ITerminalAddon {
         // The program is done with the surface: it reports nothing more,
         // and never takes the keyboard (§5.5). Detaching twice does nothing.
         this.existing(c).detach();
+        this.endMotion(c.get("s")!);
         return;
       case "focus": {
         const s = this.existing(c);
         if (s.detached) throw new Failure("EDETACHED", `surface ${s.name} is detached`);
+        if (this.motion?.isSource(s.name) || this.motion?.name === s.name) throw new Failure("EINVAL", `${s.name} takes no keyboard on a motion stage`);
         // a=focus moves the keyboard within the terminal (§10.1). From a
         // control of the page around the terminal it takes no focus, as a
         // native terminal's takes none from another window: the surface has
@@ -1017,7 +1081,7 @@ export class HottyAddon implements ITerminalAddon {
       scale: float(scale),
       scheme: this.scheme(),
       mod: this.keys.platform.mod,
-      features: this.opts.experimentalMotion ? [...FEATURES, "x-blitz-motion", "x-blitz-cells"] : FEATURES,
+      features: v === "0.13" ? [...FEATURES, "motion", ...(this.paintsCells() ? ["cells"] : [])] : FEATURES,
       limits: { resources: limit(this.store.quota), surfaces: limit(this.opts.maxSurfaces), message: MAX_COMMAND },
       net: this.policy,
       edit: editOf(this.keys.platform),
@@ -1035,20 +1099,210 @@ export class HottyAddon implements ITerminalAddon {
 
   private existing(c: Control): Surface {
     const name = this.surfaceName(c);
-    const s = this.surfaces.get(name);
+    if (this.grids.has(name)) throw new Failure("EINVAL", `${name} is a cells surface`);
+    const s = this.surfaces.get(name) ?? (this.drafts.has(name) ? this.makeSource(name) : undefined);
     if (!s) throw new Failure("ENOENT", `no surface ${name}`);
     return s;
   }
 
+  /** Room for one surface more. */
+  private room() {
+    if (this.surfaces.size + this.grids.size + this.drafts.size >= this.opts.maxSurfaces) throw new Failure("EQUOTA", `at most ${this.opts.maxSurfaces} surfaces`);
+  }
+
+  // --- Motion and cells (SPEC §5.6) -----------------------------------------
+
+  private stage(): MotionStage {
+    return (this.motion ??= new MotionStage({
+      layer: this.ensureLayer(),
+      copy: (from, layer) => this.source(from.name, layer),
+      copies: this.opts.maxSurfaces,
+      snapshot: () => this.snapshot(),
+      emit: (e, t, detail) => {
+        const s = this.motion?.name;
+        if (s) this.sendEvent({ s, e, t, detail, finger: -1 });
+      },
+      pressed: () => {
+        for (const s of this.surfaces.values()) {
+          s.dropWait(true);
+          s.clearSelection();
+          if (s.hasKeyboard()) s.blur();
+        }
+        this.term.focus();
+      },
+      cellsHeld: () => this.cellHold !== null,
+      background: () => palette(this.term.options.theme).bg,
+    }));
+  }
+
+  /** `a=doc` with `source`: the document `doc`, for the stage's views. */
+  private defineSource(name: string, stage: string, { cols, rows, generation }: { cols: number; rows: number; generation: number }, doc: string) {
+    const s = this.surfaces.get(name);
+    if (s) {
+      const { cellW, cellH } = this.cell();
+      s.setDocument(doc);
+      s.setSize(cols, rows, cellW, cellH);
+    } else {
+      if (!this.drafts.has(name)) {
+        this.room();
+        this.pacer.restart(name);
+      }
+      this.drafts.set(name, { html: doc, cols, rows });
+    }
+    this.stage().bind(name, stage, generation, () => this.makeSource(name));
+  }
+
+  /** The surface of a source that has none yet. */
+  private makeSource(name: string): Surface {
+    const { html, cols, rows } = this.drafts.get(name)!;
+    this.drafts.delete(name);
+    const { cellW, cellH } = this.cell();
+    const s = this.source(name, this.stage().layer);
+    this.surfaces.set(name, s);
+    s.setDocument(html);
+    s.setSize(cols, rows, cellW, cellH);
+    this.stage().made(s);
+    return s;
+  }
+
+  /** A surface of the stage's: the program hears nothing of it. */
+  private source(name: string, layer: HTMLElement): Surface {
+    return new Surface(name, { ...this.host(), layer, event: () => {} }, this.hostCss(), this.scheme());
+  }
+
+  /** Whether the cells are elements, whose painted rows can be copied:
+   * xterm.js's DOM renderer, before it opens too, not its WebGL one. */
+  private paintsCells(): boolean {
+    const screen = this.term.element?.querySelector(".xterm-screen");
+    return !screen || screen.querySelector(":scope > .xterm-rows") !== null;
+  }
+
+  /** The cells as they are painted, with what is selected of them. */
+  private snapshot(): HTMLElement | null {
+    const parts = this.term.element?.querySelectorAll(".xterm-screen > .xterm-rows, .xterm-screen > .xterm-selection");
+    if (!parts?.length) return null;
+    const out = document.createElement("div");
+    out.setAttribute("aria-hidden", "true");
+    out.append(...Array.from(parts, (p) => p.cloneNode(true)));
+    return out;
+  }
+
+  /** What a source (`a=doc` with `source`) is: its size, and which document
+   * of its stage it is bound to. */
+  private sourceOf(name: string, stage: string, c: Control): { cols: number; rows: number; generation: number } {
+    const owner = this.surfaces.get(stage);
+    if (!owner || stage === name || owner.detached || this.motion?.isSource(stage)) throw new Failure("EINVAL", "source names an attached document of another surface");
+    const { cols, rows } = fixedSize(c);
+    this.drawable(cols, rows);
+    return { cols, rows, generation: owner.generation };
+  }
+
+  /** What a stage or a source may be as drawn, in the display's pixels. */
+  private drawable(cols: number, rows: number) {
+    const { cellW, cellH } = this.cell();
+    const scale = window.devicePixelRatio || 1;
+    if (cols * cellW * rows * cellH * scale * scale > MAX_PIXELS) throw new Failure("EINVAL", "more pixels than a stage draws");
+  }
+
+  /** `a=place` with `motion=1`: checked whole before anything changes. */
+  private placeStage(s: Surface, c: Control, payload: Uint8Array, at?: Spot): Reply {
+    const stage = this.stage();
+    const bad = (why: string) => new Failure("EINVAL", why);
+    if (stage.isSource(s.name)) throw bad(`${s.name} is a source`);
+    if (s.detached) throw bad(`${s.name} is detached`);
+    if (stage.name !== null && stage.name !== s.name) throw bad(`${stage.name} is the stage`);
+    const { cols, rows } = fixedSize(c);
+    if (c.get("C") !== "1" || c.get("b") === "1" || ["x", "y", "w", "h"].some((k) => c.get(k) !== undefined)) throw bad("a stage has C=1 and no window");
+    this.drawable(cols, rows);
+    const spot = at ?? this.cursorSpot();
+    if (spot.kind !== "alt" || spot.col || spot.row || !this.onScreen(spot)) {
+      if (!at) spot.marker?.dispose();
+      throw bad("a stage is at the top left of the alternate screen");
+    }
+    let plan: Plan;
+    try {
+      plan = readPlan(payload, {
+        source: (name) => stage.boundTo(name, s.name, s.generation),
+        cells: (name) => this.cellsOn(name, cols, rows),
+      });
+    } catch (e) {
+      throw e instanceof PlanError ? bad(e.message) : e;
+    }
+    if (stage.name === s.name && plan.rev <= stage.rev) throw bad(`rev ${plan.rev} is not past ${stage.rev}`);
+    const reply = this.place(s, c, spot, true);
+    const { cellW, cellH } = this.cell();
+    stage.place(s.name, cols * cellW, rows * cellH, s.stackZ);
+    stage.install(plan);
+    return reply;
+  }
+
+  /** The stage's motion ends, if `name` is the stage. */
+  private endMotion(name: string) {
+    if (this.motion?.name !== name) return;
+    this.motion.end();
+    const p = this.placements.get(name);
+    if (p) this.position(p);
+  }
+
+  /** The session speaks no 0.13 any more, or the program's surfaces go. */
+  private dropMotion() {
+    const motion = this.motion;
+    if (motion?.name) this.endMotion(motion.name);
+    for (const name of [...this.surfaces.keys(), ...this.drafts.keys()]) if (motion?.isSource(name)) this.remove(name);
+    for (const name of [...this.grids.keys()]) this.remove(name);
+    motion?.dispose();
+    this.motion = null;
+  }
+
+  private placeCells(name: string, c: Control, at?: Spot): Reply {
+    const { cols, rows } = gridSize(c);
+    const spot = at ?? this.cursorSpot();
+    this.unplaceCells(name, false);
+    const grid: Grid = { spot, cols, rows, gone: spot.marker?.onDispose(() => this.unplaceCells(name)) };
+    this.grids.set(name, grid);
+    if (spot.marker?.isDisposed) this.unplaceCells(name);
+    else if (spot.alt !== undefined && !this.onScreen(spot)) this.remove(name);
+    if (!at && c.get("C") !== "1") this.moveCursorBelow(rows);
+    return { extra: [["c", String(cols)], ["r", String(rows)]] };
+  }
+
+  /** The cells surface keeps its name and loses its place. A plan that shows
+   * it goes on with its source, until `released` is false: placed again, it
+   * is where it was until the next plan. */
+  private unplaceCells(name: string, released = true) {
+    const grid = this.grids.get(name);
+    if (grid) {
+      this.grids.set(name, null);
+      grid.gone?.dispose();
+      grid.spot.marker?.dispose();
+    }
+    if (released) this.motion?.release(name);
+  }
+
+  /** Where the cells surface `name` is on a stage of `cols` by `rows`. */
+  private cellsOn(name: string, cols: number, rows: number): Rect | null {
+    const g = this.grids.get(name);
+    if (!g || g.spot.kind !== "alt" || !this.onScreen(g.spot) || g.spot.col + g.cols > cols || g.spot.row + g.rows > rows) return null;
+    const { cellW, cellH } = this.cell();
+    return [g.spot.col * cellW, g.spot.row * cellH, g.cols * cellW, g.rows * cellH];
+  }
+
+  /** Whether the alternate screen a place was made on still shows. */
+  private onScreen(spot: Spot): boolean {
+    return this.term.buffer.active.type === "alternate" && spot.alt === this.altScreens;
+  }
+
   /** `at`: where it was held in a batch (`hold`), not where the cursor is
    * now; the cursor moved then. */
-  private place(s: Surface, c: Control, at?: Spot): Reply {
+  private place(s: Surface, c: Control, at?: Spot, motion = false): Reply {
+    if (this.motion?.isSource(s.name)) throw new Failure("EINVAL", `${s.name} is a source`);
     const { cellW, cellH } = this.cell();
     const { cols, rows, auto, win, z } = this.measure(c, (cols) => at?.rows ?? s.contentRows(cols, cellW, cellH));
     s.autoRows = auto;
+    if (!motion) this.endMotion(s.name);
     s.setSize(cols, rows, cellW, cellH, win);
     s.setZ(z);
-    this.unplace(s.name);
+    this.unplace(s.name, motion);
     // What the program hears (SPEC §5.2): `p`, `f` and `v` belong to the
     // surface, 1 on and 0 off, held until sent again; anything else is as
     // if absent.
@@ -1068,7 +1322,7 @@ export class HottyAddon implements ITerminalAddon {
     s.beginPlacement();
 
     const spot = at ?? this.cursorSpot();
-    const p: Placement = { surface: s, kind: spot.kind, col: spot.col, row: spot.row, marker: spot.marker, disposables: [] };
+    const p: Placement = { surface: s, kind: spot.kind, col: spot.col, row: spot.row, marker: spot.marker, disposables: [], motion };
     // Scrolled out of the scrollback: the placement dies (PROTOCOL §4).
     if (p.marker) p.disposables.push(p.marker.onDispose(() => this.unplace(s.name)));
     this.placements.set(s.name, p);
@@ -1146,6 +1400,11 @@ export class HottyAddon implements ITerminalAddon {
   private position(p: Placement) {
     const { cellW, cellH } = this.cell();
     const s = p.surface;
+    if (p.motion && this.motion?.name === s.name) {
+      // The stage shows its plan in place of its document.
+      s.park();
+      return;
+    }
     let row = p.row;
     if (p.kind === "normal") {
       const buf = this.term.buffer.active;
@@ -1163,10 +1422,11 @@ export class HottyAddon implements ITerminalAddon {
     s.show(Math.round(p.col * cellW), row * cellH);
   }
 
-  private unplace(name: string) {
+  private unplace(name: string, motion = false) {
     const p = this.placements.get(name);
     if (!p) return;
     this.placements.delete(name);
+    if (!motion) this.endMotion(name);
     for (const d of p.disposables) d.dispose();
     p.marker?.dispose();
     p.surface.setFit(null);
@@ -1175,7 +1435,14 @@ export class HottyAddon implements ITerminalAddon {
   }
 
   private remove(name: string) {
+    if (this.grids.has(name)) {
+      this.unplaceCells(name);
+      this.grids.delete(name);
+      return;
+    }
     this.unplace(name);
+    this.drafts.delete(name);
+    this.motion?.forget(name);
     const s = this.surfaces.get(name);
     if (s && this.pointerIn === s) this.pointerIn = null;
     if (s && this.holding?.s === s) this.holding.s = null;
@@ -1185,8 +1452,7 @@ export class HottyAddon implements ITerminalAddon {
   }
 
   private reset() {
-    this.motion?.dispose();
-    this.motion = undefined;
+    this.dropMotion();
     for (const name of Array.from(this.surfaces.keys())) this.remove(name);
     for (const h of this.held) h.at?.marker?.dispose();
     this.held = [];
@@ -1198,6 +1464,7 @@ export class HottyAddon implements ITerminalAddon {
       // Surfaces placed on the alternate screen die with it (PROTOCOL §4).
       if (p.kind === "alt" && type === "normal") this.remove(p.surface.name);
     }
+    for (const [name, g] of [...this.grids]) if (g?.spot.kind === "alt" && type === "normal") this.remove(name);
     // Leaving the alternate screen drops the commands taken, the touch
     // areas and the menu there, and any change hides the level shown (SPEC
     // §9.6, §10.6, §10.7).
@@ -1225,7 +1492,8 @@ export class HottyAddon implements ITerminalAddon {
     return {
       layer: this.ensureLayer(),
       store: this.store,
-      speaks012: () => this.version === "0.12",
+      speaks013: () => this.version === "0.13",
+      speaks012: () => this.version !== "0.11",
       pointerKind: (kind) => this.pointerKind(kind),
       event: (surface, kind, target, detail, mark, follows) => {
         const finger = detail?.finger;
@@ -1428,7 +1696,9 @@ export class HottyAddon implements ITerminalAddon {
   private bindPageScroll(el: HTMLElement) {
     if (this.pageScrollBound) return;
     this.pageScrollBound = true;
-    const stop = (e: Event) => e.stopPropagation();
+    const stop = (e: Event) => {
+      if (!this.motion?.contains(e.target)) e.stopPropagation();
+    };
     for (const type of ["wheel", "touchstart", "touchmove", "touchend", "touchcancel"]) {
       el.addEventListener(type, stop, { capture: true, passive: true });
       this.disposables.push({ dispose: () => el.removeEventListener(type, stop, { capture: true }) });
@@ -1531,6 +1801,8 @@ export class HottyAddon implements ITerminalAddon {
         },
       },
       true,
+      // The motion stage has its own.
+      (e) => !this.motion?.contains(e.target),
     );
   }
 
@@ -1687,7 +1959,7 @@ export class HottyAddon implements ITerminalAddon {
   /** The windows under a point of the page, topmost first: the layer
    * stacks them by z, then by their order in it. */
   private stackAt(x: number, y: number): Surface[] {
-    const under = [...this.surfaces.values()].filter((s) => s.under(x, y));
+    const under = [...this.surfaces.values()].filter((s) => s.under(x, y) && !this.motion?.over(s.box, x, y));
     const order = (s: Surface) => Array.prototype.indexOf.call(this.layer?.children ?? [], s.box);
     return under.sort((a, b) => b.stackZ - a.stackZ || order(b) - order(a));
   }
@@ -2339,7 +2611,22 @@ export class HottyAddon implements ITerminalAddon {
     const css = this.hostCss();
     const scheme = this.scheme();
     for (const s of this.surfaces.values()) s.setHostCss(css, scheme);
+    this.resizeStage(css, scheme);
     this.reposition();
+  }
+
+  /** The sources are laid out, and the stage placed, at the new cell. */
+  private resizeStage(css: string, scheme: Scheme) {
+    const motion = this.motion;
+    if (!motion) return;
+    const { cellW, cellH } = this.cell();
+    for (const s of motion.allCopies()) {
+      s.setHostCss(css, scheme);
+      s.setSize(s.cols, s.rows, cellW, cellH);
+    }
+    for (const s of this.surfaces.values()) if (motion.isSource(s.name)) s.setSize(s.cols, s.rows, cellW, cellH);
+    const s = motion.name === null ? undefined : this.surfaces.get(motion.name);
+    if (s) motion.relayout(s.cols * cellW, s.rows * cellH, (name) => this.cellsOn(name, s.cols, s.rows));
   }
 
   /** What sets the cell's size, besides the pixel density. */
@@ -2355,8 +2642,10 @@ export class HottyAddon implements ITerminalAddon {
     this.heard = caps;
     this.lastPointer = "";
     this.version = String(caps.v);
+    this.motions = this.version === "0.13";
+    if (!this.motions) this.dropMotion();
     // An 0.11 session shows none of §9.11.
-    if (this.version !== "0.12") for (const surface of this.surfaces.values()) surface.dropFeedback();
+    if (this.version === "0.11") for (const surface of this.surfaces.values()) surface.dropFeedback();
     this.told = { cellW, cellH, font: this.font() };
     return caps;
   }

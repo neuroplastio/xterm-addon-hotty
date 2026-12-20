@@ -1,9 +1,8 @@
-import { numbers } from "../../src/stage.ts";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { browserKeys, HottyAddon } from "../../src/addon.ts";
 import { Control, decodeAll, encode } from "../../src/wire.ts";
-import { read } from "../../src/msgpack.ts";
+import { Float, read } from "../../src/msgpack.ts";
 
 type Visit = { key: string; preview?: string; camera?: number[]; peer?: number };
 type Entry = { visit: Visit; step: number; previous?: Visit; viewport?: number[] };
@@ -47,7 +46,6 @@ const term = new Terminal({
 });
 const fit = new FitAddon();
 const addon = new HottyAddon({
-  experimentalMotion: true,
   maxSurfaces: 512,
   browserKeys: (e) => browserKeys(e) || (e.altKey && ["ArrowRight", "ArrowLeft"].includes(e.key)),
 });
@@ -85,6 +83,12 @@ function flushCamera() {
   clearTimeout(cameraTimer);
   const c = addon.motionCamera;
   if (!restoring && c && current.visit.camera?.length) page.camera(c);
+}
+/** A body's floats as plain numbers. */
+function numbers(v: unknown): unknown {
+  if (v instanceof Float) return v.value;
+  if (Array.isArray(v)) return v.map(numbers);
+  return v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, numbers(x)])) : v;
 }
 const write = (stream: string) => new Promise<void>((resolve) => term.write(stream, resolve));
 const fail = (err: unknown) => {
@@ -219,17 +223,17 @@ async function input(data: string) {
     if (c.get("a") === "err") throw Error(JSON.stringify(read(payload)));
     if (c.get("re") === "q" || c.get("e") === "caps") {
       const caps = numbers(read(payload)) as { features: string[]; cellcss: { w: number; h: number } };
-      if (!caps.features.includes("x-blitz-cells")) throw Error("Missing cell support");
+      if (!caps.features.includes("cells")) throw Error("Missing cell support");
       const first = !cell;
       cell = [caps.cellcss.w, caps.cellcss.h];
       if (first) void start().catch(fail);
       continue;
     }
     const kind = c.get("e");
-    if (!current || (kind !== "x-blitz-motion" && kind !== "x-blitz-camera")) continue;
+    if (!current || (kind !== "motion" && kind !== "camera")) continue;
     const detail = numbers(read(payload)) as Detail;
     if (detail.rev !== rev || restoring) continue;
-    if (kind === "x-blitz-camera") {
+    if (kind === "camera") {
       // Keep navigation API calls out of high-rate pan bursts. The latest
       // pose is also flushed on commit, traversal and pagehide.
       clearTimeout(cameraTimer);
@@ -247,4 +251,4 @@ async function input(data: string) {
   }
 }
 term.onData((d) => void input(d).catch(fail));
-term.write(encode(Control.parse("a=q:v=0.12:n=1")));
+term.write(encode(Control.parse("a=q:v=0.13:n=1")));

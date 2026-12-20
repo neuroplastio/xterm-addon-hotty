@@ -81,17 +81,17 @@ test("a query lists the versions the program speaks: the addon answers in the hi
     return msgs[0]!;
   };
   // 0.10 is not 0.1: versions compare as numbers, not as text.
-  for (const [v, in_] of [["0.11,0.12", "0.12"], ["0.12,0.11", "0.12"], ["0.11", "0.11"], ["0.12", "0.12"], ["0.10,0.11", "0.11"], ["0.9,0.11", "0.11"], ["0.11,99.0", "0.11"]] as const) {
+  for (const [v, in_] of [["0.11,0.12,0.13", "0.13"], ["0.13,0.11", "0.13"], ["0.11,0.12", "0.12"], ["0.12,0.11", "0.12"], ["0.11", "0.11"], ["0.12", "0.12"], ["0.10,0.11", "0.11"], ["0.9,0.11", "0.11"], ["0.11,99.0", "0.11"]] as const) {
     const m = await answers(v);
     expect(m.get("a"), v).toBe("ok");
     expect((m.body as { v: string }).v, v).toBe(in_);
   }
-  // A 0.9 program finds no host: this host speaks 0.11 and 0.12 (SPEC §15). The detail
+  // A 0.9 program finds no host: this host speaks 0.11, 0.12 and 0.13 (SPEC §15). The detail
   // lists the versions the addon speaks, lowest first, as a query does.
   for (const v of ["0.9", "0.8", "0.1", "0.2"]) {
     const m = await answers(v);
     expect(m.get("a"), v).toBe("err");
-    expect(m.body, v).toEqual({ code: "EVERSION", detail: "0.11,0.12" });
+    expect(m.body, v).toEqual({ code: "EVERSION", detail: "0.11,0.12,0.13" });
   }
 });
 

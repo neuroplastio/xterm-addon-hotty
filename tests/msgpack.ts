@@ -156,7 +156,7 @@ export function unpack(b: Uint8Array): unknown {
  */
 /** A field's type; `point` is a precise drag's point, an array of three
  * ints (SPEC §9.1). */
-export type Type = "int" | "float" | "str" | "bool" | "point" | "vec2" | [Type] | { [field: string]: Type };
+export type Type = "int" | "float" | "str" | "bool" | "point" | "vec2" | "vec3" | [Type] | { [field: string]: Type };
 
 const AREA: Type = { c: "int", r: "int", w: "int", h: "int" };
 const DRAG: Type = { c: "int", r: "int", mods: "int", x: "int", y: "int", tx: "int", ty: "int", finger: "int" };
@@ -208,6 +208,8 @@ export const DETAIL: Record<string, Type> = {
   hover: { c: "int", r: "int", out: "bool" },
   move: { c: "int", r: "int", x: "int", y: "int", mods: "int", pointer: "str", out: "bool" },
   view: { in: { "*": AREA }, end: "bool" },
+  motion: { rev: "int", travel: "vec2", drop: "str", camera: "vec3" },
+  camera: { rev: "int", camera: "vec3" },
   command: { name: "str", key: "str", text: "str", times: "int" },
   caps: CAPS,
 };
@@ -228,7 +230,7 @@ export function mistyped(v: unknown, t: Type, others: "fail" | "skip" = "fail", 
   if (t === "str") return is(typeof v === "string");
   if (t === "bool") return is(typeof v === "boolean");
   if (t === "point") return is(Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === "number" && Number.isSafeInteger(n)));
-  if (t === "vec2") return is(Array.isArray(v) && v.length === 2 && v.every((n) => n instanceof Float));
+  if (t === "vec2" || t === "vec3") return is(Array.isArray(v) && v.length === Number(t[3]) && v.every((n) => n instanceof Float));
   if (Array.isArray(t)) {
     if (!Array.isArray(v)) return is(false);
     for (const [i, x] of v.entries()) {

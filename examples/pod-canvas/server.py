@@ -15,7 +15,7 @@ from types import SimpleNamespace
 HERE = Path(__file__).resolve().parent
 DIST = HERE / "dist"
 sys.path.insert(
-    0, os.getenv("POD_CLIENT", str(HERE.parents[3] / "hotty-blitz/pod-motion/examples/pod_canvas"))
+    0, os.getenv("POD_CLIENT", str(HERE.parents[3] / "hotty-blitz/hotty-0.13/examples/pod_canvas"))
 )
 import canvas
 import native
