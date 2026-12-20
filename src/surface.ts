@@ -17,7 +17,7 @@
 // The iframe never moves in the DOM (moving an iframe reloads it): it sits
 // in the addon's layer, and placement only changes the position of its box.
 
-import { Fingers, type Point, transform, turn } from "./fingers.ts";
+import { fingerContacts, Fingers, type Point, transform, turn } from "./fingers.ts";
 import { DRAG_SLOP, LONG_PRESS_MS, panBlocked, type TouchBegin, touchPans } from "./touch.ts";
 import { parseSteps, stepAt } from "./steps.ts";
 import { CLIP, MEASURE, rootTouchAction, scrollCss, UNCLIPPED } from "./hostcss.ts";
@@ -3208,11 +3208,19 @@ export class Surface {
         const e = ev as TouchEvent;
         // A touch another window passes through to this one is its own.
         if (!e.isTrusted && this.relayed) return;
+        // Before the relay, long press and Fingers: a stylus must not
+        // start a second drag when it crosses the finger's slop.
+        const changed = fingerContacts(e.changedTouches);
+        if (e.changedTouches.length && !changed.length) {
+          e.stopImmediatePropagation();
+          return;
+        }
+        const touches = fingerContacts(e.touches);
         // A touch with no finger from before: one that passed through and
         // whose end was never heard (its node went) is over.
-        if (type === "touchstart" && e.touches.length === e.changedTouches.length) this.endThrough();
+        if (type === "touchstart" && touches.length === changed.length) this.endThrough();
         if (type === "touchstart" && !this.throughTouch) {
-          const t = e.touches.length === 1 ? e.touches[0] : undefined;
+          const t = touches.length === 1 ? touches[0] : undefined;
           this.throughTouch = !!t && !this.takesAt(t.target);
           if (t && this.throughTouch) {
             const r = this.frame.getBoundingClientRect();
@@ -3224,7 +3232,7 @@ export class Surface {
         if (e.cancelable) e.preventDefault();
         if (this.throughTo) this.throughTo.touchFrom(e, this.frame);
         else this.host.touchCells(e, this.frame);
-        if ((type === "touchend" || type === "touchcancel") && e.touches.length === 0) {
+        if ((type === "touchend" || type === "touchcancel") && touches.length === 0) {
           this.throughTouch = false;
           this.throughTo = null;
         }
@@ -3269,8 +3277,9 @@ export class Surface {
         screenX: t.screenX, screenY: t.screenY, radiusX: t.radiusX, radiusY: t.radiusY, rotationAngle: t.rotationAngle, force: t.force,
       };
     };
-    const changed = Array.from(e.changedTouches, at);
-    const touches = Array.from(e.touches, at);
+    const contacts = fingerContacts(e.changedTouches);
+    const changed = Array.from(contacts, at);
+    const touches = Array.from(fingerContacts(e.touches), at);
     const lead = changed[0];
     if (!lead) return;
     const start = e.type === "touchstart";
@@ -3281,8 +3290,8 @@ export class Surface {
         return;
       }
       r.first = lead.identifier;
-      r.x = a.left + e.changedTouches[0]!.clientX;
-      r.y = a.top + e.changedTouches[0]!.clientY;
+      r.x = a.left + contacts[0]!.clientX;
+      r.y = a.top + contacts[0]!.clientY;
       r.time = win.performance.now();
     }
     r.down = touches;
@@ -3291,7 +3300,7 @@ export class Surface {
     if (touches.length > 1) r.many = true;
     if (start && prevented) r.cancelled = true;
     if (e.type === "touchmove") {
-      const t = Array.from(e.changedTouches).find((t) => t.identifier === r.first);
+      const t = Array.from(contacts).find((t) => t.identifier === r.first);
       if (t && Math.hypot(a.left + t.clientX - r.x, a.top + t.clientY - r.y) >= DRAG_SLOP) r.far = true;
     }
     if (start || e.type === "touchmove") return;
@@ -3697,7 +3706,8 @@ export class Surface {
    */
   private longPressStart(e: TouchEvent) {
     this.endLongPress();
-    const t = e.touches.length === 1 ? e.touches[0] : undefined;
+    const touches = fingerContacts(e.touches);
+    const t = touches.length === 1 ? touches[0] : undefined;
     if (!t || this.detachedState || e.altKey) return;
     const path = e.composedPath();
     const drag = this.holdTarget(path);
@@ -3741,8 +3751,9 @@ export class Surface {
       if (e.cancelable) e.preventDefault();
       return;
     }
-    const t = [...e.touches].find((x) => x.identifier === lp.id);
-    if (e.touches.length !== 1 || !t || Math.hypot(t.clientX - lp.x, t.clientY - lp.y) >= DRAG_SLOP) this.endLongPress();
+    const touches = fingerContacts(e.touches);
+    const t = touches.length === 1 ? touches[0] : undefined;
+    if (!t || t.identifier !== lp.id || Math.hypot(t.clientX - lp.x, t.clientY - lp.y) >= DRAG_SLOP) this.endLongPress();
   }
 
   /** The touch lifted or was lost: no long press after this; one that was
@@ -3750,8 +3761,9 @@ export class Surface {
   private longPressEnd(e: TouchEvent) {
     const lp = this.longPress;
     if (!lp) return;
-    if (lp.done && e.type === "touchend" && e.touches.length === 0 && e.cancelable) e.preventDefault();
-    if (e.touches.length === 0 || e.type === "touchcancel") this.endLongPress();
+    const lifted = !fingerContacts(e.touches).length;
+    if (lp.done && e.type === "touchend" && lifted && e.cancelable) e.preventDefault();
+    if (lifted || e.type === "touchcancel") this.endLongPress();
   }
 
   private endLongPress() {

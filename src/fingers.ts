@@ -12,6 +12,21 @@
 
 import { DRAG_SLOP, reducedMotion, type TouchBegin } from "./touch.ts";
 
+/** WebKit can report the same pen as both a pointer and a stylus touch.
+ * Leave it to the pen pointer, which carries pressure. Keep real fingers
+ * even in a mixed list, and touches from browsers without touchType. */
+export function fingerContacts(list: TouchList): TouchList | Touch[] {
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i]; // fromPointers supplies only a count for touches
+    if (t && !isFinger(t)) return list.length === 1 ? [] : Array.from(list).filter(isFinger);
+  }
+  return list;
+}
+
+function isFinger(t: Touch & { touchType?: string }): boolean {
+  return t.touchType !== "stylus";
+}
+
 /** A fling's speed is multiplied by this every millisecond. */
 const FLING_DECAY = 0.996;
 /** A finger that rested this long before lifting does not fling. */
@@ -120,7 +135,9 @@ export class Fingers {
       this.touched.add(node);
       const gone = (type: string, f: (e: TouchEvent) => void) => {
         const l = (e: Event) => {
-          if (!(node as Node).isConnected) f(e as TouchEvent);
+          if ((node as Node).isConnected) return;
+          const ev = e as TouchEvent;
+          if (!ev.changedTouches.length || fingerContacts(ev.changedTouches).length) f(ev);
         };
         node.addEventListener(type, l, { passive: false });
         this.off.push(() => node.removeEventListener(type, l));
@@ -204,7 +221,7 @@ export class Fingers {
       this.over = true; // the browser's
       return;
     }
-    for (const t of Array.from(e.changedTouches)) {
+    for (const t of fingerContacts(e.changedTouches)) {
       if (this.fingers.has(t.identifier)) continue;
       this.relay(t.target);
       const [x, y] = this.host.toPage(t.clientX, t.clientY);
@@ -349,7 +366,7 @@ export class Fingers {
 
   private end(e: TouchEvent) {
     if (this.over) {
-      if (!e.touches.length) this.over = false;
+      if (!fingerContacts(e.touches).length) this.over = false;
       return;
     }
     for (const t of Array.from(e.changedTouches)) {

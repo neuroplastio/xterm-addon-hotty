@@ -686,3 +686,67 @@ test("a pen's precise drag carries its pressure at each point, a float, and poin
   for (const p of pressure) expect(p).toBeInstanceOf(Float);
   expect(pressure.map((p) => p.value)).toEqual([0.5, 0.75]);
 });
+
+test.describe("a stylus also reported as a touch", () => {
+  test.use({ hasTouch: true });
+
+  test("a pen's matching stylus touches do not cut its drag or lose pressure", async ({ page }) => {
+    await send(page, { a: "q", v: "0.11,0.12,0.13" });
+    await place(page, "x", `<style>body{margin:0}#p{position:absolute;inset:0;touch-action:none}</style><div id=p data-on="drag path" data-steps="20 2"></div>`);
+    await surface(page, "x").locator("#p").evaluate((el) => {
+      const win = el.ownerDocument.defaultView!;
+      const step = (pointer: string, touch: string, x: number, pressure: number) => {
+        const at = { clientX: x, clientY: 5 };
+        el.dispatchEvent(new win.PointerEvent(pointer, {
+          ...at, bubbles: true, cancelable: true, pointerId: 7, pointerType: "pen", isPrimary: true,
+          buttons: pressure ? 1 : 0, button: pointer === "pointermove" ? -1 : 0, pressure,
+        }));
+        const stylus = { ...at, target: el, touchType: "stylus", identifier: 42 };
+        el.dispatchEvent(Object.assign(new win.Event(touch, { bubbles: true, cancelable: true }), {
+          touches: pressure ? [stylus] : [], changedTouches: [stylus],
+        }));
+      };
+      step("pointerdown", "touchstart", 5, 0.125);
+      step("pointermove", "touchmove", 40, 0.25);
+      step("pointermove", "touchmove", 80, 0.5);
+      step("pointerup", "touchend", 80, 0);
+    });
+    const got = (await take(page)).msgs.filter((m) => m.get("a") === "ev");
+    expect(got.filter((m) => m.get("e") === "dragstart").map((m) => m.body)).toEqual([expect.objectContaining({ pointer: "pen" })]);
+    const ends = got.filter((m) => m.get("e") === "dragend");
+    expect(ends).toHaveLength(1);
+    expect(ends[0]!.body).not.toHaveProperty("cut");
+    expect(got.flatMap((m) => (m.body as { pressure?: Float[] }).pressure ?? []).map((p) => p.value)).toEqual([0.25, 0.5]);
+  });
+
+  for (const through of [false, true]) {
+    test(`a finger beside a stylus keeps finger zero${through ? " through a transparent window" : ""}`, async ({ page }) => {
+      await send(page, { a: "q", v: "0.11,0.12,0.13" });
+      await write(page, "\x1b[H");
+      await place(page, "lo", `<style>body{margin:0}#p{position:absolute;inset:0;touch-action:none}</style><div id=p data-on="drag gesture"></div>`);
+      if (through) {
+        await write(page, "\x1b[H");
+        await place(page, "hi", "<style>html{pointer-events:none}</style><div></div>");
+      }
+      await surface(page, through ? "hi" : "lo").locator(through ? "html" : "#p").evaluate((el) => {
+        const win = el.ownerDocument.defaultView!;
+        const move = (type: string, x: number) => {
+          const stylus = { target: el, touchType: "stylus", identifier: 42, clientX: x + 20, clientY: 5 };
+          const finger = { target: el, touchType: "direct", identifier: 7, clientX: x, clientY: 5 };
+          const both = [stylus, finger];
+          el.dispatchEvent(Object.assign(new win.Event(type, { bubbles: true, cancelable: true }), {
+            touches: type === "touchend" ? [] : both, changedTouches: both,
+          }));
+        };
+        move("touchstart", 5);
+        move("touchmove", 40);
+        move("touchend", 40);
+      });
+      const got = (await take(page)).msgs.filter((m) => m.get("a") === "ev");
+      expect(got.filter((m) => m.get("e") === "dragstart").map((m) => m.body)).toEqual([
+        expect.objectContaining({ pointer: "touch", finger: 0, c: 0 }),
+      ]);
+      expect(got.some((m) => m.get("e") === "gesturestart")).toBe(false);
+    });
+  }
+});

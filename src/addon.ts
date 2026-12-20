@@ -25,6 +25,7 @@ import { entries, find, hides, isGroup, type Menu, type MenuEntry, Menus, readMe
 import { type Plan, PlanError, readPlan, type Rect } from "./plan.ts";
 import { MotionStage } from "./stage.ts";
 import { buttonMask, type KeySettings, type Route, type Scheme, Surface, type SurfaceHost } from "./surface.ts";
+import { fingerContacts } from "./fingers.ts";
 import { areaAt, areaDrags, LONG_PRESS_MS, readTouchAreas, Touch, type TouchArea, type TouchBegin } from "./touch.ts";
 import { HOST, VERSION } from "./version.ts";
 import { Assembler, Control, encode, MAX_COMMAND, OSC, strictText, type Command, type Decoded } from "./wire.ts";
@@ -2106,7 +2107,7 @@ export class HottyAddon implements ITerminalAddon {
     const win = el?.ownerDocument.defaultView as (Window & typeof globalThis) | null;
     if (!el || !win) return;
     const r = frame.getBoundingClientRect();
-    const at = (list: TouchList) => Array.from(list, (t) => ({
+    const at = (list: TouchList) => Array.from(fingerContacts(list), (t) => ({
       identifier: t.identifier,
       target: el,
       clientX: r.left + t.clientX,
