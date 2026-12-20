@@ -13,6 +13,7 @@
 // scrollback. On the alternate buffer, where markers do not work (as
 // xterm.js's own image addon notes), it sits on fixed cells.
 
+import { MotionStage } from "./stage.ts";
 import type { IBufferRange, IDisposable, IMarker, ITerminalAddon, Terminal } from "@xterm/xterm";
 import { boxBackground, hostCss, palette } from "./hostcss.ts";
 import { DeltaError, readDelta } from "./delta.ts";
@@ -29,6 +30,8 @@ import { Assembler, Control, encode, MAX_COMMAND, OSC, strictText, type Command,
 import { DEFAULT_FRAME, Pacer, readAck, type PaceEvent } from "./pace.ts";
 
 export interface HottyOptions {
+  /** Experimental full-screen x-blitz-motion stage. DOM renderer only. */
+  experimentalMotion?: boolean;
   /** Most surfaces at once (reported under `limits`). Default 64. */
   maxSurfaces?: number;
   /** Bytes of resources (reported under `limits`). Default 64 MB. */
@@ -254,6 +257,24 @@ type MouseLike = Keys & Pick<MouseEvent, "screenX" | "screenY" | "buttons" | "de
 
 export class HottyAddon implements ITerminalAddon {
   private term!: Terminal;
+  private motion?: MotionStage;
+
+  /** The embedding page can interrupt a gesture on a visit traversal. */
+  cancelMotion() { this.motion?.cancel(); }
+
+  /** Last local position, including movement since the last camera event. */
+  get motionCamera() { return this.motion?.cameraPosition; }
+
+  private motionStage() {
+    return this.motion ??= new MotionStage(this.ensureLayer(),
+      (name, layer) => new Surface(name, { ...this.host(), layer }, this.hostCss(), this.scheme()),
+      () => this.cell(),
+      // Snapshot only the painted DOM rows. xterm keeps consuming VT in place.
+      () => this.term.element?.querySelector(".xterm-screen > .xterm-rows")?.cloneNode(true) as HTMLElement | undefined,
+      (event, token, body) => this.term.input(encode(new Control([["e", event], ["s", "scene"], ["t", token]]),
+        new Writer().body(body)), false),
+      () => this.term.focus(), this.opts.maxSurfaces);
+  }
   private readonly opts: Required<Pick<HottyOptions, "maxSurfaces" | "resourceQuota">> & HottyOptions;
   private readonly store: Store;
   private readonly surfaces = new Map<string, Surface>();
@@ -802,6 +823,22 @@ export class HottyAddon implements ITerminalAddon {
 
   private dispatch(action: string, cmd: Command, at?: Spot): Reply | void | Promise<Reply | void> {
     const c = cmd.control;
+    if (this.opts.experimentalMotion) {
+      if (action === "doc" && c.get("x-blitz-source") === "scene") {
+        this.motionStage().source(this.surfaceName(c), Number(c.get("c")), Number(c.get("r")), cmd.payload);
+        return;
+      }
+      if (action === "place" && c.get("x-blitz-motion") === "1" && c.get("s") === "scene") {
+        this.motionStage().place(cmd.payload);
+        return;
+      }
+      if (action === "delta" && this.motion?.delta(c.get("s") ?? "", cmd.payload)) return;
+      if (action === "del" && this.motion?.forget(c.get("s") ?? "")) return;
+      if (action === "del" && !c.get("id") && (!c.get("s") || c.get("s") === "scene")) {
+        this.motion?.dispose();
+        this.motion = undefined;
+      }
+    }
     switch (action) {
       case "q":
         // Answered at once, `late=1` or not: the addon is attached to its
@@ -980,7 +1017,7 @@ export class HottyAddon implements ITerminalAddon {
       scale: float(scale),
       scheme: this.scheme(),
       mod: this.keys.platform.mod,
-      features: FEATURES,
+      features: this.opts.experimentalMotion ? [...FEATURES, "x-blitz-motion", "x-blitz-cells"] : FEATURES,
       limits: { resources: limit(this.store.quota), surfaces: limit(this.opts.maxSurfaces), message: MAX_COMMAND },
       net: this.policy,
       edit: editOf(this.keys.platform),
@@ -1148,6 +1185,8 @@ export class HottyAddon implements ITerminalAddon {
   }
 
   private reset() {
+    this.motion?.dispose();
+    this.motion = undefined;
     for (const name of Array.from(this.surfaces.keys())) this.remove(name);
     for (const h of this.held) h.at?.marker?.dispose();
     this.held = [];

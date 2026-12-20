@@ -11,5 +11,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["src", "demo", "tests", "*.ts", "*.mjs"]
+  "include": ["src", "demo", "examples/pod-canvas/page.ts", "tests", "*.ts", "*.mjs"]
 }
