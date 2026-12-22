@@ -85,7 +85,46 @@ test("a key bound to paste that the browser does not paste with (Meta+v) types t
 
 test("Control+v is left to the browser's own paste, and the program hears nothing", async ({ page }) => {
   await setup(page);
+  // The browser's paste reads the system's clipboard, which navigator's stub
+  // does not hold, so the element with the keyboard stops that paste. What
+  // the addon leaves to the browser is the key: a keydown not prevented once
+  // its handlers have run, in the surface's field, or where the browser
+  // keeps the keyboard in the page, xterm.js's textarea (headless Chromium
+  // delivers no keydown for the v there, and no paste). The stub, read only
+  // by a paste of the addon's own, which this key makes none of, is never
+  // read.
+  await clip(page, "SENTINEL");
+  await page.evaluate(() => {
+    const w = window as unknown as { reads: number; clip: string };
+    w.reads = 0;
+    const read = navigator.clipboard.readText.bind(navigator.clipboard);
+    Object.defineProperty(navigator.clipboard, "readText", { configurable: true, value: () => (w.reads++, read()) });
+  });
+  const watch = () => {
+    const w = window as unknown as { seen: { key: string; prevented: boolean }[]; pastes: number };
+    w.seen = [];
+    w.pastes = 0;
+    const el = document.activeElement;
+    if (!el || el.localName === "iframe") return;
+    el.addEventListener("keydown", (e) => w.seen.push({ key: (e as KeyboardEvent).key, prevented: e.defaultPrevented }));
+    el.addEventListener("paste", (e) => {
+      w.pastes++;
+      e.preventDefault();
+    });
+  };
+  await page.evaluate(watch);
+  await surface(page, "k").locator("#i").evaluate(watch);
   await page.keyboard.press("Control+v");
+  const read = () => {
+    const w = window as unknown as { seen: { key: string; prevented: boolean }[]; pastes: number };
+    return { v: w.seen.filter((k) => k.key === "v"), pastes: w.pastes };
+  };
+  const [top, inner] = [await page.evaluate(read), await surface(page, "k").locator("#i").evaluate(read)];
+  const vs = [...top.v, ...inner.v];
+  expect(vs.length).toBeLessThanOrEqual(1);
+  expect(vs.filter((k) => k.prevented)).toEqual([]);
+  expect(top.pastes + inner.pastes).toBeLessThanOrEqual(vs.length);
+  expect(await page.evaluate(() => (window as unknown as { reads: number }).reads)).toBe(0);
   expect((await take(page)).raw).toBe("");
   expect(await value(page, "i")).toBe("one two");
 });
