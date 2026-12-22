@@ -107,6 +107,9 @@ export function areaDrags(area: TouchArea, dx: number, dy: number): boolean {
 
 const isMap = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x) && Object.getPrototypeOf(x) === null;
 
+/** A drag claimed by the embedding page, measured from its press. */
+export type Swipe = (phase: "update" | "end" | "cancel", dx: number, dy: number) => void;
+
 export interface TouchHost {
   /** Scroll by dx, dy pixels, at a point in the page (a wheel event for the
    *  terminal). */
@@ -119,8 +122,9 @@ export interface TouchHost {
    *  is this Touch's. One it declines is the browser's to its end. Absent:
    *  every drag is. `"drag"`: it is, as the host's own drag (SPEC §9.1):
    *  its moves and its lift go to `dragMove` and `dragEnd`, never to
-   *  `scroll`, and a second finger to `dragCancel`. */
-  claim?(dx: number, dy: number, e: TouchEvent, begin: TouchBegin): boolean | "drag";
+   *  `scroll`, and a second finger to `dragCancel`.
+   *  A function takes the drag as a swipe instead. */
+  claim?(dx: number, dy: number, e: TouchEvent, begin: TouchBegin): boolean | "drag" | Swipe;
   /** The finger of a claimed drag moved, to (x, y) of the listened-to
    *  document. */
   dragMove?(x: number, y: number, e: TouchEvent): void;
@@ -158,6 +162,7 @@ export class Touch {
     dragging: boolean;
     /** The host's own drag (`claim` said "drag"). */
     held: boolean;
+    swipe?: Swipe;
     begin: TouchBegin;
   } | null = null;
   private fling = 0;
@@ -201,7 +206,13 @@ export class Touch {
     }, true);
   }
 
+  /** A frame that passed a touch to the cells can disappear before lift. */
+  cancelSwipe(source?: EventTarget) {
+    if (this.touch?.swipe && (!source || this.touch.begin.target === source)) this.drop();
+  }
+
   dispose() {
+    this.cancelSwipe();
     this.stopFling();
     for (const f of this.off) f();
   }
@@ -222,11 +233,13 @@ export class Touch {
   private drop() {
     const s = this.touch;
     this.touch = null;
+    if (s?.swipe) s.swipe("cancel", s.x - s.x0, s.y - s.y0);
     if (s?.held) this.host.dragCancel?.();
   }
 
   private start(e: TouchEvent) {
     this.keep(e);
+    this.cancelSwipe();
     this.stopFling();
     const t = e.touches.length === 1 ? e.touches[0] : undefined;
     if (!t || (this.engage && !this.engage(e))) {
@@ -236,7 +249,7 @@ export class Touch {
     }
     const [x, y] = this.host.toPage(t.clientX, t.clientY);
     const begin: TouchBegin = {
-      target: e.target,
+      target: t.target ?? e.target,
       x: t.clientX,
       y: t.clientY,
       time: e.timeStamp,
@@ -275,6 +288,7 @@ export class Touch {
         this.touch = null;
         return;
       }
+      if (typeof claimed === "function") s.swipe = claimed;
       if (claimed === "drag") {
         s.held = true;
         e.preventDefault();
@@ -283,6 +297,12 @@ export class Touch {
     }
     s.dragging = true;
     e.preventDefault();
+    if (s.swipe) {
+      s.x = x;
+      s.y = y;
+      s.swipe("update", x - s.x0, y - s.y0);
+      return;
+    }
     const dx = x - s.x;
     const dy = y - s.y;
     const dt = Math.max(1, e.timeStamp - s.t);
@@ -300,6 +320,12 @@ export class Touch {
     const t = s && [...e.changedTouches].find((c) => c.identifier === s.id);
     if (!s || !t) return;
     this.touch = null;
+    if (s.swipe) {
+      e.preventDefault();
+      const [x, y] = this.host.toPage(t.clientX, t.clientY);
+      s.swipe("end", x - s.x0, y - s.y0);
+      return;
+    }
     if (s.held) {
       e.preventDefault();
       this.host.dragEnd?.(t.clientX, t.clientY, e);

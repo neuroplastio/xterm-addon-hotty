@@ -282,3 +282,131 @@ test("a tap where a surface takes no pointer is the cells', and the surface hear
   await expect.poll(async () => (heard = [...heard, ...await events()])).toContain("click");
   expect(await reports(page)).toEqual([]);
 });
+
+test.describe("page swipes in the cells", () => {
+  test.beforeEach(async ({ page }) => {
+    await open(page, "?pty=0&swipe-row=3");
+    await write(page, "\x1b[?1002h\x1b[?1006h\x1b[H");
+    await take(page);
+  });
+
+  const swipes = (page: Page) => page.evaluate(() => window.hotty.swipes.splice(0));
+
+  test("one origin through a reversal, including travel inside the slop and a final move on lift", async ({ page }) => {
+    const prevented = await page.evaluate(([x, y]) => {
+      const el = document.querySelector(".xterm-screen")!;
+      const fire = (type: string, dx: number, dy: number) => {
+        const t = { identifier: 3, clientX: x + dx, clientY: y + dy, target: el };
+        return !el.dispatchEvent(Object.assign(new Event(type, { bubbles: true, cancelable: true }), {
+          touches: type === "touchend" ? [] : [t], changedTouches: [t],
+        }));
+      };
+      return [fire("touchstart", 0, 0), fire("touchmove", 7, 0), fire("touchmove", 8, 0),
+        fire("touchmove", 128.5, 5), fire("touchmove", -1, 0), fire("touchend", 0, 0)];
+    }, await screenPoint(page, [5, 3]));
+    expect(prevented).toEqual([false, false, true, true, true, true]);
+    expect(await swipes(page)).toEqual([
+      { col: 5, row: 3, phase: "start", dx: 0, dy: 0 },
+      { col: 5, row: 3, phase: "update", dx: 8, dy: 0 },
+      { col: 5, row: 3, phase: "update", dx: 128.5, dy: 5 },
+      { col: 5, row: 3, phase: "update", dx: -1, dy: 0 },
+      { col: 5, row: 3, phase: "end", dx: 0, dy: 0 },
+    ]);
+    expect(await read(page)).toBe("");
+  });
+
+  test("cancellation, a second finger and focus loss cannot commit on a late lift", async ({ page }) => {
+    const got = await page.evaluate(([x, y]) => {
+      const el = document.querySelector(".xterm-screen")!;
+      const t = { identifier: 1, clientX: x, clientY: y, target: el };
+      const moved = { ...t, clientY: y + 100 };
+      const other = { ...t, identifier: 2 };
+      const fire = (type: string, touches: typeof t[], changedTouches = touches) =>
+        el.dispatchEvent(Object.assign(new Event(type, { bubbles: true, cancelable: true }), { touches, changedTouches }));
+      const results = [];
+      for (const reason of ["cancel", "second", "blur"]) {
+        fire("touchstart", [t]);
+        fire("touchmove", [moved]);
+        if (reason === "cancel") fire("touchcancel", [], [moved]);
+        if (reason === "second") fire("touchstart", [moved, other], [other]);
+        if (reason === "blur") window.dispatchEvent(new Event("blur"));
+        fire("touchend", [], [moved]);
+        results.push(window.hotty.swipes.splice(0));
+      }
+      return results;
+    }, await screenPoint(page, [5, 3]));
+    for (const events of got) {
+      expect(events.map((e) => e.phase)).toEqual(["start", "update", "cancel"]);
+      expect(events[2]).toEqual({ col: 5, row: 3, phase: "cancel", dx: 0, dy: 100 });
+    }
+    expect(await read(page)).toBe("");
+  });
+
+  test("a slow start still swipes, while the Pencil stays on the pen path", async ({ page }) => {
+    await page.evaluate(([x, y]) => {
+      const el = document.querySelector(".xterm-screen")!;
+      for (const touchType of ["stylus", "direct"]) {
+        for (const [type, dy, timeStamp] of [["touchstart", 0, 0], ["touchmove", 90, 800], ["touchend", 95, 900]] as const) {
+          const t = { identifier: 1, touchType, clientX: x, clientY: y + dy, target: el };
+          const e = Object.assign(new Event(type, { bubbles: true, cancelable: true }), {
+            touches: type === "touchend" ? [] : [t], changedTouches: [t],
+          });
+          Object.defineProperty(e, "timeStamp", { value: timeStamp });
+          el.dispatchEvent(e);
+        }
+      }
+    }, await screenPoint(page, [5, 3]));
+    expect(await swipes(page)).toEqual([
+      { col: 5, row: 3, phase: "start", dx: 0, dy: 0 },
+      { col: 5, row: 3, phase: "update", dx: 0, dy: 90 },
+      { col: 5, row: 3, phase: "end", dx: 0, dy: 95 },
+    ]);
+    expect(await read(page)).toBe("");
+  });
+
+  test("a native finger through inert chrome reverses without mouse, wheel or fling", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "CDP touchscreen");
+    await send(page, { a: "doc", s: "head", q: "2" }, "<style>html,body{pointer-events:none}</style>header");
+    await send(page, { a: "place", s: "head", c: "35", r: "5", q: "2" });
+    await take(page);
+    const f = new Finger(page, browserName);
+    await f.down(20, 3);
+    await f.move(5, 3);
+    await f.move(20, 3);
+    await f.up();
+    const events = await swipes(page);
+    expect(events[0]).toEqual({ col: 20, row: 3, phase: "start", dx: 0, dy: 0 });
+    expect(events.some((e) => e.phase === "update" && e.dx < -80)).toBe(true);
+    expect(events.at(-1)).toEqual({ col: 20, row: 3, phase: "end", dx: 0, dy: 0 });
+    expect(await read(page)).toBe("");
+
+    // Removing the frame cuts a second swipe even without touchcancel.
+    await f.down(20, 3);
+    await f.move(5, 3);
+    await send(page, { a: "del", s: "head" });
+    await f.up();
+    const cut = await swipes(page);
+    expect(cut.at(-1)?.phase).toBe("cancel");
+    expect(cut.filter((e) => e.phase === "end")).toEqual([]);
+    expect(await read(page)).toBe("");
+  });
+
+  test("taps, divider drags and unclaimed scrolls keep their existing inputs", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "CDP touchscreen");
+    const f = new Finger(page, browserName);
+    await f.down(5, 3);
+    await f.up();
+    expect(await reports(page)).toEqual([["down", 5, 3], ["up", 5, 3]]);
+    await areas(page, { c: 4, r: 3, w: 4, h: 1, drag: "x" });
+    await f.down(5, 3);
+    await f.move(10, 3);
+    await f.up();
+    expect(await reports(page)).toEqual([["down", 5, 3], ["move", 10, 3], ["up", 10, 3]]);
+    expect(await swipes(page)).toEqual([]);
+    await f.down(5, 8);
+    await f.move(5, 2);
+    await f.up();
+    expect(await swipes(page)).toEqual([{ col: 5, row: 8, phase: "start", dx: 0, dy: 0 }]);
+    expect(await read(page)).toMatch(/\x1b\[<6[45];/);
+  });
+});

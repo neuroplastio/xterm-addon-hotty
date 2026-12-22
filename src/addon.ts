@@ -26,10 +26,20 @@ import { type Plan, PlanError, readPlan, type Rect } from "./plan.ts";
 import { MotionStage } from "./stage.ts";
 import { buttonMask, type KeySettings, type Route, type Scheme, Surface, type SurfaceHost } from "./surface.ts";
 import { fingerContacts } from "./fingers.ts";
-import { areaAt, areaDrags, LONG_PRESS_MS, readTouchAreas, Touch, type TouchArea, type TouchBegin } from "./touch.ts";
+import { areaAt, areaDrags, LONG_PRESS_MS, readTouchAreas, Touch, type Swipe, type TouchArea, type TouchBegin } from "./touch.ts";
 import { HOST, VERSION } from "./version.ts";
 import { Assembler, Control, encode, MAX_COMMAND, OSC, strictText, type Command, type Decoded } from "./wire.ts";
 import { DEFAULT_FRAME, Pacer, readAck, type PaceEvent } from "./pace.ts";
+
+/** One finger over the terminal. The origin is a zero-based screen cell.
+ * Displacement from the press is in CSS pixels, positive right and down. */
+export interface CellSwipe {
+  phase: "start" | "update" | "end" | "cancel";
+  col: number;
+  row: number;
+  dx: number;
+  dy: number;
+}
 
 export interface HottyOptions {
   /** Most surfaces at once (reported under `limits`). Default 64. */
@@ -57,6 +67,14 @@ export interface HottyOptions {
    * position (NaN) and turns taps into nothing. Default true.
    */
   touch?: boolean;
+  /**
+   * Offer a finger drag outside the program's touch areas to the page
+   * before scrolling. Return true on start (zero displacement, once past
+   * the tap slop) to receive the first and subsequent updates and one end
+   * or cancel. Only the return value on start matters. Requires terminal
+   * touch handling. Taps and pen input are never offered.
+   */
+  onCellSwipe?: (event: CellSwipe) => boolean | void;
   /**
    * What a wheel or a touch drag scrolls, over the cells and the surfaces
    * alike (SPEC §9). `"terminal"` (the default): the terminal's scrollback,
@@ -516,7 +534,10 @@ export class HottyAddon implements ITerminalAddon {
         this.bindPaste();
         this.checkMetrics();
       }),
-      term.onResize(() => this.checkMetrics()),
+      term.onResize(() => {
+        this.cellTouch?.cancelSwipe();
+        this.checkMetrics();
+      }),
       term.onScroll(() => this.reposition()),
       term.onWriteParsed(() => this.reposition()),
     );
@@ -1453,6 +1474,7 @@ export class HottyAddon implements ITerminalAddon {
   }
 
   private reset() {
+    this.cellTouch?.cancelSwipe();
     this.dropMotion();
     for (const name of Array.from(this.surfaces.keys())) this.remove(name);
     for (const h of this.held) h.at?.marker?.dispose();
@@ -1460,6 +1482,7 @@ export class HottyAddon implements ITerminalAddon {
   }
 
   private onBufferChange(type: "normal" | "alternate") {
+    this.cellTouch?.cancelSwipe();
     if (type === "alternate") this.altScreens++;
     for (const p of Array.from(this.placements.values())) {
       // Surfaces placed on the alternate screen die with it (PROTOCOL §4).
@@ -1779,6 +1802,20 @@ export class HottyAddon implements ITerminalAddon {
     if (el && this.pageScrolls) return this.bindPageScroll(el);
     if (el) this.bindCellWheel(el);
     if (this.cellTouch || !el || this.opts.touch === false) return;
+    if (this.opts.onCellSwipe) {
+      const doc = el.ownerDocument;
+      const win = doc.defaultView!;
+      const cancel = () => this.cellTouch?.cancelSwipe();
+      const visibility = () => { if (doc.hidden) cancel(); };
+      win.addEventListener("blur", cancel);
+      win.addEventListener("pagehide", cancel);
+      doc.addEventListener("visibilitychange", visibility);
+      this.disposables.push({ dispose: () => {
+        win.removeEventListener("blur", cancel);
+        win.removeEventListener("pagehide", cancel);
+        doc.removeEventListener("visibilitychange", visibility);
+      } });
+    }
     const screen = () => el.querySelector(".xterm-screen");
     this.cellTouch = new Touch(
       el,
@@ -1803,7 +1840,7 @@ export class HottyAddon implements ITerminalAddon {
       },
       true,
       // The motion stage has its own.
-      (e) => !this.motion?.contains(e.target),
+      (e) => !this.motion?.contains(e.target) && (!this.opts.onCellSwipe || fingerContacts(e.touches).length > 0),
     );
   }
 
@@ -1817,35 +1854,32 @@ export class HottyAddon implements ITerminalAddon {
    * and not held as a long press, whose first move goes a way the area
    * drags, is the mouse's primary button: pressed on the cell where it
    * began, then moved to the finger's cell if that is another. Every other
-   * touch scrolls, as on any cell.
+   * touch scrolls, unless the page claims a swipe outside these areas.
    */
-  private claimCells(dx: number, dy: number, e: TouchEvent, begin: TouchBegin): true | "drag" {
-    if (begin.altKey || e.timeStamp - begin.time >= LONG_PRESS_MS) return true;
-    const area = this.areaUnder(begin.x, begin.y);
-    if (!area || !areaDrags(area, dx, dy)) return true;
+  private claimCells(dx: number, dy: number, e: TouchEvent, begin: TouchBegin): true | "drag" | Swipe {
+    if (begin.altKey) return true;
+    const t = this.term;
+    const buf = t.buffer.active;
+    if (buf.viewportY !== buf.baseY) return true;
+    const [col, row] = this.screenCell(begin.x, begin.y, false);
+    if (col < 0 || row < 0 || col >= t.cols || row >= t.rows) return true;
+    const area = t.modes.mouseTrackingMode !== "none" && !t.options.mouseEventsRequireAlt
+      ? areaAt(this.touchAreas[buf.type], col, row) : null;
+    if (!area) {
+      // A slow start can still be a page swipe. Only the program's mouse
+      // drag has the long press cutoff (§9.6).
+      const offer = this.opts.onCellSwipe;
+      if (offer?.({ phase: "start", col, row, dx: 0, dy: 0 }) !== true) return true;
+      return (phase, dx, dy) => offer({ phase, col, row, dx, dy });
+    }
+    if (e.timeStamp - begin.time >= LONG_PRESS_MS || !areaDrags(area, dx, dy)) return true;
     // The cells' Touch measures in the page: the finger is dx, dy back
     // from where it began.
     const [x, y] = [begin.x - dx, begin.y - dy];
     this.fingerMouse("down", begin.x, begin.y, { ...keysOf(e), altKey: false });
-    const [c0, r0] = this.screenCell(begin.x, begin.y, true);
     const [c, r] = this.screenCell(x, y, true);
-    if (c !== c0 || r !== r0) this.fingerMouse("move", x, y, e);
+    if (c !== col || r !== row) this.fingerMouse("move", x, y, e);
     return "drag";
-  }
-
-  /**
-   * The area the program named (SPEC §9.6) under a point in the page, where
-   * one applies: while the program has xterm.js report the mouse's buttons
-   * (without Alt: `mouseEventsRequireAlt` leaves a finger nothing), and the
-   * terminal shows the screen, not its scrollback.
-   */
-  private areaUnder(x: number, y: number): TouchArea | null {
-    const t = this.term;
-    const buf = t.buffer.active;
-    if (t.modes.mouseTrackingMode === "none" || t.options.mouseEventsRequireAlt || buf.viewportY !== buf.baseY) return null;
-    const [col, row] = this.screenCell(x, y, false);
-    if (col < 0 || row < 0 || col >= t.cols || row >= t.rows) return null;
-    return areaAt(this.touchAreas[buf.type], col, row);
   }
 
   /** The cell of the screen at a point in the page, from 0 at its top
@@ -2102,14 +2136,19 @@ export class HottyAddon implements ITerminalAddon {
    * scrolls, a tap is a click for the program. That touch already makes
    * events of its own (wheels and mouse events), never the browser's.
    */
-  private touchCells(e: TouchEvent, frame: HTMLIFrameElement) {
+  private touchCells(e: TouchEvent | null, frame: HTMLIFrameElement) {
+    if (!e) {
+      this.cellTouch?.cancelSwipe(frame);
+      return;
+    }
     const el = this.term.element;
     const win = el?.ownerDocument.defaultView as (Window & typeof globalThis) | null;
     if (!el || !win) return;
     const r = frame.getBoundingClientRect();
     const at = (list: TouchList) => Array.from(fingerContacts(list), (t) => ({
       identifier: t.identifier,
-      target: el,
+      // Remember the source so losing this frame cancels only its swipe.
+      target: frame,
       clientX: r.left + t.clientX,
       clientY: r.top + t.clientY,
       pageX: r.left + t.clientX + win.scrollX,

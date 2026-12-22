@@ -3,7 +3,7 @@
 
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import { HottyAddon, browserKeys, type FrameStats } from "../src/index.ts";
+import { HottyAddon, browserKeys, type FrameStats, type CellSwipe } from "../src/index.ts";
 
 const params = new URLSearchParams(location.search);
 const term = new Terminal({
@@ -67,7 +67,14 @@ if (pageScrolls) {
   Object.assign(document.getElementById("term")!.style, { position: "static", margin: "8px", height: "300vh" });
   for (const el of [document.documentElement, document.body]) Object.assign(el.style, { height: "auto", overflow: "visible", overscrollBehavior: "auto" });
 }
+// A test page can take swipes on one row and leave the rest to xterm.
+const swipes: CellSwipe[] = [];
+const swipeRow = params.get("swipe-row");
 const hotty = new HottyAddon({
+  onCellSwipe: swipeRow === null ? undefined : (e) => {
+    swipes.push(e);
+    return e.row === Number(swipeRow);
+  },
   onFrame: (f) => frames.push(f),
   onInvalid: (r) => invalid.push(r),
   network,
@@ -124,6 +131,7 @@ Object.assign(window, {
     term,
     addon: hotty,
     frames,
+    swipes,
     invalid,
     sent,
     opened,

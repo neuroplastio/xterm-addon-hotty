@@ -221,8 +221,9 @@ export interface SurfaceHost {
   /** A key down or up, which may change the modifiers held (SPEC §9.4). */
   modsKey(e: KeyboardEvent): void;
   /** A touch on the surface where it takes no pointer (SPEC §9.3), each of
-   *  its events: the cells', as if it had landed on them. */
-  touchCells(e: TouchEvent, frame: HTMLIFrameElement): void;
+   *  its events: the cells', as if it had landed on them. Null when the
+   *  frame loses the touch before its end. */
+  touchCells(e: TouchEvent | null, frame: HTMLIFrameElement): void;
   /** The window a touch passes through to, from `above`, which takes no
    *  pointer at that point in the page (SPEC §9.3): the topmost below it
    *  that takes the pointer there, or null, the cells. */
@@ -3243,7 +3244,10 @@ export class Surface {
   /** A touch that passes through this window ends here, unheard: the
    * window it went to loses it, as it loses one the browser cancels. */
   private endThrough() {
-    if (this.throughTouch) this.throughTo?.touchLost();
+    if (this.throughTouch) {
+      if (this.throughTo) this.throughTo.touchLost();
+      else this.host.touchCells(null, this.frame);
+    }
     this.throughTouch = false;
     this.throughTo = null;
   }

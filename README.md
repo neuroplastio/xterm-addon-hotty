@@ -613,6 +613,17 @@ runs programs for whoever connects.
   browser's, or with xterm.js's `mouseEventsRequireAlt`. In Chromium, a
   touch that lands within about 10 px of a surface is the surface's: the
   browser's touch adjustment gives it to the frame.
+- **Page swipes** are optional. Set `onCellSwipe` on the addon to claim
+  a finger drag in the cells outside the program's touch areas. After 8 CSS
+  pixels of travel the callback gets a `CellSwipe` with `phase: "start"`,
+  the starting screen cell (`col`, `row`, from zero) and zero `dx`, `dy`.
+  Return `true` then to take the swipe. Otherwise the drag scrolls as usual.
+  The first `update` includes the travel so far. All displacements are CSS
+  pixels from the press, positive right and down, including a return to
+  zero. Only `end` reports a lift. A second finger, interrupted touch,
+  focus loss, resize, screen switch, reset or disposal sends `cancel` with
+  the last displacement. A claimed swipe never emits mouse or wheel input.
+  The page decides what to do on release. No hotty messages are added.
 - **Commands in the cells** (SPEC §10.6): `a=edit` is kept per screen, and
   a key of a command taken goes to the program as `command`, after the
   cells' selection is copied (`copyKeys`). A paste brings the text of the
