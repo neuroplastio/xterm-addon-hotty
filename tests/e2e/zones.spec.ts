@@ -135,6 +135,13 @@ class Hand {
     return prevented;
   }
 
+  /** Moves finger `id` by `dx` pixels, in one move. */
+  async nudge(id: number, dx: number) {
+    const p = this.down.get(id)!;
+    this.down.set(id, { x: p.x + dx, y: p.y });
+    return this.fire("touchmove", [id], {});
+  }
+
   async lift(id: number) {
     return this.fire("touchend", [id], {});
   }
@@ -579,7 +586,79 @@ test.describe("gesture", () => {
     got = await heard(page);
     expect(named(got.events)).toEqual(["gesturestart work null", "gestureend work null"]);
   });
+
+  test("a surface placed anew under a pinch: the zone measures the fingers on the screen", async ({ page }) => {
+    const [w, h] = await screenCell(page);
+    const hand = new Hand(page);
+    await movingPane(page);
+    await hand.touch(1, [3, 4]);
+    await hand.touch(2, [19, 4]);
+    await hand.move(2, [15, 4]);
+    let got = await heard(page);
+    expect(got.events.at(-1)!.slice(0, 2)).toEqual(["gesture", "work"]);
+    expect(got.events.at(-1)![2].scale).toBe(0.75);
+    await placeAgain(page, w);
+    // The first finger never moved: it stays at column 3 of the screen.
+    await hand.move(2, [11, 4]);
+    await hand.lift(2);
+    await hand.lift(1);
+    got = await heard(page);
+    expectHalf(got, w, h);
+  });
+
+  test("a surface placed anew under two fingers yet to pinch: a pixel on the screen is no pinch, and the pinch is measured from where they touched", async ({ page }) => {
+    const [w, h] = await screenCell(page);
+    const hand = new Hand(page);
+    await movingPane(page);
+    await hand.touch(1, [3, 4]);
+    await hand.touch(2, [19, 4]);
+    await placeAgain(page, w);
+    // Two columns in the pane's document, one pixel on the screen.
+    await hand.nudge(2, 1);
+    expect((await heard(page)).events).toEqual([]);
+    await hand.move(2, [11, 4]);
+    await hand.lift(2);
+    await hand.lift(1);
+    const got = await heard(page);
+    expect(got.events[0]!.slice(0, 2)).toEqual(["gesturestart", "work"]);
+    expect([got.events[0]![2].c, got.events[0]![2].r]).toEqual([11, 4]);
+    expectHalf(got, w, h);
+  });
 });
+
+/** A passive pane at home, over the zone `work`. */
+async function movingPane(page: Page) {
+  await send(page, { a: "doc", s: "pane" }, '<style>body{margin:0}</style><div id=article data-on=click style="position:absolute;inset:0">article</div>');
+  await send(page, { a: "place", s: "pane", c: "20", r: "9" });
+  await take(page);
+  await heard(page);
+}
+
+/** The pane, placed again two columns to the right. */
+async function placeAgain(page: Page, w: number) {
+  const left = () => page.evaluate(() => document.querySelector("iframe")!.getBoundingClientRect().left);
+  const before = await left();
+  await write(page, "\x1b[1;3H");
+  await send(page, { a: "place", s: "pane", c: "20", r: "9" });
+  await take(page);
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  expect(Math.abs((await left()) - before - 2 * w)).toBeLessThan(1);
+}
+
+/** The pinch from 16 columns to 8, its centre at column 7 and 4 columns
+ * left of where it began, as the screen saw it. A `gesture` sent before the
+ * last moves may not be the end's. */
+function expectHalf(got: Awaited<ReturnType<typeof heard>>, w: number, h: number) {
+  const end = got.events.find(([e]) => e === "gestureend")!;
+  expect([end[1], end[2].c, end[2].r, end[2].scale, end[2].fingers, end[2].cut]).toEqual(["work", 7, 4, 0.5, 2, undefined]);
+  const [tx, ty] = end[2].translation as number[];
+  const [ox, oy] = end[2].origin as number[];
+  expect(Math.abs(tx! + 4 * w)).toBeLessThan(1);
+  expect(Math.abs(ty!)).toBeLessThan(1);
+  expect(Math.abs(ox! - 11.5 * w)).toBeLessThan(1);
+  expect(Math.abs(oy! - 4.5 * h)).toBeLessThan(1);
+  expect(mouseReports(got.raw)).toEqual([]);
+}
 
 test("Chromium's own touch screen: a native swipe and pinch in the zones", async ({ page, browserName }) => {
   test.skip(browserName !== "chromium", "CDP touch screen");
@@ -605,4 +684,29 @@ test("Chromium's own touch screen: a native swipe and pinch in the zones", async
   expect(got.events.map(([e]) => e).filter((e) => e !== "gesture")).toEqual(["gesturestart", "gestureend"]);
   expect(got.events.find(([e]) => e === "gestureend")![2].scale).toBe(0.5);
   expect(sgrWheels(got.raw)).toBe(0);
+});
+
+test("Chromium's own touch screen: a pinch over a surface placed anew stays on the screen", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "CDP touch screen");
+  await start(page);
+  const [w, h] = await screenCell(page);
+  await movingPane(page);
+  const cdp = await page.context().newCDPSession(page);
+  const pt = async (id: number, at: [number, number]) => {
+    const [x, y] = await screenPoint(page, at);
+    return { id, x, y };
+  };
+  const touch = (type: string, touchPoints: { id: number; x: number; y: number }[]) => cdp.send("Input.dispatchTouchEvent", { type: type as "touchStart", touchPoints });
+  const first = await pt(1, [3, 4]);
+  await touch("touchStart", [first]);
+  await touch("touchStart", [first, await pt(2, [19, 4])]);
+  for (const c of [18, 17, 16, 15]) await touch("touchMove", [first, await pt(2, [c, 4])]);
+  let got = await heard(page);
+  expect(got.events.at(-1)![2].scale).toBe(0.75);
+  await placeAgain(page, w);
+  for (const c of [14, 13, 12, 11]) await touch("touchMove", [first, await pt(2, [c, 4])]);
+  await touch("touchEnd", [first]);
+  await touch("touchEnd", []);
+  got = await heard(page);
+  expectHalf(got, w, h);
 });

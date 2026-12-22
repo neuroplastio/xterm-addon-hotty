@@ -2879,20 +2879,20 @@ export class Surface {
 
   /** The element two fingers make a gesture on (SPEC §9.8): the nearest
    * with `gesture` in its `data-on`, from where the first touched outward,
-   * if it has an id and the second touched inside it too. */
-  private gestureFor(a: TouchBegin, b: TouchBegin): Element | null {
+   * if it has an id and the second touched inside it too. `pa` and `pb`
+   * are where they touched in the page. */
+  private gestureFor(a: TouchBegin, b: TouchBegin, pa: Point, pb: Point): { el: Element; screen: boolean } | null {
     this.cellGest = null;
     if (this.detachedState || a.altKey) return null;
     const n = nearestWith(a.target, "gesture");
     if (!n) {
-      // No element asks: a zone beneath may (SPEC §9.13).
-      const r = this.frame.getBoundingClientRect();
-      this.cellGest = this.host.cellGesture([r.left + a.x, r.top + a.y], [r.left + b.x, r.top + b.y], a);
-      return this.cellGest ? this.doc.documentElement : null;
+      // No element asks: a zone beneath may (SPEC §9.13), on the screen.
+      this.cellGest = this.host.cellGesture([pa.x, pa.y], [pb.x, pb.y], a);
+      return this.cellGest ? { el: this.doc.documentElement, screen: true } : null;
     }
     const bEl = targetElement(b.target);
     if (!n?.getAttribute("id") || !bEl || !n.contains(bEl)) return null;
-    return n;
+    return { el: n, screen: false };
   }
 
   /** Where the fingers' centre is: its cell, and its step in the element's
@@ -2935,15 +2935,11 @@ export class Surface {
     });
   }
 
-  /** Points of the document in the page. */
-  private pagePoints(points: Point[]): Point[] {
-    const r = this.frame.getBoundingClientRect();
-    return points.map((p) => ({ x: r.left + p.x, y: r.top + p.y }));
-  }
-
-  private gestureStart(el: Element, points: Point[], e: TouchEvent) {
+  private gestureStart(el: Element, points: Point[], e: TouchEvent, pages: Point[]) {
     if (this.cellGest) {
-      this.cellGest.start(this.pagePoints(points), modsOf(e));
+      // A zone's gesture is on the screen (SPEC §9.13): each finger where it
+      // was in the page, which a surface moved under a still one keeps.
+      this.cellGest.start(pages, modsOf(e));
       return;
     }
     this.endGesture(true);
@@ -2967,8 +2963,8 @@ export class Surface {
   /** The fingers moved: the transform since the start, sent at most once a
    * frame. A finger that joins or leaves starts the count again from the
    * transform reached, so nothing jumps. */
-  private gestureMove(points: Point[]) {
-    if (this.cellGest) return this.cellGest.move(this.pagePoints(points));
+  private gestureMove(points: Point[], pages: Point[]) {
+    if (this.cellGest) return this.cellGest.move(pages);
     const g = this.gest;
     if (!g) return;
     const tf = transform(points);
@@ -4067,9 +4063,9 @@ export class Surface {
         dragEnd: (finger, at, e) => this.touchDragEnd(finger, at, e),
         dragCancel: (finger, gesture) => this.cancelTouchDrag(finger, gesture),
         tap: (_finger, at, e, begin) => this.touchTap(at, e, begin),
-        gestureFor: (a, b) => this.gestureFor(a, b),
-        gestureStart: (el, points, e) => this.gestureStart(el, points, e),
-        gestureMove: (points) => this.gestureMove(points),
+        gestureFor: (a, b, pa, pb) => this.gestureFor(a, b, pa, pb),
+        gestureStart: (el, points, e, pages) => this.gestureStart(el, points, e, pages),
+        gestureMove: (points, _e, pages) => this.gestureMove(points, pages),
         gestureEnd: () => this.endGesture(),
       },
       // Where the page scrolls, the browser pans it from a touch the

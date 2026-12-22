@@ -60,10 +60,15 @@ export interface FingersHost {
    *  browser makes no click of. */
   tap(finger: number, at: Point, e: TouchEvent, begin: TouchBegin): void;
   /** The element with `gesture` (and an id) that two fingers starting at
-   *  `a` then `b` make a gesture on, if any. */
-  gestureFor(a: TouchBegin, b: TouchBegin): Element | null;
-  gestureStart(el: Element, points: Point[], e: TouchEvent): void;
-  gestureMove(points: Point[], e: TouchEvent): void;
+   *  `a` then `b` make a gesture on, if any. `pa` and `pb` are where they
+   *  touched in the page. `screen`: the gesture is measured on the screen,
+   *  as a zone's (SPEC §9.13), not in the document. */
+  gestureFor(a: TouchBegin, b: TouchBegin, pa: Point, pb: Point): { el: Element; screen: boolean } | null;
+  /** `points` are in the document; `pages`, the same fingers in the page,
+   *  each where it was at its own last event, so a document that moved
+   *  under a still finger leaves it where it is on the screen. */
+  gestureStart(el: Element, points: Point[], e: TouchEvent, pages: Point[]): void;
+  gestureMove(points: Point[], e: TouchEvent, pages: Point[]): void;
   gestureEnd(): void;
 }
 
@@ -85,6 +90,9 @@ interface Finger {
   at: Point;
   /** Where it was when a gesture became pending. */
   g0: Point;
+  /** `at` and `g0` in the page, as they were then. */
+  pg: Point;
+  pg0: Point;
   t: number;
   t0: number;
   vx: number;
@@ -93,7 +101,7 @@ interface Finger {
 
 export class Fingers {
   private readonly fingers = new Map<number, Finger>();
-  private gesture: { el: Element; ids: number[]; pending: boolean } | null = null;
+  private gesture: { el: Element; ids: number[]; pending: boolean; screen: boolean } | null = null;
   /** The host's (or the browser's) until every finger lifts. */
   private over = false;
   /** A gesture ended with fingers left: they, and any that touch, do
@@ -237,7 +245,7 @@ export class Fingers {
         metaKey: e.metaKey,
       };
       const others = [...this.fingers.values()];
-      const f: Finger = { id: t.identifier, slot: this.slot(), alone: !others.length, mode: "wait", begin, x0: x, y0: y, x, y, at, g0: at, t: e.timeStamp, t0: e.timeStamp, vx: 0, vy: 0 };
+      const f: Finger = { id: t.identifier, slot: this.slot(), alone: !others.length, mode: "wait", begin, x0: x, y0: y, x, y, at, g0: at, pg: { x, y }, pg0: { x, y }, t: e.timeStamp, t0: e.timeStamp, vx: 0, vy: 0 };
       this.fingers.set(f.id, f);
       if (this.spent) {
         f.mode = "idle";
@@ -250,16 +258,17 @@ export class Fingers {
         f.mode = "idle";
         if (t.target instanceof Node && g.el.contains(t.target)) {
           g.ids.push(f.id);
-          this.host.gestureMove(this.points(), e);
+          this.host.gestureMove(this.points(), e, this.pages());
         }
         continue;
       }
       const first = others[0]!;
-      const el = !g && others.length === 1 && first.mode !== "taken" ? this.host.gestureFor(first.begin, begin) : null;
-      if (el) {
+      const on = !g && others.length === 1 && first.mode !== "taken" ? this.host.gestureFor(first.begin, begin, { x: first.x0, y: first.y0 }, { x, y }) : null;
+      if (on) {
         // The first goes on as it was until the gesture starts.
         first.g0 = first.at;
-        this.gesture = { el, ids: [first.id, f.id], pending: true };
+        first.pg0 = first.pg;
+        this.gesture = { el: on.el, ids: [first.id, f.id], pending: true, screen: on.screen };
         continue;
       }
       if (others.some((o) => o.mode === "pan" || o.mode === "taken")) {
@@ -277,13 +286,24 @@ export class Fingers {
     return (this.gesture?.ids ?? []).map((id) => this.fingers.get(id)!.at);
   }
 
+  private pages(): Point[] {
+    return (this.gesture?.ids ?? []).map((id) => this.fingers.get(id)!.pg);
+  }
+
+  /** `t`, which `f` follows, as it is now: in the document and the page. */
+  private follow(f: Finger, t: globalThis.Touch) {
+    f.at = { x: t.clientX, y: t.clientY };
+    const [x, y] = this.host.toPage(t.clientX, t.clientY);
+    f.pg = { x, y };
+  }
+
   private move(e: TouchEvent) {
     if (this.over) return;
     let moved = false;
     for (const t of Array.from(e.changedTouches)) {
       const f = this.fingers.get(t.identifier);
       if (!f) continue;
-      f.at = { x: t.clientX, y: t.clientY };
+      this.follow(f, t);
       const g = this.gesture;
       if (g?.ids.includes(f.id)) {
         if (e.cancelable) e.preventDefault();
@@ -291,7 +311,10 @@ export class Fingers {
           moved = true;
           continue;
         }
-        if (Math.hypot(f.at.x - f.g0.x, f.at.y - f.g0.y) >= DRAG_SLOP) {
+        // On the screen, a finger that stays put while the document moves
+        // under it has not moved.
+        const [p, p0] = g.screen ? [f.pg, f.pg0] : [f.at, f.g0];
+        if (Math.hypot(p.x - p0.x, p.y - p0.y) >= DRAG_SLOP) {
           // It takes over: a drag ends cut, a pan stops with no momentum.
           for (const id of g.ids) {
             const o = this.fingers.get(id)!;
@@ -299,7 +322,8 @@ export class Fingers {
             o.mode = "idle";
           }
           g.pending = false;
-          this.host.gestureStart(g.el, g.ids.map((id) => this.fingers.get(id)!.g0), e);
+          const begun = g.ids.map((id) => this.fingers.get(id)!);
+          this.host.gestureStart(g.el, begun.map((o) => o.g0), e, begun.map((o) => o.pg0));
           moved = true;
         } else if (f.mode === "drag") this.host.dragMove(f.slot, f.at, e);
         else if (f.mode === "pan") this.pan(f, t, e);
@@ -345,7 +369,7 @@ export class Fingers {
         }
       }
     }
-    if (moved) this.host.gestureMove(this.points(), e);
+    if (moved) this.host.gestureMove(this.points(), e, this.pages());
   }
 
   private pan(f: Finger, t: globalThis.Touch, e: TouchEvent) {
@@ -373,7 +397,7 @@ export class Fingers {
       const f = this.fingers.get(t.identifier);
       if (!f) continue;
       this.fingers.delete(f.id);
-      f.at = { x: t.clientX, y: t.clientY };
+      this.follow(f, t);
       const g = this.gesture;
       if (g?.ids.includes(f.id)) {
         if (e.cancelable) e.preventDefault();
@@ -386,7 +410,7 @@ export class Fingers {
             this.gesture = null;
             this.host.gestureEnd();
             this.spent = true;
-          } else this.host.gestureMove(this.points(), e);
+          } else this.host.gestureMove(this.points(), e, this.pages());
           continue;
         }
       }
