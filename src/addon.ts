@@ -554,6 +554,7 @@ export class HottyAddon implements ITerminalAddon {
       term.buffer.onBufferChange((b) => this.onBufferChange(b.type)),
       term.onRender(() => {
         this.bindPointerKind();
+        this.bindPen();
         this.bindTouch();
         this.bindPaste();
         this.checkMetrics();
@@ -565,8 +566,12 @@ export class HottyAddon implements ITerminalAddon {
       term.onScroll(() => this.reposition()),
       term.onWriteParsed(() => {
         this.reposition();
-        // Losing mouse reporting cuts what a zone captured (SPEC §9.13).
-        if (this.term.modes.mouseTrackingMode === "none") this.cutZones();
+        // Losing mouse reporting cuts what a zone captured (SPEC §9.13),
+        // and releases a pen's press.
+        if (this.term.modes.mouseTrackingMode === "none") {
+          this.cutZones();
+          this.penRelease();
+        }
       }),
     );
     this.watchPixels();
@@ -2010,6 +2015,13 @@ export class HottyAddon implements ITerminalAddon {
    * "" before the session's first press, touch or scroll. */
   private lastPointer = "";
   private pointerBound = false;
+  /** A pen's primary press on the cells that the addon replays as the
+   * mouse: its pointer, and where and how it last was. */
+  private penHold: { pointer: number; x: number; y: number; e: MouseLike } | null = null;
+  /** Until when a trusted mouse event on the terminal is a pen's
+   * compatibility event. */
+  private penQuiet = 0;
+  private penBound = false;
 
   /** Presses, touches and scrolls over the cells say what kind of pointer
    * the user has, before the terminal handles them. A move alone
@@ -2031,6 +2043,122 @@ export class HottyAddon implements ITerminalAddon {
         el.removeEventListener("wheel", wheel, { capture: true });
       },
     });
+  }
+
+  /**
+   * A pen on the cells while the program reads the mouse: its primary
+   * press, moves and release, replayed as the mouse's primary button, as
+   * a finger in a touch area is (SPEC §9.6). A platform may make no
+   * mouse events of a pen's drag (iPadOS's Apple Pencil makes none), so
+   * xterm.js would report nothing. The press's pointerdown is cancelled,
+   * which stops the compatibility mouse events where a browser makes them;
+   * any trusted one that still comes, during the press or for a moment
+   * after (a tap's, which comes late), is the pen's and goes nowhere,
+   * unless a mouse presses first. Bound after `bindPointerKind`, so the
+   * program hears the `pen` kind before the press. A surface's pen input
+   * stays its own: its events stay in its frame.
+   */
+  private bindPen() {
+    const el = this.term.element;
+    const doc = el?.ownerDocument;
+    const win = doc?.defaultView;
+    if (this.penBound || !el || !doc || !win) return;
+    this.penBound = true;
+    const down = (e: PointerEvent) => this.penDown(e);
+    // A mouse pressed anywhere after a pen's lift is the mouse's.
+    const anyDown = (e: PointerEvent) => {
+      if (e.pointerType === "mouse") this.penQuiet = 0;
+    };
+    const change = (e: PointerEvent) => this.penChange(e);
+    // While the pen is held, its moves and its release are its own
+    // anywhere, since xterm.js follows a held button in the whole document;
+    // after its lift, only what lands on this terminal is.
+    const mouse = (e: MouseEvent) => {
+      if (!e.isTrusted) return;
+      const here = e.target instanceof Node && el.contains(e.target);
+      const pens = this.penHold ? here || e.type !== "mousedown" : here && e.timeStamp < this.penQuiet;
+      if (!pens) return;
+      e.stopImmediatePropagation();
+      e.preventDefault();
+    };
+    const lost = () => this.penRelease();
+    const visibility = () => {
+      if (doc.visibilityState === "hidden") lost();
+    };
+    const pointers = ["pointermove", "pointerup", "pointercancel", "lostpointercapture"] as const;
+    const mice = ["mousedown", "mousemove", "mouseup"] as const;
+    el.addEventListener("pointerdown", down, true);
+    doc.addEventListener("pointerdown", anyDown, true);
+    for (const kind of pointers) doc.addEventListener(kind, change, true);
+    for (const kind of mice) win.addEventListener(kind, mouse, true);
+    win.addEventListener("blur", lost);
+    win.addEventListener("pagehide", lost);
+    doc.addEventListener("visibilitychange", visibility);
+    this.disposables.push({
+      dispose: () => {
+        this.penRelease();
+        el.removeEventListener("pointerdown", down, true);
+        doc.removeEventListener("pointerdown", anyDown, true);
+        for (const kind of pointers) doc.removeEventListener(kind, change, true);
+        for (const kind of mice) win.removeEventListener(kind, mouse, true);
+        win.removeEventListener("blur", lost);
+        win.removeEventListener("pagehide", lost);
+        doc.removeEventListener("visibilitychange", visibility);
+      },
+    });
+  }
+
+  /** Whether a pen's press on the cells would be the program's mouse. */
+  private penTakes(e: Keys): boolean {
+    return this.term.modes.mouseTrackingMode !== "none" && (!this.term.options.mouseEventsRequireAlt || e.altKey);
+  }
+
+  private penDown(e: PointerEvent) {
+    if (e.pointerType !== "pen" || !e.isPrimary || e.button !== 0 || this.penHold) return;
+    const screen = this.term.element?.querySelector(".xterm-screen");
+    const t = e.target;
+    if (!(t instanceof Node) || !screen?.contains(t) || this.layer?.contains(t) || this.motion?.contains(t)) return;
+    if (!this.penTakes(e)) return;
+    e.preventDefault();
+    try {
+      (t as Element).setPointerCapture(e.pointerId);
+    } catch {
+      // A surface the pen crosses relays the rest (relayCellPointer).
+    }
+    this.penHold = { pointer: e.pointerId, x: e.clientX, y: e.clientY, e };
+    this.pressCells("down", e, e.clientX, e.clientY, 0);
+  }
+
+  private penChange(e: PointerEvent) {
+    const h = this.penHold;
+    if (!h || h.pointer !== e.pointerId) return;
+    this.penAt(e, e.clientX, e.clientY);
+  }
+
+  /** A pen's event at a point in the page, from the page or relayed from a
+   * surface it crossed. */
+  private penAt(e: PointerEvent, x: number, y: number) {
+    const h = this.penHold!;
+    // A move with the tip up is a release that went missing; a lost
+    // capture, one that may not come here.
+    if (e.type === "pointermove" && e.buttons & 1) {
+      Object.assign(h, { x, y, e });
+      this.pressCells("move", e, x, y, 0);
+      return;
+    }
+    if (e.type === "pointerup") Object.assign(h, { x, y, e });
+    this.penRelease();
+  }
+
+  /** A pen's press ends: lifted, cancelled, or the page or the mouse's
+   * reporting lost. One release, where it last was. */
+  private penRelease() {
+    const h = this.penHold;
+    if (!h) return;
+    this.penHold = null;
+    const { e } = h;
+    this.pressCells("up", { screenX: e.screenX, screenY: e.screenY, buttons: 0, detail: e.detail, altKey: e.altKey, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, metaKey: e.metaKey }, h.x, h.y, 0);
+    this.penQuiet = performance.now() + 500;
   }
 
   /** The terminal's `pointer` event (SPEC §9), when the kind changes. */
@@ -2089,8 +2217,10 @@ export class HottyAddon implements ITerminalAddon {
         gestureFor: (a, b, e) => (e.altKey ? null : this.cellGesture(a, b)),
       },
       true,
-      // The motion stage has its own.
-      (e) => !this.motion?.contains(e.target) && (!this.opts.onCellSwipe || fingerContacts(e.touches).length > 0),
+      // The motion stage has its own. A pen's touches, which WebKit sends
+      // beside its pointer events, are the pen's (`bindPen`) while the
+      // program reads the mouse, and the page's swipe's never.
+      (e) => !this.motion?.contains(e.target) && ((!this.opts.onCellSwipe && !this.penTakes(e)) || fingerContacts(e.touches).length > 0),
     );
   }
 
@@ -2437,6 +2567,11 @@ export class HottyAddon implements ITerminalAddon {
   }
 
   private relayCellPointer(e: PointerEvent, frame: HTMLIFrameElement): boolean {
+    if (this.penHold?.pointer === e.pointerId && e.pointerType === "pen") {
+      const rect = frame.getBoundingClientRect();
+      this.penAt(e, rect.left + e.clientX, rect.top + e.clientY);
+      return true;
+    }
     const hold = this.cellHold;
     if (!hold || hold.pointer !== e.pointerId || e.pointerType === "touch") return false;
     const rect = frame.getBoundingClientRect();

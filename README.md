@@ -614,6 +614,19 @@ runs programs for whoever connects.
   browser's, or with xterm.js's `mouseEventsRequireAlt`. In Chromium, a
   touch that lands within about 10 px of a surface is the surface's: the
   browser's touch adjustment gives it to the frame.
+- **A pen on the cells** while the program reads the mouse (as for areas,
+  above) is the mouse's primary button wherever it presses: the addon
+  replays its press, moves and release, so the program hears them even
+  where the browser makes no mouse events of a pen's drag (iPadOS's Apple
+  Pencil), and once where it does. It cancels the press's `pointerdown`,
+  and a compatibility mouse event that still comes to the terminal, during
+  the press or for 500 ms after unless a mouse presses first, goes nowhere.
+  A cancelled pen, a lost capture, a move with the tip up, the page's focus
+  or the mouse's reporting lost, or disposal releases on the last cell, as
+  a finger in an area does. Shift selects, `mouseEventsRequireAlt` keeps a
+  pen without Alt the page's, another button or a second pen is left alone,
+  a pen on a surface is the surface's, and the touches WebKit sends beside
+  a pen neither scroll nor drag an area nor swipe a zone.
 - **Input over cells** (SPEC §9.13): in a 0.13 session the answer's
   `features` names `zones` (not with `scroll: "page"`), and `a=zones` then
   names rectangles of cells, `{"areas": [{"id", "c", "r", "w", "h",
@@ -954,6 +967,7 @@ checkout. `npm run check` runs:
     vectors' numbers keep theirs: `720.0` is a float, `720` an int;
   - interaction, with `form.py` through the bridge;
   - text fields' keymaps beyond the vectors (`fields.spec.ts`);
+  - a pen on the cells (`pen.spec.ts`), with Chromium's own pen by CDP;
   - input zones beyond the vectors (`zones.spec.ts`): the upgrade and RIS,
     the modifier filters, a burst's owner, drain and its expiry, a stage
     and a surface under a burst, the fallbacks, and a native Chromium
