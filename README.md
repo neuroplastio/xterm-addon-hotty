@@ -654,7 +654,7 @@ runs programs for whoever connects.
     150 ms, the same modifiers and precision) stays with the zone it
     began in, even off it or over a stage opened under it. A zone that
     goes, or a cut, drains the rest of the burst to nowhere.
-  
+
   A zone no longer asking, a screen change, losing mouse reporting or the
   page's focus, or a cancelled touch ends a swipe or gesture with `cut`;
   RIS ends it unsaid. A touchpad's swipe is not offered (`padswipe` is not
