@@ -18,7 +18,7 @@
 // in the addon's layer, and placement only changes the position of its box.
 
 import { fingerContacts, Fingers, type Point, transform, turn } from "./fingers.ts";
-import { DRAG_SLOP, LONG_PRESS_MS, panBlocked, type TouchBegin, touchPans } from "./touch.ts";
+import { type CellGesture, DRAG_SLOP, LONG_PRESS_MS, panBlocked, type TouchBegin, touchPans } from "./touch.ts";
 import { parseSteps, stepAt } from "./steps.ts";
 import { CLIP, MEASURE, rootTouchAction, scrollCss, UNCLIPPED } from "./hostcss.ts";
 import { type DeltaError, Deltas, type Op, type Reveal } from "./delta.ts";
@@ -228,6 +228,12 @@ export interface SurfaceHost {
    *  pointer at that point in the page (SPEC §9.3): the topmost below it
    *  that takes the pointer there, or null, the cells. */
   touchBelow(pageX: number, pageY: number, above: Surface): Surface | null;
+  /** A wheel at a point of the page that no element here takes: whether a
+   *  zone of the cells beneath takes it (SPEC §9.13). */
+  zoneWheel(e: WheelEvent, pageX: number, pageY: number, surfaceTakes: () => boolean): boolean;
+  /** Two fingers, touching at points of the page, on no element that asks
+   *  for gestures: a zone's gesture beneath, if they are in one (§9.13). */
+  cellGesture(a: [number, number], b: [number, number], keys: { altKey: boolean }): CellGesture | null;
   reportMouse(kind: "down" | "move" | "up", e: MouseEvent, pageX: number, pageY: number, button: number, giveKeyboard?: boolean): void;
 }
 
@@ -591,6 +597,9 @@ export class Surface {
   private caught = false;
   /** Drags a gesture took over: held until its end is answered. */
   private takenOver: Part[] = [];
+  /** Two fingers here that a zone of the cells beneath takes as a gesture
+   * (SPEC §9.13): Fingers holds them as a gesture on the root. */
+  private cellGest: CellGesture | null = null;
   private gest: {
     el: Element; id: string; steps: Steps | null; mods: number | undefined;
     d0: number; a0: number; scale0: number; angle0: number; fingers: number; lastAngle: number;
@@ -2872,8 +2881,15 @@ export class Surface {
    * with `gesture` in its `data-on`, from where the first touched outward,
    * if it has an id and the second touched inside it too. */
   private gestureFor(a: TouchBegin, b: TouchBegin): Element | null {
+    this.cellGest = null;
     if (this.detachedState || a.altKey) return null;
     const n = nearestWith(a.target, "gesture");
+    if (!n) {
+      // No element asks: a zone beneath may (SPEC §9.13).
+      const r = this.frame.getBoundingClientRect();
+      this.cellGest = this.host.cellGesture([r.left + a.x, r.top + a.y], [r.left + b.x, r.top + b.y], a);
+      return this.cellGest ? this.doc.documentElement : null;
+    }
     const bEl = targetElement(b.target);
     if (!n?.getAttribute("id") || !bEl || !n.contains(bEl)) return null;
     return n;
@@ -2919,7 +2935,17 @@ export class Surface {
     });
   }
 
+  /** Points of the document in the page. */
+  private pagePoints(points: Point[]): Point[] {
+    const r = this.frame.getBoundingClientRect();
+    return points.map((p) => ({ x: r.left + p.x, y: r.top + p.y }));
+  }
+
   private gestureStart(el: Element, points: Point[], e: TouchEvent) {
+    if (this.cellGest) {
+      this.cellGest.start(this.pagePoints(points), modsOf(e));
+      return;
+    }
     this.endGesture(true);
     const id = el.getAttribute("id") ?? "";
     const tf = transform(points);
@@ -2942,6 +2968,7 @@ export class Surface {
    * frame. A finger that joins or leaves starts the count again from the
    * transform reached, so nothing jumps. */
   private gestureMove(points: Point[]) {
+    if (this.cellGest) return this.cellGest.move(this.pagePoints(points));
     const g = this.gest;
     if (!g) return;
     const tf = transform(points);
@@ -2996,6 +3023,9 @@ export class Surface {
 
   /** The gesture ends: fewer than two fingers, or what ends a drag early. */
   private endGesture(cut = false) {
+    const cg = this.cellGest;
+    this.cellGest = null;
+    cg?.end(cut);
     const g = this.gest;
     if (!g) return;
     this.gest = null;
@@ -4076,6 +4106,14 @@ export class Surface {
   private onWheel(e: WheelEvent) {
     this.scrollDestinations.clear();
     this.cutCoasts();
+    // A zone of the cells beneath takes a burst it began, and a new one
+    // where no element here asks for the wheel (SPEC §9.13), whatever
+    // would scroll here.
+    const at = this.frame.getBoundingClientRect();
+    if (this.host.zoneWheel(e, at.left + e.clientX, at.top + e.clientY, () => !this.detachedState && nearestWith(e.target, "wheel") !== null)) {
+      e.preventDefault();
+      return;
+    }
     if (this.wheelFor(e)) return;
     if (e.ctrlKey) return;
     if (this.axes) {
@@ -5064,7 +5102,7 @@ const WHEEL_GESTURE_MS = 150;
  * legacy `wheelDeltaY` that is no multiple of a notch's 120, a touchpad's;
  * and without `wheelDeltaY` (Firefox in pixels), a delta under a notch's.
  */
-function precise(e: WheelEvent): boolean {
+export function precise(e: WheelEvent): boolean {
   if (e.deltaMode !== WheelEvent.DOM_DELTA_PIXEL) return false;
   // A touchpad's pinch comes as Ctrl and small deltas, which Chromium gives
   // a notch's legacy ticks; no notch is as small.

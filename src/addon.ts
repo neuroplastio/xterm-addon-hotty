@@ -24,9 +24,10 @@ import { displayKey, EDIT_ACTIONS, editAction, editOf, type Platform, pressNames
 import { entries, find, hides, isGroup, type Menu, type MenuEntry, Menus, readMenu, readSeq, shownLevel } from "./menu.ts";
 import { type Plan, PlanError, readPlan, type Rect } from "./plan.ts";
 import { MotionStage } from "./stage.ts";
-import { buttonMask, type KeySettings, type Route, type Scheme, Surface, type SurfaceHost } from "./surface.ts";
+import { buttonMask, precise, type KeySettings, type Route, type Scheme, Surface, type SurfaceHost } from "./surface.ts";
 import { fingerContacts } from "./fingers.ts";
-import { areaAt, areaDrags, LONG_PRESS_MS, readTouchAreas, Touch, type Swipe, type TouchArea, type TouchBegin } from "./touch.ts";
+import { areaAt, areaDrags, LONG_PRESS_MS, modBits, readTouchAreas, Touch, type CellGesture, type Swipe, type TouchArea, type TouchBegin } from "./touch.ts";
+import { readZones, stillAsks, zoneAt, ZoneGesture, ZoneSwipe, type Zone, type ZoneOut } from "./zones.ts";
 import { HOST, VERSION } from "./version.ts";
 import { Assembler, Control, encode, MAX_COMMAND, OSC, strictText, type Command, type Decoded } from "./wire.ts";
 import { DEFAULT_FRAME, Pacer, readAck, type PaceEvent } from "./pace.ts";
@@ -72,7 +73,12 @@ export interface HottyOptions {
    * before scrolling. Return true on start (zero displacement, once past
    * the tap slop) to receive the first and subsequent updates and one end
    * or cancel. Only the return value on start matters. Requires terminal
-   * touch handling. Taps and pen input are never offered.
+   * touch handling. Taps and pen input are never offered. A program's
+   * swipe zone (`a=zones`, SPEC §9.13) comes first: only a drag no zone
+   * takes is offered.
+   *
+   * @deprecated A program takes swipes over its cells with `a=zones`
+   * (SPEC §9.13). Kept through 0.13 for pages that have not moved.
    */
   onCellSwipe?: (event: CellSwipe) => boolean | void;
   /**
@@ -418,6 +424,20 @@ export class HottyAddon implements ITerminalAddon {
   /** The cells where a finger drags as the mouse, on each screen (SPEC
    * §9.6). */
   private readonly touchAreas: Record<"normal" | "alternate", TouchArea[]> = { normal: [], alternate: [] };
+  /** The program's input zones on each screen (SPEC §9.13), and whether
+   * the session's query was answered with `zones`, which they need. */
+  private readonly zones: Record<"normal" | "alternate", Zone[]> = { normal: [], alternate: [] };
+  private zonesOn = false;
+  /** What a zone has captured: a swipe, a gesture, and the wheel's stream
+   * (its zone, or null for none, its modifiers, its kind and when its last
+   * event came), with what of it is summed for the next frame. */
+  private zoneSwipe: ZoneSwipe | null = null;
+  private zoneGest: ZoneGesture | null = null;
+  private zoneLatch: { id: string | null; mods: number; precise: boolean; at: number; drain: boolean } | null = null;
+  private zoneWheelIn: { id: string; dx: number; dy: number; mods: number; precise: boolean; c: number; r: number; raf: number } | null = null;
+  /** The wheels the addon replays on the screen (`forwardWheel`): already
+   * routed. */
+  private readonly forwarded = new WeakSet<Event>();
   /** The keys of the level shown (`a=menu:show=1`), null when none is, and
    * where it shows. */
   private shownSeq: string[] | null = null;
@@ -507,6 +527,10 @@ export class HottyAddon implements ITerminalAddon {
       }),
       // RIS: every surface goes (PROTOCOL §4).
       p.registerEscHandler({ final: "c" }, () => {
+        // What a zone captured is discarded unsaid, before the reset cuts
+        // the touch under way (SPEC §9.13).
+        this.zonesOn = false;
+        this.discardZones();
         this.reset();
         this.alternateScroll = false;
         this.clearPaste();
@@ -535,11 +559,15 @@ export class HottyAddon implements ITerminalAddon {
         this.checkMetrics();
       }),
       term.onResize(() => {
-        this.cellTouch?.cancelSwipe();
+        this.cellTouch?.cancelSwipe(undefined, true);
         this.checkMetrics();
       }),
       term.onScroll(() => this.reposition()),
-      term.onWriteParsed(() => this.reposition()),
+      term.onWriteParsed(() => {
+        this.reposition();
+        // Losing mouse reporting cuts what a zone captured (SPEC §9.13).
+        if (this.term.modes.mouseTrackingMode === "none") this.cutZones();
+      }),
     );
     this.watchPixels();
   }
@@ -1068,6 +1096,21 @@ export class HottyAddon implements ITerminalAddon {
         // screen; no body leaves none. A drag under way goes on.
         this.touchAreas[this.term.buffer.active.type] = readTouchAreas(cmd.payload);
         return;
+      case "zones": {
+        // The program's input zones on this screen (SPEC §9.13), replaced
+        // whole; no body leaves none. Only in a session whose query was
+        // answered with `zones`.
+        if (!this.zonesOn) throw new Failure("EINVAL", "a=zones needs a query answered in 0.13 with zones");
+        let list: Zone[];
+        try {
+          list = readZones(cmd.payload);
+        } catch (e) {
+          throw new Failure("EINVAL", e instanceof Error ? e.message : String(e));
+        }
+        this.zones[this.term.buffer.active.type] = list;
+        this.checkZoneCaptures();
+        return;
+      }
       case "menu": {
         // The program's menu (SPEC §10.7): set or left none, or a level of
         // it shown or hidden.
@@ -1103,7 +1146,7 @@ export class HottyAddon implements ITerminalAddon {
       scale: float(scale),
       scheme: this.scheme(),
       mod: this.keys.platform.mod,
-      features: v === "0.13" ? [...FEATURES, "motion", ...(this.paintsCells() ? ["cells"] : [])] : FEATURES,
+      features: v === "0.13" ? [...FEATURES, "motion", ...(this.paintsCells() ? ["cells"] : []), ...(this.pageScrolls ? [] : ["zones"])] : FEATURES,
       limits: { resources: limit(this.store.quota), surfaces: limit(this.opts.maxSurfaces), message: MAX_COMMAND },
       net: this.policy,
       edit: editOf(this.keys.platform),
@@ -1482,7 +1525,11 @@ export class HottyAddon implements ITerminalAddon {
   }
 
   private onBufferChange(type: "normal" | "alternate") {
-    this.cellTouch?.cancelSwipe();
+    this.cellTouch?.cancelSwipe(undefined, true);
+    // A screen change cuts what a zone captured (SPEC §9.13), and leaving
+    // the alternate screen drops its zones.
+    this.cutZones();
+    if (type === "normal") this.zones.alternate = [];
     if (type === "alternate") this.altScreens++;
     for (const p of Array.from(this.placements.values())) {
       // Surfaces placed on the alternate screen die with it (PROTOCOL §4).
@@ -1635,6 +1682,8 @@ export class HottyAddon implements ITerminalAddon {
       pointerRelease: (x, y, e) => this.pointerRelease(x, y, e),
       modsKey: (e) => this.modsKey(e),
       touchCells: (e, frame) => this.touchCells(e, frame),
+      zoneWheel: (e, x, y, surfaceTakes) => this.zoneWheel(e, x, y, surfaceTakes),
+      cellGesture: (a, b, keys) => (keys.altKey ? null : this.cellGesture(a, b)),
       touchBelow: (x, y, above) => this.below(x, y, above),
       reportMouse: (kind, e, x, y, button, giveKeyboard) => this.reportMouse(kind, e, x, y, button, giveKeyboard),
     };
@@ -1748,9 +1797,17 @@ export class HottyAddon implements ITerminalAddon {
   private bindCellWheel(el: HTMLElement) {
     if (this.cellWheelBound) return;
     this.cellWheelBound = true;
-    const wheel = (e: Event) => {
+    const wheel = (ev: Event) => {
+      const e = ev as WheelEvent;
+      // A modified wheel a zone takes goes no further (SPEC §9.13): not to
+      // xterm.js's scrollback or mouse reports.
+      if (!this.forwarded.has(e) && this.zoneWheel(e, e.clientX, e.clientY, undefined, !!this.motion?.contains(e.target))) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
       if (!e.isTrusted) return;
-      const { deltaX, deltaY } = e as WheelEvent;
+      const { deltaX, deltaY } = e;
       const axis = Math.abs(deltaX) > Math.abs(deltaY) ? "x" : "y";
       const now = performance.now();
       const g = this.gesture;
@@ -1758,8 +1815,195 @@ export class HottyAddon implements ITerminalAddon {
       routes[axis] = "terminal";
       this.gesture = { surface: "", routes, at: now };
     };
-    el.addEventListener("wheel", wheel, { capture: true, passive: true });
+    el.addEventListener("wheel", wheel, { capture: true, passive: false });
     this.disposables.push({ dispose: () => el.removeEventListener("wheel", wheel, { capture: true }) });
+  }
+
+  // --- Input over cells (SPEC §9.13) -----------------------------------------
+
+  /** Where zone events go: the terminal's stream, with `t` the zone. They
+   * count in it, and are never held (§9.10). */
+  private readonly zoneOut: ZoneOut = {
+    emit: (kind, id, detail) => this.sendEvent({ s: "", e: kind, t: id, detail, finger: -1 }),
+    cell: (x, y) => this.screenCell(x, y, false),
+    origin: () => {
+      const r = this.term.element?.querySelector(".xterm-screen")?.getBoundingClientRect();
+      return [r?.left ?? 0, r?.top ?? 0];
+    },
+    frame: (f) => requestAnimationFrame(f),
+    cancelFrame: (n) => cancelAnimationFrame(n),
+  };
+
+  /** Zones take input only as touch areas do (§9.6): while the program
+   * reads the mouse and the screen, not its scrollback, is shown. */
+  private zonesLive(): boolean {
+    const t = this.term;
+    const b = t.buffer.active;
+    return this.zonesOn && t.modes.mouseTrackingMode !== "none" && !t.options.mouseEventsRequireAlt && b.viewportY === b.baseY;
+  }
+
+  /** The zones of the screen shown. */
+  private activeZones(): Zone[] {
+    return this.zones[this.term.buffer.active.type];
+  }
+
+  /** A swipe a zone takes, begun at a cell: its moves, lift and cut. */
+  private zoneSwipeOf(zone: Zone, col: number, row: number): Swipe {
+    this.zoneSwipe?.cut();
+    const sw = new ZoneSwipe(zone.id, [col, row], "touch", this.zoneOut);
+    this.zoneSwipe = sw;
+    const swipe: Swipe = (phase, dx, dy) => {
+      if (phase === "update") return sw.update(dx, dy);
+      if (phase === "end") sw.end(dx, dy);
+      else sw.cut();
+      if (this.zoneSwipe === sw) this.zoneSwipe = null;
+    };
+    swipe.zone = true;
+    return swipe;
+  }
+
+  /**
+   * Two fingers that began at `a` and `b`, points of the page, in one zone
+   * that asks for gestures (SPEC §9.13): its gesture once it starts. Over a
+   * surface, only where no element there asks for gestures.
+   */
+  private cellGesture(a: [number, number], b: [number, number]): CellGesture | null {
+    if (!this.zonesLive()) return null;
+    const cellOf = (p: [number, number]) => this.screenCell(p[0], p[1], false);
+    const [ca, ra] = cellOf(a);
+    const [cb, rb] = cellOf(b);
+    const zone = zoneAt(this.activeZones(), ca, ra, "gesture");
+    if (!zone || zoneAt(this.activeZones(), cb, rb, "gesture")?.id !== zone.id) return null;
+    const g = new ZoneGesture(zone.id, this.zoneOut);
+    return {
+      start: (points, mods) => {
+        // A zone that no longer asks has nothing to start.
+        if (!this.zonesLive() || !stillAsks(this.activeZones(), g.id, "gesture")) return g.discard();
+        this.zoneGest?.end(true);
+        this.zoneGest = g;
+        g.start(points, mods);
+      },
+      move: (points) => g.move(points),
+      end: (cut) => {
+        g.end(cut);
+        if (this.zoneGest === g) this.zoneGest = null;
+      },
+      joins: (x, y) => {
+        const [c, r] = this.screenCell(x, y, false);
+        return zoneAt(this.activeZones(), c, r, "gesture")?.id === g.id;
+      },
+    };
+  }
+
+  /**
+   * A wheel at a point of the page: whether a zone takes it (SPEC §9.13).
+   * Without phases, a burst is the wheels that keep coming within 150 ms
+   * with the same modifiers and precision: its first decides its owner, a
+   * zone or none, and the rest keep it, over a surface or a stage that
+   * opens beneath too. A zone that goes away drains the rest of its burst.
+   * A new burst is hit-tested: a stage (`onStage`) and a surface's element
+   * that asks for the wheel (`surfaceTakes`) keep theirs, and elsewhere a
+   * zone takes it where it asks for exactly the modifiers held. What a zone
+   * takes is summed and sent at most once a frame, never across zones,
+   * modifiers or kinds.
+   */
+  private zoneWheel(e: WheelEvent, x: number, y: number, surfaceTakes?: () => boolean, onStage = false): boolean {
+    const mods = modBits(e) ?? 0;
+    const kind = precise(e);
+    const now = performance.now();
+    const l = this.zoneLatch;
+    if (l && now - l.at < GESTURE_MS && l.mods === mods && l.precise === kind) {
+      l.at = now;
+      if (l.id === null) return false;
+      if (!l.drain && (!this.zonesLive() || !stillAsks(this.activeZones(), l.id, ["wheel", mods]))) {
+        this.sendZoneWheel();
+        l.drain = true;
+      }
+      if (l.drain) return true;
+      return this.takeWheel(l.id, e, x, y, mods, kind);
+    }
+    let id: string | null = null;
+    if (mods !== 0 && !onStage && this.zonesLive() && !surfaceTakes?.()) {
+      const [c, r] = this.screenCell(x, y, false);
+      const t = this.term;
+      if (c >= 0 && r >= 0 && c < t.cols && r < t.rows) id = zoneAt(this.activeZones(), c, r, ["wheel", mods])?.id ?? null;
+    }
+    this.zoneLatch = { id, mods, precise: kind, at: now, drain: false };
+    return id !== null && this.takeWheel(id, e, x, y, mods, kind);
+  }
+
+  private takeWheel(id: string, e: WheelEvent, x: number, y: number, mods: number, kind: boolean): boolean {
+    const zone = this.activeZones().find((z) => z.id === id)!;
+    const { cellW, cellH } = this.cell();
+    const [ux, uy] = e.deltaMode === WheelEvent.DOM_DELTA_LINE ? [cellW, cellH] : e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? [zone.w * cellW, zone.h * cellH] : [1, 1];
+    let w = this.zoneWheelIn;
+    if (w && (w.id !== id || w.mods !== mods || w.precise !== kind)) {
+      this.sendZoneWheel();
+      w = null;
+    }
+    if (!w) w = this.zoneWheelIn = { id, dx: 0, dy: 0, mods, precise: kind, c: 0, r: 0, raf: 0 };
+    w.dx += e.deltaX * ux;
+    w.dy += e.deltaY * uy;
+    [w.c, w.r] = this.screenCell(x, y, true);
+    this.pointerKind("mouse");
+    if (!w.raf) w.raf = requestAnimationFrame(() => this.sendZoneWheel());
+    return true;
+  }
+
+  private sendZoneWheel() {
+    const w = this.zoneWheelIn;
+    if (!w) return;
+    this.zoneWheelIn = null;
+    if (w.raf) cancelAnimationFrame(w.raf);
+    if (!w.dx && !w.dy) return;
+    const px = (n: number) => float(Math.round(n * 100) / 100);
+    this.zoneOut.emit("wheel", w.id, { c: w.c, r: w.r, pointer: "mouse", mods: w.mods, precise: w.precise, dx: px(w.dx), dy: px(w.dy) });
+  }
+
+  /** What a zone captured whose zone no longer asks for it is cut; one
+   * moved keeps it (SPEC §9.13). */
+  private checkZoneCaptures() {
+    const list = this.activeZones();
+    if (this.zoneSwipe && !stillAsks(list, this.zoneSwipe.id, "swipe")) {
+      this.zoneSwipe.cut();
+      this.zoneSwipe = null;
+    }
+    if (this.zoneGest && !stillAsks(list, this.zoneGest.id, "gesture")) {
+      this.zoneGest.end(true);
+      this.zoneGest = null;
+    }
+    const l = this.zoneLatch;
+    if (l?.id && !l.drain && !stillAsks(list, l.id, ["wheel", l.mods])) {
+      this.sendZoneWheel();
+      l.drain = true;
+    }
+  }
+
+  /** A screen change, losing mouse reporting or the focus, or the
+   * platform's cancel: each capture is cut once, and the rest of its input
+   * drained (SPEC §9.13). */
+  private cutZones() {
+    this.zoneSwipe?.cut();
+    this.zoneSwipe = null;
+    this.zoneGest?.end(true);
+    this.zoneGest = null;
+    this.sendZoneWheel();
+    if (this.zoneLatch?.id) this.zoneLatch.drain = true;
+  }
+
+  /** A terminal reset or the loss of negotiation: the lists go, and what
+   * was captured is dropped unsaid. */
+  private discardZones() {
+    this.zones.normal = [];
+    this.zones.alternate = [];
+    this.zoneSwipe?.discard();
+    this.zoneSwipe = null;
+    this.zoneGest?.discard();
+    this.zoneGest = null;
+    if (this.zoneWheelIn?.raf) cancelAnimationFrame(this.zoneWheelIn.raf);
+    this.zoneWheelIn = null;
+    // The rest of a burst a zone took is drained, not replayed.
+    if (this.zoneLatch?.id) this.zoneLatch.drain = true;
   }
 
   /** The kind of pointer the program last heard of (`pointer`, SPEC §9):
@@ -1802,10 +2046,15 @@ export class HottyAddon implements ITerminalAddon {
     if (el && this.pageScrolls) return this.bindPageScroll(el);
     if (el) this.bindCellWheel(el);
     if (this.cellTouch || !el || this.opts.touch === false) return;
-    if (this.opts.onCellSwipe) {
+    {
+      // Losing the focus cuts a swipe or a gesture, a zone's (SPEC §9.13)
+      // or the page's.
       const doc = el.ownerDocument;
       const win = doc.defaultView!;
-      const cancel = () => this.cellTouch?.cancelSwipe();
+      const cancel = () => {
+        this.cellTouch?.cancelSwipe();
+        this.cutZones();
+      };
       const visibility = () => { if (doc.hidden) cancel(); };
       win.addEventListener("blur", cancel);
       win.addEventListener("pagehide", cancel);
@@ -1837,6 +2086,7 @@ export class HottyAddon implements ITerminalAddon {
           const f = this.finger;
           if (f) this.fingerMouse("up", f.x, f.y, f.keys);
         },
+        gestureFor: (a, b, e) => (e.altKey ? null : this.cellGesture(a, b)),
       },
       true,
       // The motion stage has its own.
@@ -1865,6 +2115,13 @@ export class HottyAddon implements ITerminalAddon {
     if (col < 0 || row < 0 || col >= t.cols || row >= t.rows) return true;
     const area = t.modes.mouseTrackingMode !== "none" && !t.options.mouseEventsRequireAlt
       ? areaAt(this.touchAreas[buf.type], col, row) : null;
+    const drags = !!area && e.timeStamp - begin.time < LONG_PRESS_MS && areaDrags(area, dx, dy);
+    if (!drags) {
+      // An unmodified finger in a swipe zone is the zone's (SPEC §9.13),
+      // a slow start too; the page has what no zone takes.
+      const zone = this.zonesLive() && !modBits(begin) && !modBits(e) ? zoneAt(this.activeZones(), col, row, "swipe") : null;
+      if (zone) return this.zoneSwipeOf(zone, col, row);
+    }
     if (!area) {
       // A slow start can still be a page swipe. Only the program's mouse
       // drag has the long press cutoff (§9.6).
@@ -1872,7 +2129,7 @@ export class HottyAddon implements ITerminalAddon {
       if (offer?.({ phase: "start", col, row, dx: 0, dy: 0 }) !== true) return true;
       return (phase, dx, dy) => offer({ phase, col, row, dx, dy });
     }
-    if (e.timeStamp - begin.time >= LONG_PRESS_MS || !areaDrags(area, dx, dy)) return true;
+    if (!drags) return true;
     // The cells' Touch measures in the page: the finger is dx, dy back
     // from where it began.
     const [x, y] = [begin.x - dx, begin.y - dy];
@@ -1925,6 +2182,7 @@ export class HottyAddon implements ITerminalAddon {
       cancelable: true,
     });
     legacyWheelDelta(ev, e);
+    this.forwarded.add(ev);
     this.term.element?.querySelector(".xterm-screen")?.dispatchEvent(ev);
   }
 
@@ -2684,6 +2942,11 @@ export class HottyAddon implements ITerminalAddon {
     this.version = String(caps.v);
     this.motions = this.version === "0.13";
     if (!this.motions) this.dropMotion();
+    // Zones need a session that has them (SPEC §9.13): a query answered
+    // without them drops what the program had.
+    const zones = Array.isArray(caps.features) && caps.features.includes("zones");
+    if (!zones && this.zonesOn) this.discardZones();
+    this.zonesOn = zones;
     // An 0.11 session shows none of §9.11.
     if (this.version === "0.11") for (const surface of this.surfaces.values()) surface.dropFeedback();
     this.told = { cellW, cellH, font: this.font() };

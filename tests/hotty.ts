@@ -18,6 +18,10 @@ export const HOTTY_DIR = ((): string => {
   throw new Error("no hotty checkout: set HOTTY_DIR, or clone neuroplastio/hotty next to this repository");
 })();
 
+/** The hotty commit whose vectors the addon passes: 0.13 with input zones
+ * (SPEC §9.13). publish.yml checks out the same. */
+export const HOTTY_REF = "332ed55942efed759dc56f47a1af4e865943bc6d";
+
 /**
  * conformance/vectors.json, each number of the type its README gives it: a
  * float, written with a fraction or an exponent (`720.0`), comes back a
@@ -26,10 +30,11 @@ export const HOTTY_DIR = ((): string => {
  */
 export function readVectors() {
   // An explicit checkout supports untagged development. Otherwise use the
-  // released contract, independent of later work in the checkout.
+  // contract the addon is built to, independent of later work in the
+  // checkout.
   const src = process.env.HOTTY_DIR
     ? readFileSync(join(HOTTY_DIR, "conformance/vectors.json"), "utf8")
-    : execFileSync("git", ["-C", HOTTY_DIR, "show", "v0.13.0:conformance/vectors.json"], { encoding: "utf8", maxBuffer: 8 << 20 });
+    : execFileSync("git", ["-C", HOTTY_DIR, "show", `${HOTTY_REF}:conformance/vectors.json`], { encoding: "utf8", maxBuffer: 8 << 20 });
   return JSON.parse(src, (_key: string, v: unknown, context?: { source?: string }) => {
     if (typeof v !== "number") return v;
     if (context?.source === undefined) throw new Error("JSON.parse gives the reviver no source text: run the Node mise.toml pins");

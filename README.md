@@ -29,8 +29,8 @@ gets the highest shared version's capabilities (`v`, `cellcss`, `scale`,
 `scheme`, `mod`, `features`, `limits`, `net`, `edit`, `host`, `version`).
 A query sharing none gets `EVERSION`, with detail `0.11,0.12,0.13`, so the
 program falls back to text. The session speaks the version last answered
-until RIS ends it. Motion stages, cells surfaces, variable ink and a pan's
-gain (below) need a query answered in 0.13. A 0.11 session has no local feedback (below): no
+until RIS ends it. Motion stages, cells surfaces, variable ink, a pan's
+gain and input zones (below) need a query answered in 0.13. A 0.11 session has no local feedback (below): no
 `translation`, `velocity` or `origin`, no view margin, and a gesture's turn
 is `angle` rather than `rotation` (HOST.md §5).
 A query (`a=q` or `a=hit`) is always answered unless `q` says otherwise;
@@ -197,6 +197,7 @@ runs programs for whoever connects.
 | fields | `src/field.ts` | SPEC §6.4: an `a=field` body checked as far as it can be without the control, and positions between bytes of UTF-8 and the DOM's code units, an end inside a grapheme cluster moved to its start (`Intl.Segmenter`) |
 | menus | `src/menu.ts` | SPEC §10.7: reading a program's `a=menu` body, the level a sequence reaches, and the entries a page's own palette lists |
 | touch | `src/touch.ts` | SPEC §9, §9.1, §9.6: a finger's drag as wheel events and its fling, a tap, a drag a surface claims, and reading the areas a program names in the cells |
+| zones | `src/zones.ts` | SPEC §9.13: reading `a=zones`, the zone that takes an input at a cell, and the swipe and gesture events a zone is sent |
 | reveal and view | `src/view.ts` | SPEC §6.1, §9.5: the boxes that hold an element, scrolling it into view in them, and whether some of it is shown |
 | resources | `src/resources.ts`, `src/resolver.ts` | `cid:` as `blob:` URLs; sanitizing everything before it reaches a live document |
 | motion | `src/plan.ts`, `src/stage.ts` | SPEC §5.6, §9.12: a plan checked whole, then its views drawn, moved and picked, the gestures that scrub them, and the cells frozen while they move |
@@ -613,7 +614,42 @@ runs programs for whoever connects.
   browser's, or with xterm.js's `mouseEventsRequireAlt`. In Chromium, a
   touch that lands within about 10 px of a surface is the surface's: the
   browser's touch adjustment gives it to the frame.
-- **Page swipes** are optional. Set `onCellSwipe` on the addon to claim
+- **Input over cells** (SPEC §9.13): in a 0.13 session the answer's
+  `features` names `zones` (not with `scroll: "page"`), and `a=zones` then
+  names rectangles of cells, `{"areas": [{"id", "c", "r", "w", "h",
+  "swipe", "gesture", "wheel"}]}`, kept per screen. A list replaces the
+  last whole; a bad one (an id twice or not `[A-Za-z0-9_-]{1,64}`, more
+  than 256 zones, a zone that asks for nothing, a wheel mask outside
+  1..15) is `EINVAL` and changes nothing. Zones work while the program
+  reads the mouse, without `mouseEventsRequireAlt`, and the terminal shows
+  the screen; their events go on the terminal's stream, unpaced, as
+  `a=ev:e=<kind>:t=<id>`.
+  - **swipe**: an unmodified finger that begins in the zone sends
+    `swipestart` at zero, a `swipe` each frame it moves (CSS pixels from
+    the press, signed, a return to zero included) and one `swipeend` at
+    the lift, all with the cell it began in. It sends no mouse, scrolls
+    nothing and is offered to no `onCellSwipe`. A modified finger, one
+    outside every zone, and a touch area's drag keep their old paths.
+  - **gesture**: two fingers that both land in the zone and move before
+    either lifts send `gesturestart`, `gesture` and `gestureend` as SPEC
+    §9.8, with the current centre's cell; a swipe the second finger grows
+    from ends with `cut`. A surface element with `data-on` gesture keeps
+    its own; elsewhere over a surface the zone beneath takes them.
+  - **wheel**: a wheel or touchpad with exactly a listed mask of held
+    modifiers (1 Shift, 2 Alt, 4 Ctrl, 8 Super) sends `wheel` as SPEC
+    §9.9 instead of the terminal's report. A burst (each event within
+    150 ms, the same modifiers and precision) stays with the zone it
+    began in, even off it or over a stage opened under it. A zone that
+    goes, or a cut, drains the rest of the burst to nowhere.
+  
+  A zone no longer asking, a screen change, losing mouse reporting or the
+  page's focus, or a cancelled touch ends a swipe or gesture with `cut`;
+  RIS ends it unsaid. A touchpad's swipe is not offered (`padswipe` is not
+  in `features`).
+- **Page swipes** (`onCellSwipe`) are deprecated: a program's swipe zone
+  (above) is the protocol's way. They keep working through 0.13 for pages
+  that have not moved, and a zone that takes a finger comes first.
+  Set `onCellSwipe` on the addon to claim
   a finger drag in the cells outside the program's touch areas. After 8 CSS
   pixels of travel the callback gets a `CellSwipe` with `phase: "start"`,
   the starting screen cell (`col`, `row`, from zero) and zero `dx`, `dy`.
@@ -895,7 +931,9 @@ Measured 2026-09-29 in headless Chromium 153 (`bench/`):
 
 ## Tests
 
-By default, the vectors come from the hotty checkout at tag `v0.13.0`.
+By default, the vectors come from the hotty checkout at the commit
+`tests/hotty.ts` pins (`HOTTY_REF`, as CI does), whose input-zone vectors
+are not yet in a tag.
 Set `HOTTY_DIR` explicitly to test the vectors, examples and reference
 client from a specific checkout, including an untagged development
 checkout. `npm run check` runs:
@@ -916,6 +954,10 @@ checkout. `npm run check` runs:
     vectors' numbers keep theirs: `720.0` is a float, `720` an int;
   - interaction, with `form.py` through the bridge;
   - text fields' keymaps beyond the vectors (`fields.spec.ts`);
+  - input zones beyond the vectors (`zones.spec.ts`): the upgrade and RIS,
+    the modifier filters, a burst's owner, drain and its expiry, a stage
+    and a surface under a burst, the fallbacks, and a native Chromium
+    touch screen (WebKit with `HOTTY_BROWSERS=webkit`);
   - the hostile page and the embedder's CSP;
   - Bub-n-Bros with kitty keys (skipped unless the game is fetched).
 

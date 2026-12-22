@@ -183,6 +183,9 @@ export const CAPS: Type = {
   version: "str",
 };
 
+/** A zone's swipe (SPEC §9.13): its start cell, pointer and translation. */
+const SWIPE: Type = { c: "int", r: "int", pointer: "str", translation: "vec2" };
+
 /** SPEC §9: each event kind's detail; the kinds not here carry none. */
 export const DETAIL: Record<string, Type> = {
   click: { href: "str", url: "str", value: "str", area: AREA, mods: "int", count: "int", pointer: "str", x: "int", y: "int" },
@@ -196,7 +199,10 @@ export const DETAIL: Record<string, Type> = {
   dragstart: { ...DRAG, button: "int", pointer: "str" },
   gesturestart: { ...GESTURE, pointer: "str" },
   gesture: GESTURE,
-  gestureend: { ...GESTURE, to: "str", translation: "vec2", origin: "vec2" },
+  gestureend: { ...GESTURE, to: "str", translation: "vec2", origin: "vec2", cut: "bool" },
+  swipestart: SWIPE,
+  swipe: SWIPE,
+  swipeend: { ...SWIPE, cut: "bool" },
   pointer: { pointer: "str" },
   drag: { ...DRAG, ...PATH },
   coastcancel: { translation: "vec2" },

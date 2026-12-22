@@ -139,6 +139,15 @@ export async function screenPoint(page: Page, at: [number, number]): Promise<[nu
   }, at);
 }
 
+/** The screen's cell in CSS pixels, as the addon measures it. */
+export async function screenCell(page: Page): Promise<[number, number]> {
+  return page.evaluate(() => {
+    const r = document.querySelector(".xterm-screen")!.getBoundingClientRect();
+    const t = window.hotty.term;
+    return [r.width / t.cols, r.height / t.rows] as [number, number];
+  });
+}
+
 /** A report of the mouse's primary button, on a cell of the screen from 0
  * (SPEC §9.6, conformance/README.md). */
 export type Report = [kind: "down" | "move" | "up", c: number, r: number];

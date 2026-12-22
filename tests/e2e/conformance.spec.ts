@@ -6,7 +6,7 @@ import { expect, test, type CDPSession, type Page } from "@playwright/test";
 import { readVectors } from "../hotty.ts";
 import { Float, Writer, type Body } from "../../src/msgpack.ts";
 import { mistyped, show, type Type } from "../msgpack.ts";
-import { cmd, collapseMoves, holdRests, letRest, mouseReports, open, screenPoint, take, write, type Msg, type Report } from "./helpers.ts";
+import { cmd, collapseMoves, holdRests, letRest, mouseReports, open, screenCell, screenPoint, take, write, type Msg, type Report } from "./helpers.ts";
 
 type Expected = Record<string, unknown>;
 type Step = {
@@ -192,7 +192,7 @@ function checkEvents(where: string, msgs: Msg[], want: Expected[] | undefined, c
           }
         }
         // Points in the element's box are written in cells too.
-        for (const [e, key] of [["gestureend", "translation"], ["gestureend", "origin"], ["coastcancel", "translation"], ["wheelend", "translation"], ["wheel", "offset"]] as const) {
+        for (const [e, key] of [["gestureend", "translation"], ["gestureend", "origin"], ["coastcancel", "translation"], ["wheelend", "translation"], ["wheel", "offset"], ["swipestart", "translation"], ["swipe", "translation"], ["swipeend", "translation"]] as const) {
           const want = (w.e === e ? d?.[key] : undefined) as Float[] | undefined;
           if (!want) continue;
           const at = (body as Record<string, Float[]> | null)?.[key];
@@ -292,13 +292,14 @@ class Mouse {
   async step(step: Step) {
     // A surface that is hidden has no point: the pointer stays where it was,
     // over what lies there now.
-    const to = async (s: string, at: string | [number, number]) => {
-      const [x, y] = await point(this.page, s, at);
+    const to = async (s: string | undefined, at: string | [number, number]) => {
+      // Without a surface, `at` is a cell of the screen (zones, SPEC §9.13).
+      const [x, y] = s === undefined || s === "" ? await screenPoint(this.page, at as [number, number]) : await point(this.page, s, at);
       if (Number.isFinite(x) && Number.isFinite(y)) [this.x, this.y] = [x, y];
     };
     if (step.pointer === "move") {
-      await to(step.s!, step.at!);
-      this.s = step.s!;
+      await to(step.s, step.at!);
+      this.s = step.s ?? "";
       this.at = step.at!;
     }
     if (step.pointer === "down" && this.buttons === 0 && this.s && this.at !== null) {
@@ -390,11 +391,13 @@ class Mouse {
   private async synthetic(moves: [number, number][], keys: string[], precise: boolean) {
     const [w, h] = precise ? await cellOf(this.page, this.s) : [1, 1];
     await this.page.evaluate(([s, x, y, moves, keys, w, h, precise]) => {
-      const frame = document.querySelector(`.hotty-surface[data-surface="${s}"] iframe`) as HTMLIFrameElement;
-      const f = frame.getBoundingClientRect();
-      const win = frame.contentWindow as Window & typeof globalThis;
+      // Without a surface, over the cells, in the page itself.
+      const frame = s ? document.querySelector(`.hotty-surface[data-surface="${s}"] iframe`) as HTMLIFrameElement : null;
+      const f = frame?.getBoundingClientRect() ?? { left: 0, top: 0 };
+      const win = (frame?.contentWindow ?? window) as Window & typeof globalThis;
+      const doc = frame?.contentDocument ?? document;
       const [cx, cy] = [x - f.left, y - f.top];
-      const at = frame.contentDocument!.elementFromPoint(cx, cy) ?? frame.contentDocument!.documentElement;
+      const at = doc.elementFromPoint(cx, cy) ?? doc.documentElement;
       for (const [dx, dy] of moves) {
         const n = precise ? 1 : Math.max(Math.abs(dx), Math.abs(dy));
         for (let i = 0; i < n; i++) {
@@ -520,6 +523,7 @@ async function comeToRest(page: Page, s: string, id: string) {
 
 /** A surface's cell, in CSS pixels, from its host stylesheet. */
 async function cellOf(page: Page, s: string): Promise<[number, number]> {
+  if (!s) return screenCell(page);
   return page.evaluate((s) => {
     const doc = (document.querySelector(`.hotty-surface[data-surface="${s}"] iframe`) as HTMLIFrameElement).contentDocument!;
     const css = getComputedStyle(doc.documentElement);
@@ -631,14 +635,15 @@ async function point(page: Page, s: string, at: string | [number, number]): Prom
 // (`commands`, §10.6), a terminal that reports the mouse (`mouse`, §9.6),
 // `speaks-0.11` (HOST.md §5), and `touch` (§9.1, §16) where this runner can touch it, in Chromium,
 // through CDP: Playwright gives Firefox no touch moves. `motion` and `cells`
-// (§5.6) are its DOM renderer's. It draws no
+// (§5.6) are its DOM renderer's, and `zones` (§9.13) its terminal's. It draws no
 // backdrop (§5.2, `backdrop`). A browser reports no
 // touchpad pinch but as Ctrl and the wheel, so `pinch` and `pinch-pan`
-// (§9.8) are not its.
+// (§9.8) are not its, nor where a touchpad scroll starts and stops, so
+// `padswipe` (§9.13) is not either.
 const primaryDisplay = process.platform === "linux" ? process.env.HOTTY_PRIMARY_DISPLAY : undefined;
 const reported = (browser: string) => new Set([
   "passthrough", "scroll", "steps", "drop", "view", "count", "menu", "hover", "undo", "commands",
-  "pressed", "mouse", "layout", "menu-key", "speaks-0.11", "feedback", "motion", "cells",
+  "pressed", "mouse", "layout", "menu-key", "speaks-0.11", "feedback", "motion", "cells", "zones",
   ...(browser === "chromium" ? ["touch"] : []),
   ...(primaryDisplay ? ["middle-paste"] : []),
 ]);
@@ -700,7 +705,7 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
         await finger.step(step);
         await frames(page, 2);
         const { msgs, raw } = await take(page);
-        if (typeof step.s === "string") cell = await cellOf(page, step.s);
+        cell = await cellOf(page, step.s ?? "");
         checkEvents(where, msgs, step.events, cell, ms);
         if (step.terminal !== undefined) expect((await terminalWheels(page)) > 0, `${where}: the terminal got the touch`).toBe(step.terminal);
         if (step.mouse !== undefined) expect(collapseMoves(mouseReports(raw)), `${where}: the mouse reported (${JSON.stringify(raw)})`).toEqual(collapseMoves(step.mouse as Report[]));
@@ -714,8 +719,8 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
         if (step.pointer === "wheel" && step.rest !== false) await settle(page);
         await frames(page, 2);
         const { msgs, raw } = await take(page);
-        if (mouse.s) cell = await cellOf(page, mouse.s);
-        checkEvents(where, msgs, step.events, mouse.s ? cell : [1, 1], ms);
+        cell = await cellOf(page, mouse.s);
+        checkEvents(where, msgs, step.events, cell, ms);
         if (step.mouse !== undefined) expect(buttonReports(raw), `${where}: mouse reports (${JSON.stringify(raw)})`).toEqual(step.mouse);
         if (step.terminal !== undefined) expect((await terminalWheels(page)) > 0, `${where}: the terminal got the wheel`).toBe(step.terminal);
         if (step.through !== undefined) expect(await passedThrough(page, step, mouse.s, mouse.x, mouse.y), `${where}: passed through`).toBe(step.through);
