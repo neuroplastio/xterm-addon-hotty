@@ -20,7 +20,7 @@ export const HOTTY_DIR = ((): string => {
 
 /** The hotty commit whose vectors the addon passes: 0.13 with input zones
  * (SPEC §9.13). publish.yml checks out the same. */
-export const HOTTY_REF = "dfc7dc9ca84aebe337d97d4d9a21e52e60e26038";
+export const HOTTY_REF = "aaa44b39d234262d36cec94cf05da2cc5e772cbc";
 
 /**
  * conformance/vectors.json, each number of the type its README gives it: a
