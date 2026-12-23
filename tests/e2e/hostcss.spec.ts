@@ -80,6 +80,8 @@ async function setup(page: Page, html = CONTROLS, shown = "#t") {
   await send(page, { a: "doc", s: "x", q: "2" }, html);
   await send(page, { a: "place", s: "x", c: "60", r: "4", q: "2" });
   await expect(surface(page, "x").locator(shown)).toBeVisible();
+  // WebKit gives a select's style wrong until it has first painted.
+  await page.screenshot();
 }
 
 test("controls, focus, links and selected text take the terminal's palette: dark", async ({ page }) => {

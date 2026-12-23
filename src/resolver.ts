@@ -146,6 +146,8 @@ export class Resolver {
     // bug 218086); `remember` keeps the program's value for `click` events.
     if ((el.localName === "a" || el.localName === "area") && n === "href") live = isScriptUrl(value) ? INVALID : value;
     try {
+      // WebKit keeps a stylesheet whose link goes on to a URL that fails.
+      if (live === INVALID && el.localName === "link" && n === "href") el.removeAttribute(name);
       if (n === "xlink:href" && el.namespaceURI !== HTML_NS) el.setAttributeNS(XLINK_NS, name, live);
       else el.setAttribute(name, live);
     } catch {

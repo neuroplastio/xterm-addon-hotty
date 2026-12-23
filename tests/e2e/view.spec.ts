@@ -75,7 +75,7 @@ test("a program's focus scrolls only the document (SPEC §5.3), as reveal does",
   await write(page, Array.from({ length: 10 }, (_, i) => `line ${i}`).join("\r\n") + "\r\n");
   await page.evaluate(() => window.scrollTo(0, 40));
   const buttons =
-    `<style>body{margin:0}button{display:block;height:var(--hotty-cell-h);width:calc(4*var(--hotty-cell-w));padding:0;border:0}</style>` +
+    `<style>body{margin:0}button{display:block;margin:0;line-height:1;height:var(--hotty-cell-h);width:calc(4*var(--hotty-cell-w));padding:0;border:0}</style>` +
     "abcdefghijkl".split("").map((c) => `<button id=${c}>${c}</button>`).join("");
   await send(page, { a: "doc", s: "s", scroll: "1", q: "2" }, buttons);
   await send(page, { a: "place", s: "s", c: "10", r: "6", h: "3", q: "2" });

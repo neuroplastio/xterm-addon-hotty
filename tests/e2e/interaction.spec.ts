@@ -211,7 +211,7 @@ test("p=1: every press in the window is reported, first; it belongs to the surfa
     `<style>body{margin:0}</style><div id=card><p>plain <b>text</b></p><input id=t></div>` +
       `<a id=h href="https://example.com/" target=_blank>hyper</a><div style="height:40px">nothing with an id</div>`,
   );
-  await send(page, { a: "place", s: "pp", c: "60", r: "6", p: "1", q: "2" });
+  await send(page, { a: "place", s: "pp", c: "60", r: "8", p: "1", q: "2" });
   await take(page);
   const d = surface(page, "pp");
   await d.locator("b").click();
@@ -230,17 +230,17 @@ test("p=1: every press in the window is reported, first; it belongs to the surfa
   ]);
   expect(await page.evaluate(() => [...(window.hotty as unknown as { opened: string[] }).opened])).toEqual(["https://example.com/"]);
   // Placed again without p, or hidden and placed again: presses go on (SPEC §5.2).
-  await send(page, { a: "place", s: "pp", c: "60", r: "6", q: "2" });
+  await send(page, { a: "place", s: "pp", c: "60", r: "8", q: "2" });
   await send(page, { a: "hide", s: "pp", q: "2" });
-  await send(page, { a: "place", s: "pp", c: "60", r: "6", q: "2" });
+  await send(page, { a: "place", s: "pp", c: "60", r: "8", q: "2" });
   await take(page);
   await d.locator("b").click();
   expect(evs((await take(page)).msgs)).toEqual([["press", "card", { pointer: "mouse" }]]);
   // p=0 stops them, and a value that is neither is as if absent.
-  await send(page, { a: "place", s: "pp", c: "60", r: "6", p: "yes", q: "2" });
+  await send(page, { a: "place", s: "pp", c: "60", r: "8", p: "yes", q: "2" });
   await d.locator("b").click();
   expect(evs((await take(page)).msgs)).toEqual([["press", "card", { pointer: "mouse" }]]);
-  await send(page, { a: "place", s: "pp", c: "60", r: "6", p: "0", q: "2" });
+  await send(page, { a: "place", s: "pp", c: "60", r: "8", p: "0", q: "2" });
   await d.locator("b").click();
   expect(evs((await take(page)).msgs)).toEqual([]);
 });

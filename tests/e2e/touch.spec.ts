@@ -80,10 +80,24 @@ class Finger {
         const w = window as unknown as { fingerOn?: Element };
         if (type === "touchstart" && points.length === 1) w.fingerOn = document.elementFromPoint(points[0]!.x, points[0]!.y)!;
         const target = w.fingerOn!;
-        const touch = (p: { x: number; y: number }, id: number) => new Touch({ identifier: id, target, clientX: p.x, clientY: p.y });
+        // WebKit on Linux constructs neither a Touch nor a TouchEvent: a
+        // plain event with their properties does there.
+        const init1 = (p: { x: number; y: number }, id: number) => ({ identifier: id, target, clientX: p.x, clientY: p.y });
+        let own = true;
+        try {
+          new Touch(init1({ x: 0, y: 0 }, 0));
+        } catch {
+          own = false;
+        }
+        const touch = (p: { x: number; y: number }, id: number) => (own ? new Touch(init1(p, id)) : (init1(p, id) as unknown as Touch));
         const touches = points.map((p, i) => touch(p, i + 1));
         const init = { touches, targetTouches: touches, changedTouches: changed.map((p, i) => touch(p, ids[i]!)), bubbles: true, cancelable: true, composed: true };
-        target.dispatchEvent(new TouchEvent(type, { ...init, altKey: !!keys.alt, ctrlKey: !!keys.ctrl, shiftKey: !!keys.shift }));
+        const all = { ...init, altKey: !!keys.alt, ctrlKey: !!keys.ctrl, shiftKey: !!keys.shift };
+        if (own) return void target.dispatchEvent(new TouchEvent(type, all));
+        const { bubbles, cancelable, composed, ...rest } = { ...all, metaKey: false };
+        const e = new Event(type, { bubbles, cancelable, composed });
+        for (const [k, value] of Object.entries(rest)) Object.defineProperty(e, k, { value });
+        target.dispatchEvent(e);
       },
       { type, points, changed, ids, keys },
     );

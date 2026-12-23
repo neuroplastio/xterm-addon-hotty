@@ -680,6 +680,8 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
     test.skip(missing.length > 0, `needs ${missing.join(", ")}, which this runner can't give in ${browserName}`);
     test.skip(browserName !== "chromium" && vector.steps.some((s) => (s.button ?? 0) > 2),
       "Playwright can dispatch back and forward buttons through Chromium CDP");
+    test.skip(browserName === "webkit" && vector.name.startsWith("a gesture scrolls the innermost element"),
+      "Playwright's wheels in WebKit have no phases, so it holds a gesture to no box");
     // A paced surface keeps one round out (SPEC §16, conformance/README.md).
     await open(page, "?pty=0&pace-window=1");
     // A precise drag's times so far (checkPoints).

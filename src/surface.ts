@@ -4234,19 +4234,33 @@ export class Surface {
       return to === "terminal" && protectEdge ? "doc" : typeof to === "string" ? to : "doc";
     });
     const box = this.wheelBoxes[axis];
-    if (route === "doc" && box && this.canMove(box, axis, d)) return;
+    const scroll = (to: Element) => {
+      const px = e.deltaMode === 1 ? LINE_PX : e.deltaMode === 2 ? (axis === "y" ? to.clientHeight : to.clientWidth) : 1;
+      to.scrollBy(e.deltaX * px, e.deltaY * px);
+    };
+    if (route === "doc" && box && this.canMove(box, axis, d)) {
+      if (this.wheelsRoot(box, axis)) return;
+      e.preventDefault();
+      scroll(box);
+      return;
+    }
     e.preventDefault();
     if (protectEdge && (route === "terminal" || route === "doc")) {
       const to = this.scroller(target, axis, d);
-      if (typeof to !== "string") {
-        const px = e.deltaMode === 1 ? LINE_PX : e.deltaMode === 2 ? (axis === "y" ? to.clientHeight : to.clientWidth) : 1;
-        to.scrollBy(e.deltaX * px, e.deltaY * px);
-      }
+      if (typeof to !== "string") scroll(to);
       return;
     }
     if (route !== "terminal") return;
     const r = this.frame.getBoundingClientRect();
     this.host.wheel(e, r.left + e.clientX, r.top + e.clientY);
+  }
+
+  /** Whether the browser scrolls `box` by the wheel: WebKit scrolls no
+   * frame whose root stops overscroll. */
+  private wheelsRoot(box: Element, axis: Axis): boolean {
+    if (box !== this.doc.documentElement || !this.frame.sandbox.contains("allow-scripts")) return true;
+    const s = this.frame.contentWindow!.getComputedStyle(box);
+    return (axis === "y" ? s.overscrollBehaviorY : s.overscrollBehaviorX) === "auto";
   }
 
   private panTouch(dx: number, dy: number, x: number, y: number) {

@@ -967,7 +967,9 @@ checkout. `npm run check` runs:
   against the SDKs' decode vectors, and the conformance vectors' wire,
   keys, keymap and edit sections);
 - the Playwright tests, against Chromium (and Firefox once installed:
-  `npx playwright install firefox`):
+  `npx playwright install firefox`; WebKit with `HOTTY_BROWSERS=webkit`,
+  where a distribution it isn't built for can run it in Playwright's
+  container):
   - the protocol and the conformance vectors, with a paced surface's
     window kept at one round (`?pace-window=1`, SPEC §16). Every body the addon sends
     is read as an SDK reads it, so a nil, a key that is not a string or is
