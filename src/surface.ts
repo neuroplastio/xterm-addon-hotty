@@ -707,6 +707,7 @@ export class Surface {
   /** The frame a check waits for. */
   private fitFrame = 0;
   private fitObserver: ResizeObserver | null = null;
+  private fontsAwaited = false;
   /** The axes the document asked to scroll along (`scroll`, SPEC §5.1): 1
    * vertically, 2 horizontally, 3 both; 0, nothing scrolls. */
   private axes = 0;
@@ -1068,6 +1069,7 @@ export class Surface {
     this.fitDirty = false;
     if (this.detachedState) return; // it sends no events (§5.5)
     const rows = this.neededRows(this.cols, this.cellW, this.cellH);
+    this.awaitFonts();
     if (rows === this.fitRows) return;
     this.fitRows = rows;
     this.emit("fit", "", { r: rows });
@@ -1095,6 +1097,18 @@ export class Surface {
     this.fixFocus();
     this.refit();
     this.requestView();
+  }
+
+  /** After a measure: a font that still loads may change it. WebKit sends
+   * no `loadingdone`, and what moves need not change its size. */
+  private awaitFonts() {
+    const { fonts } = this.doc;
+    if (this.fontsAwaited || fonts.status !== "loading") return;
+    this.fontsAwaited = true;
+    void fonts.ready.then(() => {
+      this.fontsAwaited = false;
+      this.relayout();
+    });
   }
 
   // --- Reveal and view (SPEC §6.1, §9.5) -----------------------------------
@@ -1234,6 +1248,7 @@ export class Surface {
       inView[el.id] = this.areaOf(el);
     }
     const end = atEnd(this.doc, this.axes);
+    this.awaitFonts();
     const key = JSON.stringify([end, Object.keys(inView).sort().map((id) => [id, inView[id]])]);
     const ids = JSON.stringify(Object.keys(inView).sort());
     if (key === this.viewSent || (moving && ids === this.viewIds)) return;

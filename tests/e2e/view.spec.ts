@@ -219,3 +219,21 @@ test("a 0.3 host does reveal and view: the capabilities list neither ops nor eve
   expect(caps).not.toHaveProperty("ops");
   expect(caps).not.toHaveProperty("events");
 });
+
+test("a font that loads late moves an element whose size stays, and a view says where it is then", async ({ page }) => {
+  let arrive = () => {};
+  const held = new Promise<void>((f) => (arrive = f));
+  await page.route("**/fonts/*.woff2", async (route) => {
+    await held;
+    await route.continue();
+  });
+  await open(page);
+  await send(page, { a: "doc", s: "s", q: "2" },
+    `<style>body{margin:0;height:20px;overflow:hidden;white-space:nowrap;line-height:20px;font:600 15px/20px 'IBM Plex Sans',monospace}</style>` +
+    `<span>Workspace ownership dashboard</span><span id=m data-on=view style="display:inline-block;width:40px;height:10px"></span>`);
+  await send(page, { a: "place", s: "s", c: "60", r: "2", q: "2" });
+  const [first] = await heard(page, 1);
+  arrive();
+  const [then] = await heard(page, 1);
+  expect(then!.in.m!.c).toBeLessThan(first!.in.m!.c);
+});
