@@ -92,6 +92,17 @@ test("a page that is not seen lets them go, and has them again once it is", asyn
   await ready(page, 3, 0);
 });
 
+test("one taken from as many as wanted is made again, though nothing else comes", async ({ page }) => {
+  await start(page);
+  await write(page, many(["a", "b", "c"]));
+  await ready(page, 3, 0);
+  await page.waitForTimeout(600);
+  await write(page, many(["d"]));
+  await expect(surface(page, "d").locator("p")).toHaveText("d");
+  await rest(page);
+  await ready(page, 3, 0);
+});
+
 test("surfaces at one z stack in the order they were made, past the spares and after new ones", async ({ page }) => {
   await start(page);
   const names = Array.from({ length: 7 }, (_, i) => `s${i}`);

@@ -191,10 +191,11 @@ export class Frames {
     pool.run = now - pool.last < GO_MS ? pool.run + 1 : 1;
     pool.last = now;
     pool.burst = Math.max(pool.burst, pool.run);
-    this.later();
     let got: Spare | undefined;
     // The CSP was another when it was made: it can't change.
     while ((got = pool.spares.shift()) && (got.csp !== spec.csp || !got.box.isConnected)) got.box.remove();
+    // Only now is the one just taken missing.
+    this.later();
     if (!got) return build(spec, false);
     got.box.style.display = "";
     if (got.frame.style.colorScheme !== spec.scheme) got.frame.style.colorScheme = spec.scheme;
