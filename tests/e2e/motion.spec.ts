@@ -102,25 +102,25 @@ test("a drag scrubs its route and comes back with the pointer; it is told past t
   const { r } = await start(page);
   await plan(page, 1, {
     views: [{ id: "a", src: "one", r, hit: { left: "go" } }],
-    routes: { go: { distance: 100, threshold: 40, views: [{ id: "a", src: "two", r: [-100, 0, 150, 100] }] } },
+    routes: { go: { distance: 100, threshold: 40, views: [{ id: "a", src: "two", r: [-100, 0, 100, 100] }] } },
   });
   const [x0, , w0] = await at(page, box("one"));
-  await grab(page, 150, 60, -50, 4);
+  await grab(page, 120, 60, -50, 4);
   const half = await at(page, box("one"));
   expect(half[0]).toBeLessThan(x0! - 40);
   expect(half[2]).toBeLessThan(w0!);
   // Past 65% it is the source it goes to.
   const o = (await stage(page).boundingBox())!;
-  await page.mouse.move(o.x + 80, o.y + 64);
+  await page.mouse.move(o.x + 50, o.y + 64);
   await expect(page.locator(box("two"))).toBeVisible();
   await expect(page.locator(box("one"))).toBeHidden();
-  await page.mouse.move(o.x + 130, o.y + 62, { steps: 4 });
+  await page.mouse.move(o.x + 100, o.y + 62, { steps: 4 });
   await page.mouse.up();
   await still(page);
   expect(await at(page, box("one"))).toEqual([x0, 0, w0, Math.round((r[3] as Float).value)]);
   expect(await moves(page)).toEqual([]);
 
-  await grab(page, 150, 60, -45, 0);
+  await grab(page, 120, 60, -45, 0);
   await page.mouse.up();
   const [told] = await moves(page);
   expect([told!.t, values(told!.travel)]).toEqual(["go", [-45, 0]]);

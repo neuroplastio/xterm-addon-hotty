@@ -129,15 +129,34 @@ const ROOM_MS = 6;
  * browser has none to give (WebKit): then a spare is made this long after
  * the last, */
 const STEP_MS = 100;
-/** and only this long after the program last sent anything. */
+/** and only this long after the program last sent anything, */
 const QUIET_MS = 500;
+/** or, with one that never stops, after the last spare. */
+const BUSY_MS = 1000;
+/** Surfaces made less far apart than this come at one go. */
+const GO_MS = 500;
+
+/** A layer's spares, and how many it should have: as many as a program made
+ * surfaces at one go here, once that was more than one, or as it has sent
+ * documents that are yet to be shown. */
+interface Pool {
+  most: number;
+  spec: () => FrameSpec;
+  spares: Spare[];
+  /** The most surfaces made at one go, and those of the last go. */
+  burst: number;
+  run: number;
+  last: number;
+  expected: number;
+}
+
+const wanted = (p: Pool) => Math.min(p.most, Math.max(p.burst > 1 ? p.burst : 0, p.expected));
 
 export class Frames {
-  /** What is wanted per layer: how many, and made with what. */
-  private readonly wanted = new Map<HTMLElement, { count: number; spec: () => FrameSpec }>();
-  private readonly spares = new Map<HTMLElement, Spare[]>();
+  private readonly pools = new Map<HTMLElement, Pool>();
   private cancel: (() => void) | null = null;
   private used = 0;
+  private made = 0;
   private readonly moving: () => boolean;
 
   /** `moving`: whether something on the screen moves, or is held. */
@@ -150,40 +169,65 @@ export class Frames {
     this.used = performance.now();
   }
 
-  /** Keeps `count` spares in `layer`. */
-  keep(layer: HTMLElement, count: number, spec: () => FrameSpec) {
-    this.wanted.set(layer, { count, spec });
+  /** Lets `layer` have spares, at most `most`. */
+  allow(layer: HTMLElement, most: number, spec: () => FrameSpec) {
+    if (most <= 0 || this.pools.has(layer)) return;
+    this.pools.set(layer, { most, spec, spares: [], burst: 0, run: 0, last: -Infinity, expected: 0 });
+  }
+
+  /** `count` surfaces may come in `layer`. */
+  expect(layer: HTMLElement, count: number) {
+    const pool = this.pools.get(layer);
+    if (!pool || pool.expected === count) return;
+    pool.expected = count;
     this.later();
   }
 
   /** A frame for a surface: a spare where there is one. */
   take(spec: FrameSpec): SurfaceFrame {
-    const spares = this.spares.get(spec.layer) ?? [];
+    const pool = this.pools.get(spec.layer);
+    if (!pool) return build(spec, false);
+    const now = performance.now();
+    pool.run = now - pool.last < GO_MS ? pool.run + 1 : 1;
+    pool.last = now;
+    pool.burst = Math.max(pool.burst, pool.run);
+    this.later();
     let got: Spare | undefined;
     // The CSP was another when it was made: it can't change.
-    while ((got = spares.shift()) && (got.csp !== spec.csp || !got.box.isConnected)) got.box.remove();
-    if (this.wanted.has(spec.layer)) this.later();
+    while ((got = pool.spares.shift()) && (got.csp !== spec.csp || !got.box.isConnected)) got.box.remove();
     if (!got) return build(spec, false);
     got.box.style.display = "";
     if (got.frame.style.colorScheme !== spec.scheme) got.frame.style.colorScheme = spec.scheme;
     return got;
   }
 
-  /** Lets go of every spare, or of a layer's. */
+  /** Lets go of every spare, or of a layer's, for good. */
   drop(layer?: HTMLElement) {
-    for (const l of layer ? [layer] : [...this.wanted.keys()]) {
-      for (const s of this.spares.get(l) ?? []) s.box.remove();
-      this.spares.delete(l);
-      this.wanted.delete(l);
+    for (const l of layer ? [layer] : [...this.pools.keys()]) {
+      this.empty(l);
+      this.pools.delete(l);
     }
-    if (!this.wanted.size) this.cancel?.();
+    this.later();
+  }
+
+  /** The page is not seen: the spares go until it is. */
+  seen(visible: boolean) {
+    if (visible) this.later();
+    else for (const l of this.pools.keys()) this.empty(l);
+  }
+
+  private empty(layer: HTMLElement) {
+    for (const s of this.pools.get(layer)?.spares.splice(0) ?? []) s.box.remove();
   }
 
   private later() {
     this.cancel?.();
     this.cancel = null;
     if (!this.missing()) return;
-    const quiet = () => !this.moving() && performance.now() - this.used >= QUIET_MS;
+    const quiet = () => {
+      const now = performance.now();
+      return !this.moving() && (now - this.used >= QUIET_MS || now - this.made >= BUSY_MS);
+    };
     if (typeof requestIdleCallback === "function") {
       const id = requestIdleCallback((d) => {
         if (d.didTimeout) {
@@ -203,20 +247,18 @@ export class Frames {
     }
   }
 
-  private missing(): HTMLElement | undefined {
-    for (const [layer, { count }] of this.wanted) {
-      if (layer.isConnected && (this.spares.get(layer)?.length ?? 0) < count) return layer;
-    }
+  private missing(): Pool | undefined {
+    if (document.hidden) return undefined;
+    for (const [layer, p] of this.pools) if (layer.isConnected && p.spares.length < wanted(p)) return p;
     return undefined;
   }
 
   /** Makes a spare where one is missing; false where none is. */
   private one(): boolean {
-    const layer = this.missing();
-    if (!layer) return false;
-    const spares = this.spares.get(layer) ?? [];
-    spares.push(build(this.wanted.get(layer)!.spec(), true));
-    this.spares.set(layer, spares);
+    const pool = this.missing();
+    if (!pool) return false;
+    pool.spares.push(build(pool.spec(), true));
+    this.made = performance.now();
     return true;
   }
 }

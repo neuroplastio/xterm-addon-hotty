@@ -935,12 +935,14 @@ Measured 2026-09-29 in headless Chromium 153 (`bench/`):
 - **A surface** takes 4.7 ms to create and place, 8.7 ms of main-thread time
   with its first frame, and 1.2 MB of memory.
 - **Many surfaces at once** cost less in frames made ahead. In a session with
-  motion the addon keeps 4 empty frames beside the cells and 16 in the stage,
-  made while nothing moves and unseen until a surface takes one. The option
-  `spareFrames` is the most per place, 0 for none. Measured 2026-12-23, with
-  the CPU slowed 4 times: a stage with 13 sources takes 45 ms of script
-  instead of 260, two new surfaces 11 instead of 37 (`bench/burst.mjs`). The
-  20 frames take about 16 MB.
+  motion the addon keeps empty frames, unseen until a surface takes one: as
+  many as the program has shown at one go or has sent as sources, at most 16
+  in the stage and 4 beside the cells. They are made while nothing moves, and
+  a hidden page lets them go. A program that shows a surface at a time has
+  none. The option `spareFrames` is the most per place, 0 for none. Measured
+  2026-12-23, with the CPU slowed 4 times: a stage with 13 sources takes 38 ms
+  of script instead of 163, two new surfaces 9 instead of 27
+  (`bench/burst.mjs`).
 - **The dashboard** costs 4.9 ms of main-thread time per frame at 10 Hz.
 - **Large documents** cost Chrome more per frame as they grow: its PrePaint
   walks the tree. A one-cell delta costs 8.4 ms of main-thread time per frame

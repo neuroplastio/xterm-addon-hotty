@@ -32,6 +32,12 @@ const overview = (w, h) => {
     views.map((v, i) => cmd({ a: "doc", s: v.src, source: "scene", c: "20", r: "10" }, card(i))).join("") +
     cmd({ a: "place", s: "scene", c: "105", r: "33", C: "1", motion: "1" }, new Writer().body({ rev: ++rev, views }));
 };
+/** As `overview`, its sources sent at rest, before the plan. */
+const ahead = (w, h) => {
+  const all = overview(w, h);
+  const cut = all.indexOf(all.slice(all.lastIndexOf("\x1b]")));
+  return [all.slice(0, cut), all.slice(cut)];
+};
 const pickup = () => [0, 1].map((i) => cmd({ a: "doc", s: `film${i}` }, card(i)) + cmd({ a: "place", s: `film${i}`, c: "100", r: "30", C: "1" })).join("");
 const gone = (names) => names.map((s) => cmd({ a: "del", s })).join("");
 
@@ -74,17 +80,26 @@ for (let i = 0; i < rounds; i++) {
     await p.page.waitForTimeout(900);
     for (const [kind, data, names] of [
       ["overview", overview(p.cell.w, p.cell.h), ["scene", ...Array.from({ length: 13 }, (_, i) => `src${i}`)]],
+      ["sent ahead", ahead(p.cell.w, p.cell.h), ["scene", ...Array.from({ length: 13 }, (_, i) => `src${i}`)]],
       ["pickup", pickup(), ["film0", "film1"]],
     ]) {
-      const t = await timed(p.page, data);
+      let now = data;
+      if (kind === "sent ahead") {
+        await p.write(data[0]);
+        await p.page.waitForTimeout(1500);
+        now = data[1];
+      }
+      const t = await timed(p.page, now);
       for (const [k, v] of Object.entries(t)) ((out[`${kind} ${a}`] ??= {})[k] ??= []).push(v);
       await p.write(gone(names));
       await p.page.waitForTimeout(900);
     }
   }
 }
+// The first round has no frames ahead of it but for what the sources said.
+for (const [k, r] of Object.entries(out).sort()) console.log("first", k.padEnd(24), Object.entries(r).map(([n, v]) => `${n} ${v.shift().toFixed(1)}`).join("  "));
 const q = (v, f) => [...v].sort((a, b) => a - b)[Math.min(v.length - 1, Math.floor(v.length * f))].toFixed(1);
-for (const [k, r] of Object.entries(out).sort()) console.log(k.padEnd(24), Object.entries(r).map(([n, v]) => `${n} ${q(v, 0.5)}/${q(v, 0.95)}`).join("  "), `n=${rounds}`);
+for (const [k, r] of Object.entries(out).sort()) console.log(k.padEnd(24), Object.entries(r).map(([n, v]) => `${n} ${q(v, 0.5)}/${q(v, 0.95)}`).join("  "), `n=${rounds - 1}`);
 const mem = await Promise.all(pages.map(async ([a, p]) => { const c = await p.page.context().newCDPSession(p.page); await c.send("HeapProfiler.collectGarbage"); await c.send("HeapProfiler.collectGarbage"); await c.send("Performance.enable"); const m = (await c.send("Performance.getMetrics")).metrics; return [a, ...["Documents", "Frames", "Nodes", "JSHeapUsedSize"].map((n) => `${n} ${m.find((x) => x.name === n).value}`)].join(" "); }));
 console.log(mem.join("\n"));
 await browser.close();

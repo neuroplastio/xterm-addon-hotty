@@ -43,7 +43,7 @@ export interface CellSwipe {
   dy: number;
 }
 
-/** Frames made ahead: beside the cells, and in a stage. */
+/** The most frames made ahead: beside the cells, and in a stage. */
 const SPARES = 4;
 const SPARE_SOURCES = 16;
 
@@ -51,8 +51,9 @@ export interface HottyOptions {
   /** Most surfaces at once (reported under `limits`). Default 64. */
   maxSurfaces?: number;
   /** Most empty frames kept ready for new surfaces, in the stage and beside
-   * the cells, where there are never more than 4. 0 makes none ahead.
-   * Default 16. */
+   * the cells, where there are never more than 4. A program gets as many as
+   * it has shown at one go, or has sent as sources, and one that shows a
+   * surface at a time none. 0 makes none ahead. Default 16. */
   spareFrames?: number;
   /** Bytes of resources (reported under `limits`). Default 64 MB. */
   resourceQuota?: number;
@@ -516,6 +517,11 @@ export class HottyAddon implements ITerminalAddon {
       }
       return !this.browserKey(e);
     });
+    const seen = () => this.pool.seen(!document.hidden);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", seen);
+      this.disposables.push({ dispose: () => document.removeEventListener("visibilitychange", seen) });
+    }
     // One selection (SPEC §11): a selection made on the cells drops a
     // surface's, as a press there does (`ensureLayer`).
     this.disposables.push(
@@ -1197,7 +1203,8 @@ export class HottyAddon implements ITerminalAddon {
   // --- Motion and cells (SPEC §5.6) -----------------------------------------
 
   private stage(): MotionStage {
-    return (this.motion ??= new MotionStage({
+    if (this.motion) return this.motion;
+    this.motion = new MotionStage({
       layer: this.ensureLayer(),
       copy: (from, layer) => this.source(from.name, layer),
       copies: this.opts.maxSurfaces,
@@ -1216,7 +1223,9 @@ export class HottyAddon implements ITerminalAddon {
       },
       cellsHeld: () => this.cellHold !== null,
       background: () => palette(this.term.options.theme).bg,
-    }));
+    });
+    this.spares(this.motion.layer, SPARE_SOURCES);
+    return this.motion;
   }
 
   /** `a=doc` with `source`: the document `doc`, for the stage's views. */
@@ -1234,12 +1243,14 @@ export class HottyAddon implements ITerminalAddon {
       this.drafts.set(name, { html: doc, cols, rows });
     }
     this.stage().bind(name, stage, generation, () => this.makeSource(name));
+    this.expectSources();
   }
 
   /** The surface of a source that has none yet. */
   private makeSource(name: string): Surface {
     const { html, cols, rows } = this.drafts.get(name)!;
     this.drafts.delete(name);
+    this.expectSources();
     const { cellW, cellH } = this.cell();
     const s = this.source(name, this.stage().layer);
     this.surfaces.set(name, s);
@@ -1328,15 +1339,15 @@ export class HottyAddon implements ITerminalAddon {
     if (p) this.position(p);
   }
 
-  /** Has frames made ahead for what a program with motion sends at once: a
-   * view's surfaces, and a stage's sources. */
-  private warm() {
-    if (!this.term.element || this.opts.spareFrames === 0) return;
-    const spec = (layer: HTMLElement) => () => frameSpec({ ...this.host(), layer }, this.hostCss(), this.scheme());
-    const most = this.opts.spareFrames;
-    const root = this.stage().layer;
-    this.pool.keep(this.ensureLayer(), Math.min(SPARES, most), spec(this.ensureLayer()));
-    this.pool.keep(root, Math.min(SPARE_SOURCES, most), spec(root));
+  /** Lets frames be made ahead in `layer`, as many as the program shows it
+   * has use for (`Frames`). */
+  private spares(layer: HTMLElement, most: number) {
+    this.pool.allow(layer, Math.min(most, this.opts.spareFrames), () => frameSpec({ ...this.host(), layer }, this.hostCss(), this.scheme()));
+  }
+
+  /** The stage's sources that have no surface yet may all come at once. */
+  private expectSources() {
+    if (this.motion) this.pool.expect(this.motion.layer, this.drafts.size);
   }
 
   /** The session speaks no 0.13 any more, or the program's surfaces go. */
@@ -1538,6 +1549,7 @@ export class HottyAddon implements ITerminalAddon {
     }
     this.unplace(name);
     this.drafts.delete(name);
+    this.expectSources();
     this.motion?.forget(name);
     const s = this.surfaces.get(name);
     if (s && this.pointerIn === s) this.pointerIn = null;
@@ -3104,7 +3116,7 @@ export class HottyAddon implements ITerminalAddon {
     this.version = String(caps.v);
     this.motions = this.version === "0.13";
     if (!this.motions) this.dropMotion();
-    else this.warm();
+    else if (this.term.element) this.spares(this.ensureLayer(), SPARES);
     // Zones need a session that has them (SPEC §9.13): a query answered
     // without them drops what the program had.
     const zones = Array.isArray(caps.features) && caps.features.includes("zones");

@@ -16,7 +16,7 @@ async function leaks(page: Page): Promise<string[]> {
   return (await r.json()) as string[];
 }
 
-test("script, requests, navigation, popups and focus theft all fail", async ({ page, context }) => {
+test("script, requests, navigation, popups and focus theft all fail", async ({ page, context, browserName }) => {
   // Hyperlinks (SPEC §9) reach the terminal's linkHandler, which records them.
   await open(page, "?pty=0&record-links");
   const before = await leaks(page);
@@ -113,7 +113,9 @@ test("script, requests, navigation, popups and focus theft all fail", async ({ p
   expect(live.jsHref).toBe("about:invalid");
   expect(live.tabJsHref).toBe("about:invalid");
   expect(live.svgJsHref).toBe("about:invalid");
-  expect(live.sandbox).toBe("allow-same-origin allow-forms");
+  // WebKit's has allow-scripts too (its bug 218086), and the CSP alone
+  // keeps scripts out.
+  expect(live.sandbox).toBe(browserName === "webkit" ? "allow-same-origin allow-forms allow-scripts" : "allow-same-origin allow-forms");
   // position: fixed stays inside the surface's own viewport.
   expect(live.fixed).toEqual(live.viewport);
 
