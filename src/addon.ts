@@ -24,7 +24,8 @@ import { displayKey, EDIT_ACTIONS, editAction, editOf, type Platform, pressNames
 import { entries, find, hides, isGroup, type Menu, type MenuEntry, Menus, readMenu, readSeq, shownLevel } from "./menu.ts";
 import { type Plan, PlanError, readPlan, type Rect } from "./plan.ts";
 import { MotionStage } from "./stage.ts";
-import { buttonMask, precise, type KeySettings, type Route, type Scheme, Surface, type SurfaceHost } from "./surface.ts";
+import { Frames } from "./frames.ts";
+import { buttonMask, frameSpec, precise, type KeySettings, type Route, type Scheme, Surface, type SurfaceHost } from "./surface.ts";
 import { fingerContacts } from "./fingers.ts";
 import { areaAt, areaDrags, LONG_PRESS_MS, modBits, readTouchAreas, Touch, type CellGesture, type Swipe, type TouchArea, type TouchBegin } from "./touch.ts";
 import { readZones, stillAsks, zoneAt, ZoneGesture, ZoneSwipe, type Zone, type ZoneOut } from "./zones.ts";
@@ -42,9 +43,17 @@ export interface CellSwipe {
   dy: number;
 }
 
+/** Frames made ahead: beside the cells, and in a stage. */
+const SPARES = 4;
+const SPARE_SOURCES = 16;
+
 export interface HottyOptions {
   /** Most surfaces at once (reported under `limits`). Default 64. */
   maxSurfaces?: number;
+  /** Most empty frames kept ready for new surfaces, in the stage and beside
+   * the cells, where there are never more than 4. 0 makes none ahead.
+   * Default 16. */
+  spareFrames?: number;
   /** Bytes of resources (reported under `limits`). Default 64 MB. */
   resourceQuota?: number;
   /** Called once per applied command batch, with timings, for measurements. */
@@ -323,9 +332,10 @@ export class HottyAddon implements ITerminalAddon {
   /** The session's query was answered in 0.13, which its motion and cells
    * need: what a program sends before one has none. */
   private motions = false;
-  private readonly opts: Required<Pick<HottyOptions, "maxSurfaces" | "resourceQuota">> & HottyOptions;
+  private readonly opts: Required<Pick<HottyOptions, "maxSurfaces" | "resourceQuota" | "spareFrames">> & HottyOptions;
   private readonly store: Store;
   private readonly surfaces = new Map<string, Surface>();
+  private readonly pool = new Frames(() => this.cellHold !== null || (this.motion?.busy ?? false));
   private readonly placements = new Map<string, Placement>();
   private readonly assembler = new Assembler();
   /** Replies' and events' bodies (SPEC §3.3), each sent as it is written. */
@@ -461,7 +471,9 @@ export class HottyAddon implements ITerminalAddon {
   private writing = 0;
 
   constructor(options: HottyOptions = {}) {
-    this.opts = { maxSurfaces: 64, resourceQuota: 64 << 20, ...options };
+    // Left out or undefined, or no count: the default.
+    const spareFrames = Number.isInteger(options.spareFrames) ? Math.max(0, options.spareFrames!) : SPARE_SOURCES;
+    this.opts = { maxSurfaces: 64, resourceQuota: 64 << 20, ...options, spareFrames };
     const platform: Platform = { mod: mac ? "super" : "ctrl" };
     this.keys = { platform };
     this.policy = clean(options.network);
@@ -610,6 +622,7 @@ export class HottyAddon implements ITerminalAddon {
     this.pixelWatch = null;
     for (const d of this.disposables) d.dispose();
     this.disposables.length = 0;
+    this.pool.drop();
     this.layer?.remove();
     this.layer = null;
     this.unwatch();
@@ -739,6 +752,7 @@ export class HottyAddon implements ITerminalAddon {
   }
 
   private apply(batch: Held[]): void | Promise<void> {
+    this.pool.busy();
     const t0 = performance.now();
     let chain: Promise<void> | undefined;
     for (const { cmd, at } of batch) chain = sequence(chain, () => this.handle(cmd, at));
@@ -1314,12 +1328,24 @@ export class HottyAddon implements ITerminalAddon {
     if (p) this.position(p);
   }
 
+  /** Has frames made ahead for what a program with motion sends at once: a
+   * view's surfaces, and a stage's sources. */
+  private warm() {
+    if (!this.term.element || this.opts.spareFrames === 0) return;
+    const spec = (layer: HTMLElement) => () => frameSpec({ ...this.host(), layer }, this.hostCss(), this.scheme());
+    const most = this.opts.spareFrames;
+    const root = this.stage().layer;
+    this.pool.keep(this.ensureLayer(), Math.min(SPARES, most), spec(this.ensureLayer()));
+    this.pool.keep(root, Math.min(SPARE_SOURCES, most), spec(root));
+  }
+
   /** The session speaks no 0.13 any more, or the program's surfaces go. */
   private dropMotion() {
     const motion = this.motion;
     if (motion?.name) this.endMotion(motion.name);
     for (const name of [...this.surfaces.keys(), ...this.drafts.keys()]) if (motion?.isSource(name)) this.remove(name);
     for (const name of [...this.grids.keys()]) this.remove(name);
+    if (motion) this.pool.drop(motion.layer);
     motion?.dispose();
     this.motion = null;
   }
@@ -1567,6 +1593,7 @@ export class HottyAddon implements ITerminalAddon {
   private host(): SurfaceHost {
     return {
       layer: this.ensureLayer(),
+      frames: this.pool,
       store: this.store,
       speaks013: () => this.version === "0.13",
       speaks012: () => this.version !== "0.11",
@@ -3077,6 +3104,7 @@ export class HottyAddon implements ITerminalAddon {
     this.version = String(caps.v);
     this.motions = this.version === "0.13";
     if (!this.motions) this.dropMotion();
+    else this.warm();
     // Zones need a session that has them (SPEC §9.13): a query answered
     // without them drops what the program had.
     const zones = Array.isArray(caps.features) && caps.features.includes("zones");

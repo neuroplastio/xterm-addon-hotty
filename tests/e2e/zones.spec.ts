@@ -636,7 +636,7 @@ async function movingPane(page: Page) {
 
 /** The pane, placed again two columns to the right. */
 async function placeAgain(page: Page, w: number) {
-  const left = () => page.evaluate(() => document.querySelector("iframe")!.getBoundingClientRect().left);
+  const left = () => page.evaluate(() => document.querySelector(".hotty-surface > iframe")!.getBoundingClientRect().left);
   const before = await left();
   await write(page, "\x1b[1;3H");
   await send(page, { a: "place", s: "pane", c: "20", r: "9" });

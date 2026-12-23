@@ -289,6 +289,11 @@ export class MotionStage {
     return this.placed;
   }
 
+  /** Whether a view moves, or a gesture holds one. */
+  get busy(): boolean {
+    return this.frame !== 0 || this.coast !== 0 || this.drag !== null || this.burst !== null;
+  }
+
   /** The plan's revision; 0 before the first. */
   get rev(): number {
     return (this.queued ?? this.plan)?.rev ?? 0;

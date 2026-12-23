@@ -1,7 +1,8 @@
 // The surface iframe's sandbox probe (WebKit bug 218086) and CSP.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { csp, probeDocumentSandbox } from "../../src/surface.ts";
+import { probeDocumentSandbox } from "../../src/frames.ts";
+import { csp } from "../../src/surface.ts";
 
 function fakeDoc(opts: { deliverEvent?: boolean; throwOnDispatch?: boolean }) {
   const { deliverEvent = true, throwOnDispatch = false } = opts;

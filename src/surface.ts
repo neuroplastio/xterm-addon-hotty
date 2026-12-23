@@ -23,6 +23,7 @@ import { parseSteps, stepAt } from "./steps.ts";
 import { CLIP, MEASURE, rootTouchAction, scrollCss, UNCLIPPED } from "./hostcss.ts";
 import { type DeltaError, Deltas, type Op, type Reveal } from "./delta.ts";
 import { atEnd, rendered, reveal, shows, slack, parseMargin } from "./view.ts";
+import { type Frames, type FrameSpec, type Scheme } from "./frames.ts";
 import { Resolver } from "./resolver.ts";
 import { coastFor } from "./coast.ts";
 import { Hold, type Part } from "./hold.ts";
@@ -37,37 +38,8 @@ import { edited, type FieldState, History, type Run, runOf, stateOf, step } from
 import { byteAt, clusterStart, type FieldChange, FieldError, readField, type Sel, unitAt, wireSel } from "./field.ts";
 import { chars, INSERT, inputKeys, isBreak, isSpace, type InputKey, type Keymap, type KeyReader, keyText, MULTILINE_ACTIONS, NOT_KEYS, type Platform, plan, pressNames, resolve, ROW_ACTIONS, type Rows, type Text } from "./keys.ts";
 
-const SANDBOX = "allow-same-origin allow-forms";
-const SANDBOX_FALLBACK = "allow-same-origin allow-forms allow-scripts";
-
-let cachedSandbox: string | null = null;
-
 /** How many documents the surfaces have had (`Surface.generation`). */
 let generations = 0;
-
-/** Tests whether a parent-attached listener runs on a sandboxed surface
- * document. Returns `SANDBOX` when it fires (Chromium, Firefox),
- * `SANDBOX_FALLBACK` when the engine suppresses it (WebKit bug 218086), or
- * `null` if probing throws (caller fails closed to `SANDBOX`). */
-export function probeDocumentSandbox(doc: Document): string | null {
-  let fired = false;
-  const onProbe = () => {
-    fired = true;
-  };
-  try {
-    doc.addEventListener("hotty-probe", onProbe, { once: true });
-    doc.dispatchEvent(new Event("hotty-probe"));
-  } catch {
-    return null;
-  } finally {
-    try {
-      doc.removeEventListener("hotty-probe", onProbe);
-    } catch {
-      /* ignore */
-    }
-  }
-  return fired ? SANDBOX : SANDBOX_FALLBACK;
-}
 
 /** A surface's CSP: nothing from the network but what the host grants, and
  * the host's font (`fonts`, a directory, or ""). The `<base>` is the addon's
@@ -105,6 +77,15 @@ function baseOf(doc: Document): string {
   return NO_BASE;
 }
 
+/** The stylesheet of a surface that scrolls along `axes`. */
+const hostSheet = (css: string, axes: number, pageScrolls: boolean, detached: boolean) =>
+  [css, scrollCss(axes, pageScrolls), ...(detached ? [DETACHED_CSS] : [])].join("\n");
+
+/** What a new surface's frame is made with. */
+export function frameSpec(host: Pick<SurfaceHost, "layer" | "policy" | "fonts" | "pageScrolls">, css: string, scheme: Scheme): FrameSpec {
+  return { layer: host.layer, csp: csp(host.policy, host.fonts), scheme, css: hostSheet(css, 0, host.pageScrolls, false) };
+}
+
 /** What a surface needs from the addon. */
 /** A window of a surface, in cells from its top-left corner (SPEC §5.2). */
 export interface Window {
@@ -116,6 +97,8 @@ export interface Window {
 
 export interface SurfaceHost {
   layer: HTMLElement;
+  /** Where a surface's frame comes from. */
+  frames: Frames;
   /** Whether the session speaks 0.13, whose feedback has variable ink and a
    * pan's gain (SPEC §9.11). */
   speaks013(): boolean;
@@ -387,7 +370,7 @@ type Step = { x?: number; y?: number };
 type TargetStep = { tx?: number; ty?: number };
 
 /** The theme's colour scheme, as the host stylesheet declares it. */
-export type Scheme = "dark" | "light";
+export type { Scheme } from "./frames.ts";
 
 /** Where a gesture or a key that scrolls goes in a document that scrolls
  * (SPEC §5.3): the document (an element of it that can still move that
@@ -773,74 +756,14 @@ export class Surface {
   constructor(name: string, host: SurfaceHost, hostCss: string, scheme: Scheme) {
     this.name = name;
     this.host = host;
-    this.box = document.createElement("div");
-    this.box.className = "hotty-surface";
-    this.box.dataset.surface = name;
-    Object.assign(this.box.style, {
-      position: "absolute",
-      left: "0px",
-      top: "0px",
-      overflow: "hidden",
-      pointerEvents: "auto",
-      visibility: "hidden",
-    });
-    const makeFrame = (sandbox: string) => {
-      const frame = document.createElement("iframe");
-      frame.setAttribute("sandbox", sandbox);
-      frame.setAttribute("title", `hotty surface ${name}`);
-      // The document is the whole surface; the box shows its window (SPEC §5.2).
-      // The frame's colour scheme is the document's (the host stylesheet's,
-      // from the theme): were they to differ, the browser would paint the
-      // frame an opaque canvas, and a document with a transparent background
-      // could not show the cells beneath it.
-      Object.assign(frame.style, {
-        border: "0",
-        position: "absolute",
-        left: "0px",
-        top: "0px",
-        width: "100%",
-        height: "100%",
-        display: "block",
-        colorScheme: scheme,
-      });
-      return frame;
-    };
-    const writeSkeleton = (frame: HTMLIFrameElement): Document => {
-      // The initial about:blank document exists as soon as the iframe is
-      // connected; writing it through the parser makes the CSP <meta> a
-      // parser-inserted policy, in force before any program markup arrives.
-      const doc = frame.contentDocument;
-      if (!doc) throw new Error("surface iframe has no document");
-      doc.open();
-      doc.write(
-        `<!doctype html><html><head><meta charset="utf-8">` +
-          `<meta http-equiv="Content-Security-Policy" content="${csp(host.policy, host.fonts)}">` +
-          `<base href="${NO_BASE}"><style id="hotty-host"></style></head><body></body></html>`,
-      );
-      doc.close();
-      return doc;
-    };
-
-    let frame = makeFrame(cachedSandbox ?? SANDBOX);
-    this.box.append(frame);
-    host.layer.append(this.box);
-    let doc = writeSkeleton(frame);
-    if (cachedSandbox === null) {
-      const probed = probeDocumentSandbox(doc);
-      if (probed !== null) cachedSandbox = probed;
-      if (probed === SANDBOX_FALLBACK) {
-        // WebKit bug 218086: replace the first frame with one created with
-        // allow-scripts so parent-attached listeners run; CSP script-src 'none'
-        // and the inert sanitizer remain in force.
-        const next = makeFrame(SANDBOX_FALLBACK);
-        frame.replaceWith(next);
-        frame = next;
-        doc = writeSkeleton(frame);
-      }
-    }
+    const { box, frame, doc, hostStyle } = host.frames.take(frameSpec(host, hostCss, scheme));
+    box.className = "hotty-surface";
+    box.dataset.surface = name;
+    frame.setAttribute("title", `hotty surface ${name}`);
+    this.box = box;
     this.frame = frame;
     this.doc = doc;
-    this.hostStyle = doc.getElementById("hotty-host") as HTMLStyleElement;
+    this.hostStyle = hostStyle;
     this.css = hostCss;
     this.restyle();
     this.resolver = new Resolver(host.store);
@@ -861,7 +784,7 @@ export class Surface {
   }
 
   private restyle() {
-    const css = [this.css, scrollCss(this.axes, this.host.pageScrolls), ...(this.detachedState ? [DETACHED_CSS] : [])].join("\n");
+    const css = hostSheet(this.css, this.axes, this.host.pageScrolls, this.detachedState);
     if (this.hostStyle.textContent !== css) this.hostStyle.textContent = css;
     this.clip();
   }

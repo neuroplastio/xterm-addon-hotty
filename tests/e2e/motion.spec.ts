@@ -174,7 +174,7 @@ test("a source, and every copy of it, is sandboxed and cleaned as a surface is, 
 test("a source costs no document until it is drawn, or changed", async ({ page }) => {
   const { r } = await start(page);
   for (let i = 0; i < 40; i++) await send(page, { a: "doc", s: `s${i}`, source: "scene", c: "20", r: "10" }, `<p id=p>${i}</p>`);
-  const made = page.locator(".hotty-motion iframe");
+  const made = page.locator(".hotty-motion > .hotty-surface > iframe");
   await expect(made).toHaveCount(0);
   await plan(page, 1, { views: [{ id: "a", src: "s3", r }, { id: "far", src: "s4", r: [5000, 0, 10, 10] }], routes: { go: { views: [{ id: "a", src: "s5", r }] } } });
   await expect(made).toHaveCount(1);

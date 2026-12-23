@@ -81,6 +81,8 @@ const hotty = new HottyAddon({
   browserKeys: pageKey ? (e) => browserKeys(e) || (e.ctrlKey && e.key === pageKey) : undefined,
   scroll: pageScrolls ? "page" : undefined,
   copyKeys: noCopy ? () => false : undefined,
+  // `?spares=0`: no frames are made ahead.
+  spareFrames: params.has("spares") ? Number(params.get("spares")) : undefined,
   // The font hosts ship, which the build copies into dist/fonts/.
   fonts: "fonts/",
   // `?pace-window=1`: a paced surface keeps one round out, as a test needs
