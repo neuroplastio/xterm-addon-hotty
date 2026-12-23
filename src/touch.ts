@@ -9,6 +9,7 @@
 
 import { read } from "./msgpack.ts";
 import type { Point } from "./fingers.ts";
+import { Motion } from "./motion.ts";
 
 /** How far a touch moves, in CSS pixels, before it is a drag, not a tap. */
 export const DRAG_SLOP = 8;
@@ -109,8 +110,9 @@ export function areaDrags(area: TouchArea, dx: number, dy: number): boolean {
 const isMap = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x) && Object.getPrototypeOf(x) === null;
 
 /** A drag claimed as a swipe, measured from its press: by the embedding
- * page, or by a zone (`zone`, SPEC §9.13). */
-export type Swipe = ((phase: "update" | "end" | "cancel", dx: number, dy: number) => void) & { zone?: boolean };
+ * page, or by a zone (`zone`, SPEC §9.13). At the lift, `velocity` is how
+ * fast the finger moved, in pixels per ms by its touches' own times. */
+export type Swipe = ((phase: "update" | "end" | "cancel", dx: number, dy: number, velocity?: [number, number]) => void) & { zone?: boolean };
 
 /** Two fingers a zone takes as a gesture (SPEC §9.13), in the page. */
 export interface CellGesture {
@@ -187,6 +189,8 @@ export class Touch {
     held: boolean;
     swipe?: Swipe;
     begin: TouchBegin;
+    /** Every move of the finger, those within the slop too. */
+    motion: Motion;
   } | null = null;
   /** Fingers a zone may take as a gesture: pending until one of them goes
    * past the slop from where it was when the second touched. Points are in
@@ -347,7 +351,7 @@ export class Touch {
       altKey: e.altKey,
       metaKey: e.metaKey,
     };
-    this.touch = { id: t.identifier, x0: x, y0: y, x, y, t: e.timeStamp, t0: e.timeStamp, vx: 0, vy: 0, dragging: false, held: false, begin };
+    this.touch = { id: t.identifier, x0: x, y0: y, x, y, t: e.timeStamp, t0: e.timeStamp, vx: 0, vy: 0, dragging: false, held: false, begin, motion: new Motion(x, y, e.timeStamp) };
   }
 
   /** A move of a zone's gesture's fingers, pending or under way. */
@@ -357,7 +361,9 @@ export class Touch {
     let moved = false;
     for (const t of Array.from(e.changedTouches)) {
       if (!g.at.has(t.identifier)) continue;
-      g.at.set(t.identifier, this.at(t));
+      const p = this.at(t);
+      g.at.set(t.identifier, p);
+      if (g.pending && t.identifier === this.touch?.id) this.touch.motion.add(p.x, p.y, e.timeStamp);
       moved = true;
     }
     if (g.pending) {
@@ -409,6 +415,7 @@ export class Touch {
     // Measured there, each step of the scroll would read as the finger
     // moving back, and scroll again.
     const [x, y] = this.host.toPage(t.clientX, t.clientY);
+    s.motion.add(x, y, e.timeStamp);
     if (!s.dragging && Math.hypot(x - s.x0, y - s.y0) < DRAG_SLOP) return;
     if (!s.dragging && this.host.claim) {
       const claimed = this.host.claim(s.x0 - x, s.y0 - y, e, s.begin);
@@ -484,7 +491,8 @@ export class Touch {
     if (s.swipe) {
       e.preventDefault();
       const [x, y] = this.host.toPage(t.clientX, t.clientY);
-      s.swipe("end", x - s.x0, y - s.y0);
+      s.motion.add(x, y, e.timeStamp);
+      s.swipe("end", x - s.x0, y - s.y0, s.motion.velocity(e.timeStamp));
       return;
     }
     if (s.held) {

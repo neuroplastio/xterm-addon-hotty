@@ -182,8 +182,10 @@ function checkEvents(where: string, msgs: Msg[], want: Expected[] | undefined, c
         // A drag's speed is the runner's own, and where it was let go is
         // written in cells (conformance/README.md).
         // What a vector leaves out of a gestureend is two floats all the same.
-        if ((w.e === "gestureend" || w.e === "wheelend" || w.e === "coastcancel") && body) {
-          for (const key of ["translation", "origin"]) {
+        // So is a swipe's speed, and one that was cut has none.
+        if (w.e === "swipeend" && body?.cut) expect(body.velocity, `${where}: velocity, in ${show(body)}`).toBeUndefined();
+        if ((w.e === "gestureend" || w.e === "wheelend" || w.e === "coastcancel" || w.e === "swipeend") && body) {
+          for (const key of w.e === "swipeend" ? ["velocity"] : ["translation", "origin"]) {
             if (!(key in body) || (d && key in d)) continue;
             const v = body[key];
             expect(Array.isArray(v) && v.length === 2 && v.every((n) => n instanceof Float), `${where}: ${key} is two floats, in ${show(body)}`).toBe(true);

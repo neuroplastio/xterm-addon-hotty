@@ -112,7 +112,7 @@ test("a swipe: start at zero, one signed update a frame, its last delta in one e
   s.update(0, 0);
   frame();
   s.update(5, 1);
-  s.end(6, 1);
+  s.end(6, 1, [0.12345, -0.5]);
   frame();
   s.cut();
   const at = { c: 7, r: 2, pointer: "touch" };
@@ -120,7 +120,7 @@ test("a swipe: start at zero, one signed update a frame, its last delta in one e
     ["swipestart", "head", { ...at, translation: [0, 0] }],
     ["swipe", "head", { ...at, translation: [-88.5, 2] }],
     ["swipe", "head", { ...at, translation: [0, 0] }],
-    ["swipeend", "head", { ...at, translation: [6, 1] }],
+    ["swipeend", "head", { ...at, translation: [6, 1], velocity: [0.123, -0.5] }],
   ]);
   const c = new ZoneSwipe("head", [1, 1], "touch", o);
   c.update(4, 0);

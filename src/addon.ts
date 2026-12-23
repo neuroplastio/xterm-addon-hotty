@@ -1896,9 +1896,9 @@ export class HottyAddon implements ITerminalAddon {
     this.zoneSwipe?.cut();
     const sw = new ZoneSwipe(zone.id, [col, row], "touch", this.zoneOut);
     this.zoneSwipe = sw;
-    const swipe: Swipe = (phase, dx, dy) => {
+    const swipe: Swipe = (phase, dx, dy, velocity) => {
       if (phase === "update") return sw.update(dx, dy);
-      if (phase === "end") sw.end(dx, dy);
+      if (phase === "end") sw.end(dx, dy, velocity);
       else sw.cut();
       if (this.zoneSwipe === sw) this.zoneSwipe = null;
     };
@@ -2591,7 +2591,12 @@ export class HottyAddon implements ITerminalAddon {
     // constructible TouchEvent, and `Touch` in touch.ts reads only these.
     const touches = at(e.touches);
     const ev = new win.Event(e.type, { bubbles: true, cancelable: true, composed: true });
+    // The finger's own time, on the page's clock: the replay's would give a
+    // swipe or a fling the speed of this code. A frame counts its time from
+    // its own start.
+    const from = (frame.contentWindow ?? win).performance.timeOrigin - win.performance.timeOrigin;
     for (const [k, v] of Object.entries({
+      timeStamp: e.timeStamp + from,
       touches,
       targetTouches: touches,
       changedTouches: at(e.changedTouches),

@@ -109,12 +109,15 @@ export interface ZoneOut {
 }
 
 const round2 = (n: number) => float(Math.round(n * 100) / 100);
+/** Per ms, a step of 0.001 is a pixel a second. */
+const speed = (v: [number, number]) => v.map((n) => float(Math.round(n * 1000) / 1000 + 0));
 const pair = (v: [number, number]) => [round2(v[0]), round2(v[1])];
 
 /**
  * A swipe a zone took (SPEC §9.13): `swipestart` at [0, 0], `swipe` with
  * the signed cumulative translation at most once a frame, and exactly one
- * `swipeend`, cut or not. Each carries the start cell and the pointer.
+ * `swipeend`, cut or not. Each carries the start cell and the pointer, and
+ * the end of an uncut one how fast the finger moved as it lifted.
  */
 export class ZoneSwipe {
   private done = false;
@@ -161,9 +164,10 @@ export class ZoneSwipe {
     this.out.emit("swipe", this.id, this.detail(this.now));
   }
 
-  /** The lift, at `dx`, `dy`: the last delta goes in the end. */
-  end(dx: number, dy: number) {
-    this.finish([dx, dy], false);
+  /** The lift, at `dx`, `dy` and `velocity` (pixels per ms): the last delta
+   * goes in the end. */
+  end(dx: number, dy: number, velocity?: [number, number]) {
+    this.finish([dx, dy], false, velocity);
   }
 
   /** Something other than the lift ended it. */
@@ -176,10 +180,10 @@ export class ZoneSwipe {
     this.stop();
   }
 
-  private finish(t: [number, number], cut: boolean) {
+  private finish(t: [number, number], cut: boolean, velocity?: [number, number]) {
     if (this.done) return;
     this.stop();
-    this.out.emit("swipeend", this.id, this.detail(t, cut));
+    this.out.emit("swipeend", this.id, { ...this.detail(t, cut), velocity: velocity && speed(velocity) });
   }
 
   private stop() {

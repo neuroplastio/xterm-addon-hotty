@@ -202,7 +202,7 @@ export const DETAIL: Record<string, Type> = {
   gestureend: { ...GESTURE, to: "str", translation: "vec2", origin: "vec2", cut: "bool" },
   swipestart: SWIPE,
   swipe: SWIPE,
-  swipeend: { ...SWIPE, cut: "bool" },
+  swipeend: { ...SWIPE, cut: "bool", velocity: "vec2" },
   pointer: { pointer: "str" },
   drag: { ...DRAG, ...PATH },
   coastcancel: { translation: "vec2" },

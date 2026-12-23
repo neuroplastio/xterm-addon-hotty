@@ -477,6 +477,51 @@ test.describe("swipe", () => {
     expect(got.events).toEqual([]);
   });
 
+  // Its touches' own times, which a slow page hands over late and all at once.
+  const flick = (page: Page, from: [number, number], times: number[], step: number) => page.evaluate(([from, times, step]) => {
+    const hit = document.elementFromPoint(from[0]!, from[1]!)!;
+    const frame = hit instanceof HTMLIFrameElement ? hit : null;
+    const r = frame?.getBoundingClientRect() ?? { left: 0, top: 0 };
+    const win = (frame?.contentWindow ?? window) as Window & typeof globalThis;
+    const target = frame ? frame.contentDocument!.documentElement : hit;
+    const start = win.performance.now() - 2000;
+    let x = from[0]!;
+    times.forEach((t, i) => {
+      const last = i === times.length - 1;
+      if (i && !last) x += step;
+      const touch = { identifier: 1, target, clientX: x - r.left, clientY: from[1]! - r.top };
+      const e = Object.assign(new win.Event(!i ? "touchstart" : last ? "touchend" : "touchmove", { bubbles: true, cancelable: true, composed: true }), {
+        touches: last ? [] : [touch], targetTouches: last ? [] : [touch], changedTouches: [touch], shiftKey: false, altKey: false, ctrlKey: false, metaKey: false,
+      });
+      Object.defineProperty(e, "timeStamp", { value: start + t });
+      target.dispatchEvent(e);
+    });
+    return !!frame;
+  }, [from, times, step] as const);
+
+  for (const over of ["the cells", "a surface"]) {
+    test(`the end says how fast the finger moved, by its touches' times, over ${over}`, async ({ page }) => {
+      if (over === "a surface") {
+        await write(page, "\x1b[1;1H");
+        await send(page, { a: "doc", s: "strip" }, "<style>html,body{pointer-events:none}</style>strip");
+        await send(page, { a: "place", s: "strip", c: "30", r: "4" });
+        await write(page, "\x1b[H");
+        await take(page);
+      }
+      const at = await screenPoint(page, [9, 2]);
+      const steady = Array.from({ length: 12 }, (_, i) => i * 16);
+      expect(await flick(page, at, [...steady, 180], -8)).toBe(over === "a surface");
+      let end = (await heard(page)).events.at(-1)!;
+      expect(end[0]).toBe("swipeend");
+      // From the last move 100 ms before the lift, at 80, to the one at 176.
+      expect(end[2].velocity).toEqual([-0.48, 0]);
+      // Held still for longer than that, it has no speed.
+      await flick(page, at, [...steady, 300], -8);
+      end = (await heard(page)).events.at(-1)!;
+      expect([end[0], end[2].velocity]).toEqual(["swipeend", [0, 0]]);
+    });
+  }
+
   test("no swipe from a wheel: a touchpad gives the page no lift", async ({ page }) => {
     await wheel(page, [7, 2], [60, 60, 60], {}, { lines: false, dx: 9 });
     const got = await heard(page);
