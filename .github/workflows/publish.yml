@@ -34,7 +34,7 @@ jobs:
           path: .hotty
           # The vectors the addon is built to: tests/hotty.ts's HOTTY_REF,
           # 0.13 with input zones (SPEC §9.13), read from this checkout.
-          ref: aaa44b39d234262d36cec94cf05da2cc5e772cbc
+          ref: f777d623ed85f94a77a3e1679dbaef201cef4b6a
       # Node and npm as mise.toml pins them.
       - uses: jdx/mise-action@v4
       # gov P-5 rule 6: X.Y is the hotty version the addon speaks, the
