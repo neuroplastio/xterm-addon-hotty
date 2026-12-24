@@ -109,6 +109,11 @@ new HottyAddon({ fonts: "/static/xterm-addon-hotty/fonts/" });
 - The browser fetches a face (about 1.35 MB for AdwaitaMono, about 65 KB for
   each Plex weight) the first time a surface draws text in it, once for every
   surface, and caches it as any other file.
+- Serve the fonts with a long cache life, for example
+  `Cache-Control: public, max-age=31536000, immutable`, under a path that
+  changes with their version. Every surface is a document of its own. With
+  such a header they share one copy in memory; with `no-cache` or no cache
+  header each keeps its own, several megabytes, for as long as it lives.
 - Without the option, surfaces use the terminal's fonts and `monospace`.
 
 ## Local feedback
