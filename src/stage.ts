@@ -125,6 +125,8 @@ export class MotionStage {
 
   private frame = 0;
   private coast = 0;
+  /** The frame a camera move waits for to write its views. */
+  private late = 0;
   private hold = 0;
   private cameraTimer = 0;
   private wheelTimer = 0;
@@ -180,9 +182,12 @@ export class MotionStage {
       if (this.drag) this.rollback();
       this.tooltip("");
     }, { signal });
+    // A hidden page has no frames: nothing waits for one there.
+    document.addEventListener("visibilitychange", () => this.flush(), { signal });
   }
 
   dispose() {
+    this.forgo();
     this.end();
     this.abort.abort();
     for (const name of [...this.sources.keys()]) this.forget(name);
@@ -344,6 +349,8 @@ export class MotionStage {
 
   /** A new plan, read already, whose revision is past the last one's. */
   install(next: Plan) {
+    // A flight starts from where the camera is, not from where it was drawn.
+    this.flush();
     const confirmed = this.pending !== "" && next.ack === this.pending;
     // An answer that comes quickly does not cut the flight short.
     if (this.frame && (confirmed || this.queued)) {
@@ -370,6 +377,7 @@ export class MotionStage {
 
   /** The motion is over: the sources stay. */
   end() {
+    this.forgo();
     if (this.placed === null) return;
     this.stop();
     this.thaw();
@@ -467,6 +475,8 @@ export class MotionStage {
   }
 
   private draw(views: Drawn[], rest = false) {
+    // Whatever waited for the frame is older than this.
+    this.forgo();
     this.pose = views;
     this.ground();
     const [width, height] = this.size;
@@ -592,6 +602,7 @@ export class MotionStage {
   }
 
   private clearGesture() {
+    this.flush();
     clearTimeout(this.hold);
     clearTimeout(this.wheelTimer);
     this.burst = null;
@@ -656,14 +667,37 @@ export class MotionStage {
     return this.plan ? this.project(this.plan).findLast((v) => v.hit && v.alpha > 0 && contains(v.r, at) && (!v.clip || contains(v.clip, at))) : undefined;
   }
 
-  private look(to: Camera) {
+  /** Moves the camera. The views are written once a frame, however many
+   * pointer events it brings: two fingers bring two. `now` is for a caller
+   * that is in a frame's callback itself. */
+  private look(to: Camera, now = false) {
     const p = this.plan!;
     p.camera = [clamp(to[0], -FAR, FAR), clamp(to[1], -FAR, FAR), to[2]];
-    this.draw(this.project(p), true);
+    if (now || document.visibilityState === "hidden") this.draw(this.project(p), true);
+    else {
+      this.late ||= requestAnimationFrame(() => {
+        this.late = 0;
+        if (this.placed !== null && this.plan) this.draw(this.project(this.plan), true);
+      });
+    }
     this.cameraTimer ||= window.setTimeout(() => {
       this.cameraTimer = 0;
       this.host.emit("camera", "", { rev: p.rev, camera: p.camera!.map(float) });
     }, CAMERA_MS);
+  }
+
+  /** Writes now what waited for the frame: the plan's pose under the camera
+   * as it is. */
+  private flush() {
+    if (!this.late) return;
+    this.forgo();
+    if (this.placed !== null && this.plan) this.draw(this.project(this.plan), true);
+  }
+
+  /** Nothing waits for the frame any more. */
+  private forgo() {
+    cancelAnimationFrame(this.late);
+    this.late = 0;
   }
 
   private stopCamera() {
@@ -684,7 +718,7 @@ export class MotionStage {
       const [x, y, k] = this.plan!.camera!;
       const decay = Math.exp(-Math.max(0, now - last) / COAST_MS);
       last = now;
-      this.look([x + vx * COAST_MS * (1 - decay), y + vy * COAST_MS * (1 - decay), k]);
+      this.look([x + vx * COAST_MS * (1 - decay), y + vy * COAST_MS * (1 - decay), k], true);
       vx *= decay;
       vy *= decay;
       this.coast = Math.hypot(vx, vy) > COAST_MIN ? requestAnimationFrame(tick) : 0;

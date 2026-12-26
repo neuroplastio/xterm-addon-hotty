@@ -299,9 +299,123 @@ test("a camera pans and zooms by hand, and is told a few times, not a frame each
   await page.keyboard.down("Control");
   await page.mouse.wheel(0, -20);
   await page.keyboard.up("Control");
+  // The camera moved with the wheel; its views are written in that frame.
+  await frames(page);
   const [x, y, size] = await at(page, box("one"));
   expect([x, y]).toEqual([90, 70]);
   expect(size).toBeGreaterThan(50);
+});
+
+/** Starts counting the transforms written to a source's box and the frames
+ * the page gets; `window.counted()` gives both and stops. */
+const count = (page: Page, source: string) =>
+  page.evaluate((sel) => {
+    const el = document.querySelector<HTMLElement>(sel)!;
+    const written = new Set<string>();
+    let frames = 0;
+    let on = true;
+    const was = el.style.transform;
+    const watch = new MutationObserver(() => written.add(el.style.transform));
+    watch.observe(el, { attributes: true, attributeFilter: ["style"] });
+    const tick = () => {
+      frames++;
+      if (on) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+    (window as unknown as { counted: () => { writes: number; frames: number } }).counted = () => {
+      on = false;
+      written.add(el.style.transform);
+      watch.disconnect();
+      written.delete(was);
+      return { writes: written.size, frames };
+    };
+  }, box(source));
+const counted = (page: Page) => page.evaluate(() => (window as unknown as { counted: () => { writes: number; frames: number } }).counted());
+const frames = (page: Page, n = 2) =>
+  page.evaluate(async (n) => {
+    for (let i = 0; i < n; i++) await new Promise(requestAnimationFrame);
+  }, n);
+
+const world = { camera: [0, 0, float(0.5)], views: [{ id: "a", src: "one", r: [100, 100, 100, 100], world: true }] };
+
+/** Wheels over the stage, all in one task or a frame each; the transform of
+ * the source's box after each and at the end. */
+const wheels = (page: Page, apart: boolean) =>
+  page.evaluate(async (apart) => {
+    const root = document.querySelector<HTMLElement>(".hotty-motion")!;
+    const el = root.querySelector<HTMLElement>('.hotty-surface[data-surface="one"]')!;
+    const o = root.getBoundingClientRect();
+    const frame = () => new Promise(requestAnimationFrame);
+    const during: string[] = [];
+    for (const [deltaX, deltaY, ctrlKey] of [[0, -10, true], [6, 4, false], [0, -10, true], [-3, 9, false]] as const) {
+      root.dispatchEvent(new WheelEvent("wheel", { deltaX, deltaY, ctrlKey, clientX: o.left + 90, clientY: o.top + 70, bubbles: true, cancelable: true }));
+      during.push(el.style.transform);
+      if (apart) await frame();
+    }
+    await frame();
+    await frame();
+    return { during, end: el.style.transform };
+  }, apart);
+
+test("a camera moved several times in one frame is written once, where it ends", async ({ page }) => {
+  await start(page);
+  await plan(page, 4, world);
+  const rest = await page.locator(box("one")).evaluate((el: HTMLElement) => el.style.transform);
+  // Two fingers bring two pointer events a frame; four wheels in one task stand for them.
+  await count(page, "one");
+  const together = await wheels(page, false);
+  expect(together.during).toEqual([rest, rest, rest, rest]);
+  expect((await counted(page)).writes).toBe(1);
+  // The camera itself moved with every event: that is what the program is told.
+  const told = await page.evaluate(() => window.hotty.addon.motionCamera);
+  // The same wheels a frame each end in the same place.
+  await plan(page, 5, { ...world, ms: 0 });
+  expect(await page.locator(box("one")).evaluate((el: HTMLElement) => el.style.transform)).toBe(rest);
+  const apart = await wheels(page, true);
+  expect(apart.end).toBe(together.end);
+  expect(apart.end).not.toBe(rest);
+  expect(await page.evaluate(() => window.hotty.addon.motionCamera)).toEqual(told);
+});
+
+test("what a camera move has yet to write is written at once when the page is hidden, and never to a stage that is gone", async ({ page }) => {
+  await start(page);
+  await plan(page, 4, world);
+  // A hidden page gets no frames, so nothing waits for one.
+  const [before, hidden] = await page.evaluate(() => {
+    const root = document.querySelector<HTMLElement>(".hotty-motion")!;
+    const el = root.querySelector<HTMLElement>('.hotty-surface[data-surface="one"]')!;
+    const o = root.getBoundingClientRect();
+    root.dispatchEvent(new WheelEvent("wheel", { deltaX: 12, deltaY: 8, clientX: o.left + 90, clientY: o.top + 70, bubbles: true, cancelable: true }));
+    const before = el.style.transform;
+    document.dispatchEvent(new Event("visibilitychange"));
+    return [before, el.style.transform];
+  });
+  expect(hidden).not.toBe(before);
+  // The stage goes with a write still owed: its source is not shown again.
+  await page.evaluate(() => {
+    const root = document.querySelector<HTMLElement>(".hotty-motion")!;
+    const o = root.getBoundingClientRect();
+    root.dispatchEvent(new WheelEvent("wheel", { deltaX: 12, deltaY: 8, clientX: o.left + 90, clientY: o.top + 70, bubbles: true, cancelable: true }));
+    window.hotty.write("\x1b[?1049l");
+  });
+  await frames(page, 3);
+  await expect(stage(page)).toBeHidden();
+  expect(await page.locator(box("one")).evaluateAll((els: HTMLElement[]) => els.every((el) => el.style.display === "none"))).toBe(true);
+});
+
+test("a coast writes the stage once a frame", async ({ page }) => {
+  await start(page);
+  await plan(page, 4, world);
+  const o = (await stage(page).boundingBox())!;
+  await page.mouse.move(o.x + 300, o.y + 200);
+  await page.mouse.down();
+  await page.mouse.move(o.x + 340, o.y + 220, { steps: 4 });
+  await count(page, "one");
+  await page.mouse.up();
+  await page.waitForTimeout(250);
+  const { writes, frames: n } = await counted(page);
+  expect(writes).toBeGreaterThan(3);
+  expect(writes).toBeLessThanOrEqual(n);
 });
 
 test("with reduced motion a tap is where it goes at once", async ({ page }) => {
@@ -402,6 +516,25 @@ test.describe("touch", () => {
     await touch("touchMove", [90, 50], [110, 50]);
     await touch("touchEnd");
     expect(await told()).toEqual([["out", ""]]);
+  });
+  test("two fingers on a camera write the stage once for both, and it ends where they left it", async ({ page }) => {
+    await start(page);
+    await plan(page, 4, world);
+    const touch = await fingers(page);
+    await count(page, "one");
+    await touch("touchStart", [100, 100], [200, 100]);
+    const moves = 12;
+    for (let i = 1; i <= moves; i++) await touch("touchMove", [100 - 3 * i, 100], [200 + 3 * i, 100]);
+    await touch("touchEnd");
+    // Each move is two pointer events, one a finger.
+    const { writes } = await counted(page);
+    expect(writes).toBeGreaterThan(2);
+    expect(writes).toBeLessThanOrEqual(moves);
+    // 100 px apart to 172 about (150, 100): the scale is 0.5 times 1.72, and the view is 86 px at (-22, 14).
+    const [, , k] = (await page.evaluate(() => window.hotty.addon.motionCamera))!;
+    expect(Math.round(k! * 1000) / 1000).toBe(0.86);
+    const [x, y, w] = await at(page, box("one"));
+    expect([x, y, w]).toEqual([-22, 14, 86]);
   });
 });
 
