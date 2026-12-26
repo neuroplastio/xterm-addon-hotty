@@ -241,6 +241,71 @@ test("a new document keeps what is the same in its head, in its own order, and a
   await expect(p).toHaveCSS("color", "rgb(0, 128, 0)");
 });
 
+test("a style sheet link to a resource that is not there asks the browser for nothing, and is the document's sheet in its place once the resource is", async ({ page }) => {
+  const said: string[] = [];
+  page.on("console", (m) => said.push(m.text()));
+  await send(page, { a: "res", id: "first", type: "text/css", q: "2" }, "#p { color: rgb(255, 0, 0); text-indent: 1px; letter-spacing: 1px }");
+  await send(page, { a: "res", id: "last", type: "text/css", q: "2" }, "#p { text-indent: 9px }");
+  const late = "#p { color: rgb(0, 128, 0); text-indent: 5px }";
+  const links = "<link rel=stylesheet href=cid:first><link id=late rel=stylesheet href=cid:late><link rel=stylesheet href=cid:last>";
+  await send(page, { a: "doc", s: "x", q: "2" }, `${links}<p id=p>one</p>`);
+  await send(page, { a: "place", s: "x", c: "30", r: "3", q: "2" });
+  const p = surface(page, "x").locator("#p");
+  await expect(p).toHaveCSS("color", "rgb(255, 0, 0)");
+  const head = () =>
+    surface(page, "x").locator("head").evaluate((h) => {
+      const own = [...h.children].filter((el) => el.localName === "link") as (Element & { was?: number })[];
+      const was = own.map((el) => `link ${el.was ?? "new"}`);
+      for (const [i, el] of own.entries()) el.was = i;
+      return was;
+    });
+  const errors = () =>
+    surface(page, "x").locator("head").evaluate((h) => {
+      const w = h.ownerDocument.defaultView as unknown as { failed?: number };
+      if (w.failed === undefined) {
+        w.failed = 0;
+        h.ownerDocument.addEventListener("error", () => w.failed!++, true);
+      }
+      return w.failed;
+    });
+  await errors();
+  await head();
+  // The same document again: the link that waits for its resource stays, as the others do.
+  await send(page, { a: "doc", s: "x", q: "2" }, `${links}<p id=p>two</p>`);
+  await expect(p).toHaveText("two");
+  expect(await head()).toEqual(["link 0", "link 1", "link 2"]);
+  // What the program wrote is what it is asked about and what a delta compares with.
+  const written = () => page.evaluate(() => (window.hotty as unknown as { addon: { inspect(s: string, id: string): { attrs: Record<string, string> } } }).addon.inspect("x", "late").attrs);
+  expect(await written()).toEqual({ id: "late", rel: "stylesheet", href: "cid:late" });
+  await delta(page, { s: "x", q: "2" }, { op: "morph", v: `${links}<p id=p>three</p>` });
+  await expect(p).toHaveText("three");
+  expect(await head()).toEqual(["link 0", "link 1", "link 2"]);
+  // The resource arrives: the link that stayed is the second of three sheets, after the first and before the last.
+  await send(page, { a: "res", id: "late", type: "text/css", q: "2" }, late);
+  await expect(p).toHaveCSS("color", "rgb(0, 128, 0)");
+  await expect(p).toHaveCSS("text-indent", "9px");
+  expect(await written()).toEqual({ id: "late", rel: "stylesheet", href: "cid:late" });
+  // Deleted, its styles go, and the others' hold; sent again, they are back.
+  await send(page, { a: "del", id: "late", q: "2" });
+  await expect(p).toHaveCSS("color", "rgb(255, 0, 0)");
+  await expect(p).toHaveCSS("text-indent", "9px");
+  await expect(p).toHaveCSS("letter-spacing", "1px");
+  await send(page, { a: "res", id: "late", type: "text/css", q: "2" }, late);
+  await expect(p).toHaveCSS("color", "rgb(0, 128, 0)");
+  // A link made anew while its resource is away comes alive the same way, and one that is last wins.
+  await send(page, { a: "del", id: "late", q: "2" });
+  await send(page, { a: "doc", s: "x", q: "2" }, `<link rel=stylesheet href=cid:first><link rel=stylesheet href=cid:last><link id=late rel=stylesheet media=all href=cid:late><p id=p>four</p>`);
+  await expect(p).toHaveText("four");
+  expect(await head()).toEqual(["link 0", "link 2", "link new"]);
+  await expect(p).toHaveCSS("color", "rgb(255, 0, 0)");
+  await send(page, { a: "res", id: "late", type: "text/css", q: "2" }, late);
+  await expect(p).toHaveCSS("color", "rgb(0, 128, 0)");
+  await expect(p).toHaveCSS("text-indent", "5px");
+  // Nothing was asked of the browser for the link without a resource: no load refused, no error.
+  expect(await errors()).toBe(0);
+  expect(said.filter((m) => /about:invalid|Content Security Policy|Content-Security-Policy/i.test(m))).toEqual([]);
+});
+
 test("identical resource resends keep image, stylesheet and font URLs", async ({ page }) => {
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "base64");
   const resources = [

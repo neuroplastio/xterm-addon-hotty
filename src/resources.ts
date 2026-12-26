@@ -103,6 +103,11 @@ export class Store {
     return true;
   }
 
+  /** Whether the host holds a resource of this name, of any type. */
+  has(name: string): boolean {
+    return this.entries.has(name);
+  }
+
   /** The `blob:` URL for a resource, or `null` if there is none (yet). */
   url(name: string, stylesheet = false): string | null {
     const e = this.entries.get(name);

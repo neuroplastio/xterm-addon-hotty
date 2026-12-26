@@ -109,6 +109,24 @@ test("a style sheet that failed to load is asked for again by the same document 
   expect(asked).toBe(2);
 });
 
+test("a link to a resource that is not there fetches nothing from the document's base; a style sheet the policy refuses is still a refused load", async ({ page }) => {
+  await open(page, "?pty=0&net=style-src%20self");
+  const o = origin(page);
+  const before = (await leaks(page)).length;
+  const said: string[] = [];
+  page.on("console", (m) => said.push(m.text()));
+  // An empty href is no URL: not the base's either.
+  await place(page, "x", `<base href="${o}/leak/net-absent/"><meta name="hotty-network" content="style-src ${o}"><link rel=stylesheet href=cid:absent><p id=p>x</p>`);
+  await page.waitForTimeout(500);
+  expect((await leaks(page)).slice(before)).toEqual([]);
+  expect(said.filter((m) => /about:invalid/.test(m))).toEqual([]);
+  // What the policy refuses is told in the console, as before: its author should hear of it.
+  await place(page, "y", `<base href="${o}/leak/net-absent/"><link id=l rel=stylesheet href="https://example.com/refused.css"><p id=p>y</p>`);
+  await expect.poll(() => surface(page, "y").locator("#l").getAttribute("href")).toBe("about:invalid");
+  await page.waitForTimeout(300);
+  expect((await leaks(page)).slice(before)).toEqual([]);
+});
+
 test("without the host's grant nothing is fetched, whatever the document asks", async ({ page }) => {
   await open(page);
   const o = origin(page);

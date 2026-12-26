@@ -145,9 +145,19 @@ export class Resolver {
     // as defence in depth when the iframe carries `allow-scripts` (WebKit
     // bug 218086); `remember` keeps the program's value for `click` events.
     if ((el.localName === "a" || el.localName === "area") && n === "href") live = isScriptUrl(value) ? INVALID : value;
+    // A style sheet link that names a resource the host does not have, or
+    // not yet (SPEC §7.1), is given an empty href, which no browser loads.
+    // `about:invalid` there is a load the frame's policy refuses, a message
+    // in the console and an error for the link, in every document that links
+    // a sheet its program may send later. A resource of another type and a
+    // URL the network policy refuses keep `about:invalid`: that message is
+    // for the program's author.
+    const absent = live === INVALID && el.localName === "link" && n === "href" && names.size > 0 && ![...names].some((name) => this.store.has(name));
+    if (absent) live = "";
     try {
-      // WebKit keeps a stylesheet whose link goes on to a URL that fails.
-      if (live === INVALID && el.localName === "link" && n === "href") el.removeAttribute(name);
+      // WebKit keeps a stylesheet whose link goes on to a URL that fails,
+      // and so may any browser one whose link goes on to no URL.
+      if ((live === INVALID || absent) && el.localName === "link" && n === "href") el.removeAttribute(name);
       if (n === "xlink:href" && el.namespaceURI !== HTML_NS) el.setAttributeNS(XLINK_NS, name, live);
       else el.setAttribute(name, live);
     } catch {

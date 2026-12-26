@@ -859,7 +859,10 @@ test checks each one (`tests/e2e/hostile.spec.ts`):
    events. URL attributes resolve to `blob:` for `cid:`, stay as they are for
    `data:`, become absolute URLs where the network policy allows them (the
    page's grant and the document's request, both), and fail closed as
-   `about:invalid` for everything else. A document's `<base>` and
+   `about:invalid` for everything else. A stylesheet link to a resource the
+   host does not hold, which may come later, gets an empty `href` instead,
+   which no browser loads: nothing is asked for and nothing refused until
+   the resource is there. A document's `<base>` and
    `<meta name="hotty-network">` are read before they are removed.
 2. **The iframe:**
    - `sandbox="allow-same-origin allow-forms"`: no scripts, popups or
