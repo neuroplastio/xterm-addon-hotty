@@ -193,6 +193,54 @@ test("a stylesheet resource that arrives after the document restyles it", async 
   await expect(p).toHaveCSS("color", "rgb(0, 128, 0)");
 });
 
+test("a new document keeps what is the same in its head, in its own order, and a resource sent again still restyles it", async ({ page }) => {
+  await send(page, { a: "res", id: "theme", type: "text/css", q: "2" }, "#p { color: rgb(255, 0, 0) }");
+  await send(page, { a: "res", id: "more", type: "text/css", q: "2" }, "#p { background-color: rgb(0, 0, 255) }");
+  const [link, style] = ["<link rel=stylesheet href=cid:theme>", "<style>#p { text-indent: 3px }</style>"];
+  await send(page, { a: "doc", s: "x", q: "2" }, `${link}${style}<p id=p>one</p>`);
+  await send(page, { a: "place", s: "x", c: "30", r: "3", q: "2" });
+  const p = surface(page, "x").locator("#p");
+  await expect(p).toHaveCSS("color", "rgb(255, 0, 0)");
+  // The program's elements of the head, each with the number it was given before, if it is the same element still.
+  const head = () =>
+    surface(page, "x").locator("head").evaluate((h) => {
+      const own = [...h.children].filter((el) => el.id !== "hotty-host" && el.localName !== "meta" && el.localName !== "base") as (Element & { was?: number })[];
+      const was = own.map((el) => `${el.localName} ${el.was ?? "new"}`);
+      for (const [i, el] of own.entries()) el.was = i;
+      return was;
+    });
+  expect(await head()).toEqual(["link new", "style new"]);
+  // The same head: both stay, whatever the body.
+  await send(page, { a: "doc", s: "x", q: "2" }, `${link}${style}<p id=p>two</p>`);
+  await expect(p).toHaveText("two");
+  expect(await head()).toEqual(["link 0", "style 1"]);
+  await expect(p).toHaveCSS("color", "rgb(255, 0, 0)");
+  await expect(p).toHaveCSS("text-indent", "3px");
+  // The resource again under its name: the link that stayed loads it.
+  await send(page, { a: "res", id: "theme", type: "text/css", q: "2" }, "#p { color: rgb(0, 128, 0) }");
+  await expect(p).toHaveCSS("color", "rgb(0, 128, 0)");
+  await send(page, { a: "doc", s: "x", q: "2" }, `${link}${style}<p id=p>three</p>`);
+  await expect(p).toHaveText("three");
+  expect(await head()).toEqual(["link 0", "style 1"]);
+  await expect(p).toHaveCSS("color", "rgb(0, 128, 0)");
+  // Another order, and one more: the order is the new document's, and what stays does not move.
+  await send(page, { a: "doc", s: "x", q: "2" }, `${style}<link rel=stylesheet href=cid:more>${link}<p id=p>four</p>`);
+  await expect(p).toHaveText("four");
+  expect(await head()).toEqual(["style 1", "link new", "link new"]);
+  await expect(p).toHaveCSS("color", "rgb(0, 128, 0)");
+  await expect(p).toHaveCSS("background-color", "rgb(0, 0, 255)");
+  // One taken out of the middle goes, and what is around it stays.
+  await send(page, { a: "doc", s: "x", q: "2" }, `${style}${link}<p id=p>five</p>`);
+  await expect(p).toHaveText("five");
+  expect(await head()).toEqual(["style 0", "link 2"]);
+  await expect(p).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  // The same once cleaned is not the same as written: the program's own spelling stands (SPEC §7.1).
+  await send(page, { a: "doc", s: "x", q: "2" }, `${style}<link rel=stylesheet href=CID:theme><p id=p>six</p>`);
+  await expect(p).toHaveText("six");
+  expect(await head()).toEqual(["style 0", "link new"]);
+  await expect(p).toHaveCSS("color", "rgb(0, 128, 0)");
+});
+
 test("identical resource resends keep image, stylesheet and font URLs", async ({ page }) => {
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "base64");
   const resources = [

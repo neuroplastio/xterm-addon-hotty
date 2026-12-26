@@ -51,6 +51,64 @@ test("images load when the host grants the origin and the document asks for it",
   expect(caps.net).toEqual({ "img-src": [o] });
 });
 
+test("a style sheet that a new document has too is not fetched again, and the document is never shown without it", async ({ page }) => {
+  await open(page, "?pty=0&net=style-src%20self");
+  const o = origin(page);
+  let fetched = 0;
+  // A slow one: what would be a moment without styles is 300 ms here.
+  await page.route("**/net-kept/style.css", async (route) => {
+    fetched++;
+    await new Promise((done) => setTimeout(done, 300));
+    await route.fulfill({ contentType: "text/css", headers: { "cache-control": "no-store" }, body: "#p { color: rgb(0, 128, 0) }" });
+  });
+  const doc = (text: string) => `<meta name="hotty-network" content="style-src ${o}"><link rel=stylesheet href="${o}/net-kept/style.css"><p id=p>${text}</p>`;
+  await place(page, "x", doc("one"));
+  const p = surface(page, "x").locator("#p");
+  await expect(p).toHaveCSS("color", "rgb(0, 128, 0)");
+  // From here on, every frame in which the paragraph is not styled counts.
+  type Counting = Window & { bare: number; counting: boolean };
+  await surface(page, "x").locator("body").evaluate((body) => {
+    const w = body.ownerDocument.defaultView as unknown as Counting;
+    w.bare = 0;
+    w.counting = true;
+    const tick = () => {
+      const el = body.querySelector("#p");
+      if (el && w.getComputedStyle(el).color !== "rgb(0, 128, 0)") w.bare++;
+      if (w.counting) w.requestAnimationFrame(tick);
+    };
+    w.requestAnimationFrame(tick);
+  });
+  await send(page, { a: "doc", s: "x", q: "2" }, doc("two"));
+  await expect(p).toHaveText("two");
+  await page.waitForTimeout(500);
+  const bare = await surface(page, "x").locator("body").evaluate((body) => {
+    const w = body.ownerDocument.defaultView as unknown as Counting;
+    w.counting = false;
+    return w.bare;
+  });
+  expect([bare, fetched]).toEqual([0, 1]);
+  await expect(p).toHaveCSS("color", "rgb(0, 128, 0)");
+});
+
+test("a style sheet that failed to load is asked for again by the same document sent again", async ({ page }) => {
+  await open(page, "?pty=0&net=style-src%20self");
+  const o = origin(page);
+  let asked = 0;
+  // The line is down the first time.
+  await page.route("**/net-again/style.css", (route) =>
+    ++asked === 1 ? route.abort("connectionfailed") : route.fulfill({ contentType: "text/css", headers: { "cache-control": "no-store" }, body: "#p { color: rgb(0, 128, 0) }" }));
+  const doc = `<meta name="hotty-network" content="style-src ${o}"><link rel=stylesheet href="${o}/net-again/style.css"><p id=p>text</p>`;
+  await place(page, "x", doc);
+  const p = surface(page, "x").locator("#p");
+  await expect.poll(() => asked).toBe(1);
+  // Time for the link to hear of it.
+  await page.waitForTimeout(300);
+  await expect(p).not.toHaveCSS("color", "rgb(0, 128, 0)");
+  await send(page, { a: "doc", s: "x", q: "2" }, doc);
+  await expect(p).toHaveCSS("color", "rgb(0, 128, 0)");
+  expect(asked).toBe(2);
+});
+
 test("without the host's grant nothing is fetched, whatever the document asks", async ({ page }) => {
   await open(page);
   const o = origin(page);

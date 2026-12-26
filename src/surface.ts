@@ -701,6 +701,8 @@ export class Surface {
   /** A changed linked resource may be unloaded for a frame before its
    * replacement applies. Fit and view check the replacement's layout. */
   private loadingStyles = new Map<HTMLLinkElement, string>();
+  /** The links whose style sheet did not load, until one does. */
+  private failedStyles = new WeakSet<Element>();
   private fitRows: number | null = null;
   /** The height may have changed since the last check. */
   private fitDirty = false;
@@ -829,13 +831,7 @@ export class Surface {
     const ours = this.doc.head.querySelector("base");
     if (ours && ours.getAttribute("href") !== this.base) ours.setAttribute("href", this.base);
     this.resolver.adopt(parsed.documentElement);
-    const head = this.doc.head;
-    for (const n of Array.from(head.childNodes)) {
-      const el = n as Element;
-      const ours = el.nodeType === 1 && (el.id === "hotty-host" || el.localName === "meta" || el.localName === "base");
-      if (!ours) n.remove();
-    }
-    head.append(...Array.from(parsed.head.childNodes));
+    this.adoptHead(Array.from(parsed.head.childNodes));
     this.copyAttributes(parsed.documentElement, this.doc.documentElement);
     this.copyAttributes(parsed.body, this.doc.body);
     this.editDocument(() => this.doc.body.replaceChildren(...Array.from(parsed.body.childNodes)));
@@ -851,6 +847,55 @@ export class Surface {
     // A new document sends a view once it is laid out (SPEC §9.5).
     this.viewSent = null;
     this.relayout();
+  }
+
+  /** The head becomes `next`, a new document's, cleaned already. What is
+   * equal to what the last document had there stays the element it is: a
+   * style sheet that stays is not loaded again, and its styles hold while
+   * the body changes. One that stays never leaves the document, which would
+   * load it again, so it stays only where the order allows; the rest is
+   * taken away and the new put between, in the document's order. A link
+   * whose sheet did not load does not stay: the new one tries again, as
+   * every new document's did. */
+  private adoptHead(next: Node[]) {
+    const head = this.doc.head;
+    const hosts = (n: Node) => {
+      const el = n as Element;
+      return el.nodeType === 1 && (el.id === "hotty-host" || el.localName === "meta" || el.localName === "base");
+    };
+    const all = Array.from(head.childNodes);
+    // The program's own follow the host's: one before any of the host's goes.
+    const tail = all.findLastIndex(hosts) + 1;
+    const old = all.filter((n) => !hosts(n));
+    const kept = new Set<Node>();
+    let from = old.findIndex((n) => all.indexOf(n) >= tail);
+    const order = next.map((n) => {
+      for (let i = from; i >= 0 && i < old.length; i++) {
+        if (this.failedStyles.has(old[i] as Element) || !this.same(old[i]!, n)) continue;
+        from = i + 1;
+        kept.add(old[i]!);
+        return old[i]!;
+      }
+      return n;
+    });
+    for (const n of old) if (!kept.has(n)) n.remove();
+    let before: Node | null = null;
+    for (const n of order.reverse()) {
+      if (!kept.has(n)) head.insertBefore(n, before);
+      before = n;
+    }
+  }
+
+  /** Whether two cleaned nodes are equal as they are live, and as the
+   * program wrote them. */
+  private same(a: Node, b: Node): boolean {
+    if (!a.isEqualNode(b)) return false;
+    const written = (n: Node) => {
+      const copy = n.cloneNode(true);
+      this.resolver.unresolve(n, copy);
+      return copy;
+    };
+    return written(a).isEqualNode(written(b));
   }
 
   /** A delta (SPEC §6.1): its ops in order, as one unit, and the first that
@@ -3967,7 +4012,11 @@ export class Surface {
     // An image or a stylesheet that loads late, a resource's or one fetched
     // from the network (SPEC §7.1, §7.2), and a font: the height may change.
     const resourceSettled = (e: Event) => {
-      if (e.target && isElement(e.target) && e.target.localName === "link") this.loadingStyles.delete(e.target as HTMLLinkElement);
+      if (e.target && isElement(e.target) && e.target.localName === "link") {
+        this.loadingStyles.delete(e.target as HTMLLinkElement);
+        if (e.type === "error") this.failedStyles.add(e.target);
+        else this.failedStyles.delete(e.target);
+      }
       this.relayout();
     };
     d.addEventListener("load", resourceSettled, true);
