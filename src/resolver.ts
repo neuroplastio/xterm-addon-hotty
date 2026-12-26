@@ -24,8 +24,14 @@ export class Resolver {
   private orig = new WeakMap<Element, Map<string, string>>();
   /** The program's text of each `<style>` whose CSS names a resource. */
   private css = new WeakMap<Element, string>();
-  /** Elements that name resources, and which. */
-  private refs = new Map<Element, Set<string>>();
+  /** Elements that name resources, and which. Held weakly, as everything
+   * here is: an element that has left its document goes with its tree as
+   * soon as nothing else holds it, not when the next resource arrives. */
+  private refs = new WeakMap<Element, Set<string>>();
+  /** The elements in `refs`, to go through when a resource changes. */
+  private named = new Set<WeakRef<Element>>();
+  /** The size of `named` at which those whose element is gone are cleared out. */
+  private clearAt = 64;
   /** Attributes the host set and the program did not write (a detached
    * surface's `disabled`, SPEC §5.5): live, never reported. */
   private own = new WeakMap<Element, Set<string>>();
@@ -212,14 +218,18 @@ export class Resolver {
    * whether anything did. */
   refresh(names: Set<string>, loading: (link: HTMLLinkElement, href: string) => void): boolean {
     let any = false;
-    for (const [el, uses] of Array.from(this.refs)) {
-      if (!el.isConnected) {
-        this.refs.delete(el);
+    for (const ref of Array.from(this.named)) {
+      const el = ref.deref();
+      const uses = el && this.refs.get(el);
+      if (!el || !uses || !el.isConnected) {
+        this.named.delete(ref);
+        if (el) this.refs.delete(el);
         continue;
       }
       if (![...uses].some((u) => names.has(u))) continue;
       any = true;
-      this.refs.delete(el);
+      // What it names now is what resolving it again finds.
+      uses.clear();
       const o = this.orig.get(el);
       if (o) for (const [attr, value] of Array.from(o)) {
         const before = el.getAttribute(attr);
@@ -255,9 +265,18 @@ export class Resolver {
   }
 
   private track(el: Element, names: Set<string>) {
-    const uses = this.refs.get(el) ?? new Set<string>();
+    let uses = this.refs.get(el);
+    if (!uses) {
+      this.refs.set(el, (uses = new Set<string>()));
+      this.named.add(new WeakRef(el));
+      // A program may send its resources once and documents for hours:
+      // nothing but this clears the refs of elements that are gone.
+      if (this.named.size >= this.clearAt) {
+        for (const ref of this.named) if (!ref.deref()) this.named.delete(ref);
+        this.clearAt = Math.max(64, this.named.size * 2);
+      }
+    }
     for (const n of names) uses.add(n);
-    this.refs.set(el, uses);
   }
 }
 
