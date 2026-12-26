@@ -25,6 +25,9 @@ export interface StageHost {
   pressed(): void;
   /** Whether a mouse gesture that began on the cells is under way. */
   cellsHeld(): boolean;
+  /** A press with Alt held on the stage, a move of its gesture or its
+   * release (SPEC §9.2): the same on the cells beneath. */
+  cells(kind: "down" | "move" | "up", e: PointerEvent, button: number): void;
   /** The terminal's background. */
   background(): string;
 }
@@ -133,6 +136,10 @@ export class MotionStage {
   private quietUntil = 0;
   private burst: Burst | null = null;
   private drag: Drag | null = null;
+  /** A press the program has, to its release (SPEC §9.2): its pointer, its
+   * button and its newest event, which says where a release is that the
+   * browser tells no place of. */
+  private passed: { pointer: number; button: number; last: PointerEvent } | null = null;
   private pointers = new Map<number, Point>();
 
   constructor(host: StageHost) {
@@ -378,6 +385,9 @@ export class MotionStage {
   /** The motion is over: the sources stay. */
   end() {
     this.forgo();
+    // The stage goes under a press the program has: it is released here,
+    // since no release may reach a stage that is gone.
+    this.passedUp();
     if (this.placed === null) return;
     this.stop();
     this.thaw();
@@ -758,7 +768,23 @@ export class MotionStage {
     // The browser makes no mouse events of it, which would focus the page.
     e.preventDefault();
     this.host.pressed();
-    if (!this.ready() || this.pointers.size >= 2 || (e.button !== 0 && !(e.button === 1 && this.plan!.camera))) return;
+    // A mouse's or a pen's press with Alt held is the program's (SPEC
+    // §9.2), never the stage's: a press on the cells beneath, with every
+    // move and the release, wherever the pointer goes. The press decides,
+    // and Alt let go later changes nothing. A finger's is the stage's
+    // whatever the keys.
+    if (e.altKey && e.pointerType !== "touch" && !this.drag && !this.passed) {
+      this.tooltip("");
+      this.passed = { pointer: e.pointerId, button: e.button, last: e };
+      try {
+        this.root.setPointerCapture(e.pointerId);
+      } catch {
+        /* the browser routes a pressed mouse here anyway */
+      }
+      this.host.cells("down", e, e.button);
+      return;
+    }
+    if (this.passed || !this.ready() || this.pointers.size >= 2 || (e.button !== 0 && !(e.button === 1 && this.plan!.camera))) return;
     if (this.burst) this.back(this.burst.action, 0);
     this.tooltip("");
     const caught = this.coast !== 0;
@@ -784,6 +810,22 @@ export class MotionStage {
     }
   }
 
+  /**
+   * The program's press (SPEC §9.2) is over: released at `e`, or, with
+   * none, where it was last, because its pointer was lost or the stage
+   * ends under it. The cells hear one release, so that the terminal holds
+   * no button; a release the browser brings later finds nothing to end.
+   */
+  private passedUp(e?: PointerEvent) {
+    const p = this.passed;
+    if (!p) return;
+    this.passed = null;
+    if (this.root.hasPointerCapture(p.pointer)) this.root.releasePointerCapture(p.pointer);
+    const { clientX, clientY, screenX, screenY, altKey, ctrlKey, shiftKey, metaKey, pointerId, pointerType } = p.last;
+    const at = { clientX, clientY, screenX, screenY, altKey, ctrlKey, shiftKey, metaKey, pointerId, pointerType };
+    this.host.cells("up", e ?? new PointerEvent("pointerup", { ...at, button: p.button, buttons: 0 }), p.button);
+  }
+
   /** Draws the view under the pointer as carried by it. */
   private lift(d: Drag, x: number, y: number) {
     const base = this.project(this.plan!);
@@ -793,6 +835,12 @@ export class MotionStage {
   }
 
   private move(e: PointerEvent) {
+    if (this.passed) {
+      if (this.passed.pointer !== e.pointerId) return;
+      this.passed.last = e;
+      this.host.cells("move", e, this.passed.button);
+      return;
+    }
     const at = this.point(e);
     const d = this.drag;
     if (!d) {
@@ -838,6 +886,7 @@ export class MotionStage {
   }
 
   private up(e: PointerEvent) {
+    if (this.passed?.pointer === e.pointerId) return this.passedUp(e);
     const d = this.drag;
     if (!d || !this.pointers.has(e.pointerId)) return;
     const at = this.point(e);
@@ -864,6 +913,7 @@ export class MotionStage {
   }
 
   private lost(e: PointerEvent) {
+    if (this.passed?.pointer === e.pointerId) return this.passedUp();
     if (this.pointers.has(e.pointerId)) this.rollback();
   }
 

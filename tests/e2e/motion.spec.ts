@@ -5,7 +5,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { float, Writer, type Body } from "../../src/msgpack.ts";
 import type { Float } from "../../src/msgpack.ts";
-import { cell, delta, open, send, surface, take, write } from "./helpers.ts";
+import { cell, delta, mouseReports, open, send, surface, take, write } from "./helpers.ts";
 
 const stage = (page: Page) => page.locator(".hotty-motion");
 const copies = (page: Page, s: string) => page.locator(`.hotty-motion > .hotty-surface[data-surface="${s}"]`);
@@ -631,4 +631,161 @@ test("a frame in synchronized output is the cells, their placement and the plan 
   await expect.poll(() => answers(page)).toEqual(["ok"]);
   expect(await over(page, 5 * w, 2.5 * h)).toBe("cells");
   expect(await over(page, 2 * w, 2.5 * h)).toBe("stage");
+});
+
+// SPEC §9.2: a press with Alt held is the program's, never a surface's,
+// wherever it lands; a stage is a surface. Mouse and pen only.
+test.describe("a press with Alt held on a stage", () => {
+  const VIEWS = [{ id: "a", src: "one", r: [100, 100, 100, 100], world: true, hit: { tap: "in" } }];
+
+  /** A camera over one view that takes a tap, with mouse reporting on. */
+  async function scene(page: Page) {
+    const { w, h } = await start(page);
+    await write(page, "\x1b[?1002h\x1b[?1006h");
+    await plan(page, 4, { camera: [0, 0, float(1)], views: VIEWS });
+    const o = (await stage(page).boundingBox())!;
+    const at = (x: number, y: number) => `${Math.floor(x / w) + 1};${Math.floor(y / h) + 1}`;
+    return { o, at };
+  }
+  const camera = (page: Page) => page.evaluate(() => window.hotty.addon.motionCamera);
+  const stageEvents = async (page: Page) => {
+    const got = await take(page);
+    return { raw: got.raw, events: got.msgs.filter((m) => m.get("e") === "motion" || m.get("e") === "camera").map((m) => m.get("e")) };
+  };
+
+  test("a mouse's is a press on the cells beneath, to its release: no pan, no tap, and the keyboard stays the terminal's", async ({ page }) => {
+    const { o, at } = await scene(page);
+    await page.keyboard.down("Alt");
+    await page.mouse.move(o.x + 300, o.y + 200);
+    await page.mouse.down();
+    await page.mouse.move(o.x + 340, o.y + 220, { steps: 4 });
+    // The press decides: Alt let go, the gesture is still the program's.
+    await page.keyboard.up("Alt");
+    await page.mouse.move(o.x + 360, o.y + 240, { steps: 2 });
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+    let got = await stageEvents(page);
+    expect(got.events).toEqual([]);
+    expect(await camera(page)).toEqual([0, 0, 1]);
+    // Button 0 with Alt (8); motion adds 32. A release ends in `m`.
+    expect(got.raw).toContain(`\x1b[<8;${at(300, 200)}M`);
+    expect(got.raw).toContain(`\x1b[<40;${at(340, 220)}M`);
+    expect(got.raw).toContain(`\x1b[<32;${at(360, 240)}M`);
+    expect(got.raw).toMatch(new RegExp(`\\x1b\\[<0;${at(360, 240)}m$`));
+    await expect.poll(() => page.evaluate(() => document.activeElement?.className ?? "")).toContain("xterm-helper-textarea");
+    // On the view that takes a tap: no action, and the report.
+    await page.keyboard.down("Alt");
+    await page.mouse.click(o.x + 150, o.y + 150);
+    // Another button: the middle one, which without Alt pans.
+    await page.mouse.move(o.x + 300, o.y + 200);
+    await page.mouse.down({ button: "middle" });
+    await page.mouse.move(o.x + 340, o.y + 220, { steps: 4 });
+    await page.mouse.up({ button: "middle" });
+    await page.keyboard.up("Alt");
+    await page.waitForTimeout(250);
+    got = await stageEvents(page);
+    expect(got.events).toEqual([]);
+    expect(await camera(page)).toEqual([0, 0, 1]);
+    expect(got.raw).toContain(`\x1b[<8;${at(150, 150)}M\x1b[<8;${at(150, 150)}m`);
+    expect(got.raw).toContain(`\x1b[<9;${at(300, 200)}M`);
+    expect(got.raw).toContain(`\x1b[<9;${at(340, 220)}m`);
+    // Without Alt the stage has its press again.
+    await grab(page, 300, 200, 40, 20);
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+    got = await stageEvents(page);
+    expect(got.events).toContain("camera");
+    expect(mouseReports(got.raw)).toEqual([]);
+    expect((await camera(page))!.slice(0, 2)).not.toEqual([0, 0]);
+  });
+
+  /** Alt and a drag from (300, 200) to (340, 220), the button still held. */
+  async function held(page: Page, o: { x: number; y: number }) {
+    await page.keyboard.down("Alt");
+    await page.mouse.move(o.x + 300, o.y + 200);
+    await page.mouse.down();
+    await page.mouse.move(o.x + 340, o.y + 220, { steps: 4 });
+    await take(page);
+  }
+
+  /** The button let go where there is no stage any more, then a stage
+   * anew, in the same page: whether a press without Alt is its own. */
+  async function next(page: Page) {
+    await page.mouse.up();
+    await page.keyboard.up("Alt");
+    await page.waitForTimeout(100);
+    const late = (await take(page)).raw;
+    await write(page, "\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[H");
+    await send(page, { a: "q", v: "0.11,0.12,0.13" });
+    await send(page, { a: "doc", s: "scene" }, "<p id=own>the stage's own</p>");
+    await send(page, { a: "doc", s: "one", source: "scene", c: "20", r: "10" }, `<body style="margin:0"><p id=p>one</p>`);
+    await take(page);
+    expect(await plan(page, 4, { camera: [0, 0, float(1)], views: VIEWS })).toBe("ok");
+    await grab(page, 300, 200, 40, 20);
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+    const got = await stageEvents(page);
+    expect(got.events).toContain("camera");
+    expect(mouseReports(got.raw)).toEqual([]);
+    return late;
+  }
+  const releases = (raw: string) => [...raw.matchAll(/\x1b\[<\d+;(\d+;\d+)m/g)].map((m) => m[1]);
+
+  for (const [way, go] of [
+    ["a=del", (page) => send(page, { a: "del", s: "scene" })],
+    ["a=del of everything", (page) => send(page, { a: "del" })],
+    ["a=hide", (page) => send(page, { a: "hide", s: "scene" })],
+    ["a plain placement", (page) => send(page, { a: "place", s: "scene", c: "30", r: "5" })],
+    ["leaving the alternate screen", (page) => write(page, "\x1b[?1049l")],
+    ["a session in 0.12", (page) => send(page, { a: "q", v: "0.12" })],
+  ] as [string, (page: Page) => Promise<void>][]) {
+    test(`the stage ends under it by ${way}: the program hears one release, there, and the next stage has its presses`, async ({ page }) => {
+      const { o, at } = await scene(page);
+      await held(page, o);
+      await go(page);
+      await page.waitForTimeout(100);
+      expect(releases((await take(page)).raw)).toEqual([at(340, 220)]);
+      // The release the browser brings later ends nothing twice.
+      expect(releases(await next(page))).toEqual([]);
+    });
+  }
+
+  test("a terminal reset under it: the program hears no release, as from a surface, and the next stage has its presses", async ({ page }) => {
+    const { o } = await scene(page);
+    await held(page, o);
+    await write(page, "\x1bc");
+    await page.waitForTimeout(100);
+    expect(releases((await take(page)).raw)).toEqual([]);
+    expect(releases(await next(page))).toEqual([]);
+  });
+
+  test("a pen's is the program's too, and a finger's is the stage's whatever the keys", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "CDP pen and touch screen");
+    const { o, at } = await scene(page);
+    const cdp = await page.context().newCDPSession(page);
+    const ALT = 1;
+    const pen = (type: string, x: number, y: number, held: boolean) =>
+      cdp.send("Input.dispatchMouseEvent", { type: type as "mousePressed", x: o.x + x, y: o.y + y, button: "left", buttons: held ? 1 : 0, clickCount: 1, modifiers: ALT, pointerType: "pen" });
+    await pen("mouseMoved", 300, 200, false);
+    await pen("mousePressed", 300, 200, true);
+    for (const k of [1, 2, 3, 4]) await pen("mouseMoved", 300 + k * 10, 200 + k * 5, true);
+    await pen("mouseReleased", 340, 220, false);
+    await page.waitForTimeout(250);
+    let got = await stageEvents(page);
+    expect(got.events).toEqual([]);
+    expect(await camera(page)).toEqual([0, 0, 1]);
+    expect(got.raw).toContain(`\x1b[<8;${at(300, 200)}M`);
+    expect(got.raw).toMatch(new RegExp(`\\x1b\\[<8;${at(340, 220)}m$`));
+    // A finger, with Alt held: the stage pans.
+    const touch = (type: string, x?: number, y?: number) =>
+      cdp.send("Input.dispatchTouchEvent", { type: type as "touchStart", modifiers: ALT, touchPoints: x === undefined ? [] : [{ id: 1, x: o.x + x, y: o.y + y! }] });
+    await touch("touchStart", 300, 200);
+    for (const k of [1, 2, 3, 4]) await touch("touchMove", 300 + k * 10, 200 + k * 5);
+    await touch("touchEnd");
+    await page.waitForTimeout(400);
+    got = await stageEvents(page);
+    expect(got.events).toContain("camera");
+    expect(mouseReports(got.raw)).toEqual([]);
+    expect((await camera(page))!.slice(0, 2)).not.toEqual([0, 0]);
+  });
 });

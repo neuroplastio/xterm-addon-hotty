@@ -326,6 +326,8 @@ export class HottyAddon implements ITerminalAddon {
   private term!: Terminal;
   /** The motion stage and its sources (SPEC §5.6), once a program has one. */
   private motion: MotionStage | null = null;
+  /** A terminal reset (RIS) is taking the surfaces away. */
+  private resetting = false;
   /** The cells surfaces (SPEC §5.6), and where each is placed. */
   private readonly grids = new Map<string, Grid | null>();
   /** The sources (SPEC §5.6) whose surfaces are not made yet. */
@@ -549,7 +551,9 @@ export class HottyAddon implements ITerminalAddon {
         // the touch under way (SPEC §9.13).
         this.zonesOn = false;
         this.discardZones();
+        this.resetting = true;
         this.reset();
+        this.resetting = false;
         this.alternateScroll = false;
         this.clearPaste();
         this.cellHold = null;
@@ -1222,6 +1226,17 @@ export class HottyAddon implements ITerminalAddon {
         this.term.focus();
       },
       cellsHeld: () => this.cellHold !== null,
+      // As from a surface: the primary button is xterm.js's own press on
+      // the cells, another is its report.
+      cells: (kind, e, button) => {
+        // A reset takes the stage from under the press: the program hears
+        // no release then, as it hears none from a surface, and xterm.js
+        // lets go of the button with the mouse mode. Where it reads no
+        // mouse, the terminal's own selection still ends.
+        if (this.resetting && this.term.modes.mouseTrackingMode !== "none") return;
+        if (button === 0) this.pressCells(kind, e, e.clientX, e.clientY);
+        else this.reportMouse(kind, e, e.clientX, e.clientY, button, true);
+      },
       background: () => palette(this.term.options.theme).bg,
     });
     this.spares(this.motion.layer, SPARE_SOURCES);
