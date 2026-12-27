@@ -294,3 +294,63 @@ test.describe("a touch scroll under way", () => {
     expect(await marks(page)).toEqual(["box", "pre"]);
   });
 });
+
+// --- A style sheet that arrives after the document ------------------------
+
+test.describe("a style sheet that loads after its document", () => {
+  const BOXES = `<style>body{margin:0} div{height:20px}</style><div id=x>x</div><div id=y>y</div><div id=z>z</div>`;
+
+  /** The marks once they are `want`, and that they are what is owed. */
+  async function come(page: Page, want: string[]) {
+    await expect.poll(() => marks(page)).toEqual(want);
+    await agree(page, want);
+  }
+
+  test("marks what it makes scroll with no delta after it: a resource that was there, one sent later, one replaced, one deleted", async ({ page }) => {
+    await open(page, "?pty=0");
+    await send(page, { a: "res", id: "there", type: "text/css", q: "2" }, "#x { overflow: auto }");
+    await send(page, { a: "doc", s: "s", scroll: "1", q: "2" }, `<link rel=stylesheet href=cid:there><link rel=stylesheet href=cid:late>${BOXES}`);
+    await send(page, { a: "place", s: "s", c: "30", r: "6", q: "2" });
+    // The sheet is the document's only a moment after the document is.
+    await come(page, ["x"]);
+    await send(page, { a: "res", id: "late", type: "text/css", q: "2" }, "#y { overflow-x: scroll }");
+    await come(page, ["x", "y"]);
+    // Replaced: what the old one marked goes, what the new one makes scroll comes.
+    await send(page, { a: "res", id: "there", type: "text/css", q: "2" }, "#x { overflow: hidden } #z { overflow-y: auto }");
+    await come(page, ["y", "z"]);
+    // Deleted: its link waits again, and nothing loads or fails to say so.
+    await send(page, { a: "del", id: "late", q: "2" });
+    await come(page, ["z"]);
+    await send(page, { a: "res", id: "late", type: "text/css", q: "2" }, "#y { overflow-x: scroll }");
+    await come(page, ["y", "z"]);
+  });
+
+  test("so does a sheet a style element imports, and one a delta's link brings", async ({ page }) => {
+    await open(page, "?pty=0");
+    await send(page, { a: "res", id: "inner", type: "text/css", q: "2" }, "#x { overflow: auto }");
+    await send(page, { a: "res", id: "outer", type: "text/css", q: "2" }, `@import "cid:inner"; #y { overflow: scroll }`);
+    await send(page, { a: "doc", s: "s", scroll: "1", q: "2" }, `<style>@import "cid:inner";</style>${BOXES}`);
+    await send(page, { a: "place", s: "s", c: "30", r: "6", q: "2" });
+    await come(page, ["x"]);
+    await send(page, { a: "res", id: "inner", type: "text/css", q: "2" }, "#z { overflow: auto }");
+    await come(page, ["z"]);
+    // A link added by a delta loads after the delta's own look at the marks.
+    await send(page, { a: "doc", s: "s", scroll: "1", q: "2" }, `${BOXES}<p id=p></p>`);
+    await come(page, []);
+    await delta(page, { s: "s" }, { op: "inner", t: "p", v: `<link rel=stylesheet href=cid:outer>` });
+    await come(page, ["y", "z"]);
+  });
+
+  test("one from the network marks when it has loaded, and what it marked goes when the sheet that replaces it fails", async ({ page }) => {
+    await open(page, "?pty=0&net=style-src%20self");
+    const o = new URL(page.url()).origin;
+    await page.route("**/clip-net/good.css", (route) => route.fulfill({ contentType: "text/css", headers: { "cache-control": "no-store" }, body: "#x { overflow: auto }" }));
+    await page.route("**/clip-net/bad.css", (route) => route.abort("connectionfailed"));
+    await send(page, { a: "doc", s: "s", scroll: "1", q: "2" }, `<meta name="hotty-network" content="style-src ${o}"><link id=l rel=stylesheet href="${o}/clip-net/good.css">${BOXES}`);
+    await send(page, { a: "place", s: "s", c: "30", r: "6", q: "2" });
+    await come(page, ["x"]);
+    await delta(page, { s: "s" }, { op: "attr", t: "l", k: "href", v: `${o}/clip-net/bad.css` });
+    await come(page, []);
+    await expect(surface(page, "s").locator("#x")).toHaveCSS("overflow-x", "visible");
+  });
+});

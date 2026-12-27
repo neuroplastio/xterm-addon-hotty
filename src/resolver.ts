@@ -215,8 +215,10 @@ export class Resolver {
   }
 
   /** Re-resolves everything that names one of `names` (a resource changed);
-   * whether anything did. */
-  refresh(names: Set<string>, loading: (link: HTMLLinkElement, href: string) => void): boolean {
+   * whether anything did. `sheet`: a style sheet's source changed, a
+   * link's or one a style element imports; `href` is where a link loads it
+   * from now, null where it loads nothing or is no link. */
+  refresh(names: Set<string>, sheet: (el: Element, href: string | null) => void): boolean {
     let any = false;
     for (const ref of Array.from(this.named)) {
       const el = ref.deref();
@@ -235,10 +237,13 @@ export class Resolver {
         const before = el.getAttribute(attr);
         this.set(el, attr, value);
         const after = el.getAttribute(attr);
-        if (el.localName === "link" && attr === "href" && after?.startsWith("blob:") && after !== before) loading(el as HTMLLinkElement, after);
+        if (el.localName === "link" && attr === "href" && after !== before) sheet(el, after?.startsWith("blob:") ? after : null);
       }
       const css = this.css.get(el);
-      if (css !== undefined) this.setCss(el, css);
+      if (css !== undefined) {
+        this.setCss(el, css);
+        if (/@import/i.test(css)) sheet(el, null);
+      }
     }
     return any;
   }

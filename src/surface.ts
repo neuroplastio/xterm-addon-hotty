@@ -1044,8 +1044,9 @@ export class Surface {
    * (SPEC §5.3): no scrollbar, and nothing the user does scrolls it. CSS
    * cannot select by a computed value, so the addon reads it, with its own
    * rule off (`UNCLIPPED`), each time the document or its style may have
-   * changed: a document, a delta, the host stylesheet. Style only, no
-   * layout, and only for a document with `scroll` of 1 or 2.
+   * changed: a document, a delta, the host stylesheet, a style sheet that
+   * has loaded, failed or lost its resource. Style only, no layout, and
+   * only for a document with `scroll` of 1 or 2.
    *
    * The rule goes off only where an element is marked: with none, every
    * element shows the document's own value as it is, and nothing is
@@ -1127,11 +1128,20 @@ export class Surface {
     this.emit("fit", "", { r: rows });
   }
 
-  /** A resource changed (`a=res`, `a=del`): what names it resolves again. */
+  /** A resource changed (`a=res`, `a=del`): what names it resolves again.
+   * Where that is a style sheet, the marks are read again now (`clip`): a
+   * link whose resource is gone loads nothing, so nothing would say that
+   * its rules are. One that loads is read once more when it has
+   * (`listen`). An image or a font changes no element's overflow. */
   refresh(names: Set<string>) {
-    if (this.resolver.refresh(names, (link, href) => {
-      if (!link.hasAttribute("disabled")) this.loadingStyles.set(link, href);
-    })) this.relayout();
+    let sheets = false;
+    if (this.resolver.refresh(names, (el, href) => {
+      sheets = true;
+      if (href !== null && !el.hasAttribute("disabled")) this.loadingStyles.set(el as HTMLLinkElement, href);
+    })) {
+      if (sheets) this.clip();
+      this.relayout();
+    }
   }
 
   private stylesLoading(): boolean {
@@ -4019,11 +4029,19 @@ export class Surface {
     // An image or a stylesheet that loads late, a resource's or one fetched
     // from the network (SPEC §7.1, §7.2), and a font: the height may change.
     const resourceSettled = (e: Event) => {
-      if (e.target && isElement(e.target) && e.target.localName === "link") {
-        this.loadingStyles.delete(e.target as HTMLLinkElement);
-        if (e.type === "error") this.failedStyles.add(e.target);
-        else this.failedStyles.delete(e.target);
+      const el = e.target && isElement(e.target) ? e.target : null;
+      if (el?.localName === "link") {
+        this.loadingStyles.delete(el as HTMLLinkElement);
+        if (e.type === "error") this.failedStyles.add(el);
+        else this.failedStyles.delete(el);
       }
+      // A style sheet is the document's from here, or its last one is gone
+      // for good: what scrolls may have changed, with no delta to say so
+      // (SPEC §5.3). A link's, and what a style element imports: its own
+      // rules were the document's when it was, and the host's style element
+      // says it has loaded each time it is written. A sheet's own imports
+      // load before its link says it has.
+      if (el?.localName === "link" || (el?.localName === "style" && /@import/i.test(this.resolver.cssOf(el)))) this.clip();
       this.relayout();
     };
     d.addEventListener("load", resourceSettled, true);
