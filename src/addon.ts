@@ -2248,11 +2248,58 @@ export class HottyAddon implements ITerminalAddon {
       } });
     }
     const screen = () => el.querySelector(".xterm-screen");
+    {
+      // Where a finger's long press is the secondary button, the browser's
+      // own menu for it is not shown as well, and xterm.js makes nothing of
+      // it. A browser asks for its menu before our time, after it, or only
+      // at the lift. So one that comes for a touch already taken as a long
+      // press is stopped whatever the cell holds by then: the program has
+      // heard the press and may have drawn its own menu over the link. Any
+      // other is stopped where the long press would be taken. Not every
+      // browser says what kind of pointer asked: a menu with no kind, asked
+      // for while a finger is on the cells or after a long press, is the
+      // finger's. A mouse or a pen presses before it asks for a menu, which
+      // a finger's menu does not: that press ends what the long press left,
+      // so that its own menu is never taken for the finger's.
+      const menu = (e: MouseEvent) => {
+        const t = e.target;
+        const kind = (e as PointerEvent).pointerType;
+        const pressed = !!this.cellTouch?.longPressed;
+        if (kind !== "touch" && (kind || !(pressed || this.cellTouch?.touching))) return;
+        if (!pressed) {
+          if (!(t instanceof Node) || !screen()?.contains(t) || this.layer?.contains(t) || this.motion?.contains(t)) return;
+          if (!this.longPressLink(e.clientX, e.clientY, e.altKey)) return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+      };
+      const other = (e: PointerEvent) => {
+        if (e.pointerType !== "touch") this.cellTouch?.forget();
+      };
+      el.addEventListener("contextmenu", menu, true);
+      el.addEventListener("pointerdown", other, { capture: true, passive: true });
+      this.disposables.push({
+        dispose: () => {
+          el.removeEventListener("contextmenu", menu, true);
+          el.removeEventListener("pointerdown", other, true);
+        },
+      });
+    }
     this.cellTouch = new Touch(
       el,
       el.ownerDocument.defaultView!,
       {
         scroll: (dx, dy, x, y) => this.forwardWheel(new WheelEvent("wheel", { deltaX: dx, deltaY: dy, deltaMode: 0 }), x, y),
+        longPress: (x, y, begin) => {
+          if (!this.longPressLink(x, y, begin.altKey)) return false;
+          // The program knows a finger's press from a mouse's by the
+          // pointer's kind, told before the press.
+          this.pointerKind("touch");
+          const keys = { altKey: false, ctrlKey: begin.ctrlKey, metaKey: begin.metaKey, shiftKey: false, screenX: 0, screenY: 0, detail: 1 };
+          this.pressCells("down", { ...keys, buttons: 2 }, x, y, 2);
+          this.pressCells("up", { ...keys, buttons: 0 }, x, y, 2);
+          return true;
+        },
         // A tap is the press and release a click would make: xterm.js
         // reports them to the program as it reports a mouse.
         tap: (x, y, e) => {
@@ -2302,6 +2349,27 @@ export class HottyAddon implements ITerminalAddon {
     const { shiftKey, ctrlKey, metaKey } = e;
     link.activate(new MouseEvent("mouseup", { clientX: x, clientY: y, button: 0, buttons: 0, shiftKey, ctrlKey, metaKey, bubbles: true, cancelable: true, view: t.element!.ownerDocument.defaultView }));
     return true;
+  }
+
+  /**
+   * Whether a finger that has rested at a point of the page is a long press
+   * the host takes: on a cell that holds an OSC 8 link, while the program
+   * reads the mouse and the screen is shown. It is then the mouse's
+   * secondary button, pressed and released on that cell, which xterm.js
+   * reports in the program's mode and encoding: the program opens its menu
+   * for the link. SPEC §9.6 leaves a long press to the host, in an area the
+   * program named too. On any other cell a finger that rests is what it
+   * was, and one that moves after it still swipes. Not with Alt held, whose
+   * press is the program's (§9.2).
+   */
+  private longPressLink(x: number, y: number, altKey: boolean): boolean {
+    if (altKey) return false;
+    const t = this.term;
+    const buf = t.buffer.active;
+    if (t.modes.mouseTrackingMode === "none" || t.options.mouseEventsRequireAlt || buf.viewportY !== buf.baseY) return false;
+    const [col, row] = this.screenCell(x, y, false);
+    if (col < 0 || row < 0 || col >= t.cols || row >= t.rows) return false;
+    return this.linkAt(x, y, row) !== null;
   }
 
   /** A look for a cell's link is under way (`linkAt`): what its mouse

@@ -682,4 +682,194 @@ test.describe("a tap on a link in the cells", () => {
     await tap(f, 3, 6);
     expect((await asked(page)).map(([what, uri]) => [what, uri])).toEqual([["activate", URI]]);
   });
+
+  // A finger that rests on a link, while the program reads the mouse, is
+  // the mouse's secondary button on that cell: the program opens its menu
+  // for the link. SPEC §9.6 leaves a long press on the cells to the host.
+  // On every other cell a finger that rests is what it was.
+  test.describe("and a long press on it", () => {
+    const READS = "\x1b[?1002h\x1b[?1006h";
+    /** Longer than a long press takes. */
+    const rest = (page: Page) => page.waitForTimeout(650);
+    /** The secondary button pressed and released on the cell [6, 4]. */
+    const SECONDARY = "\x1b[<2;7;5M\x1b[<2;7;5m";
+
+    for (const [name, modes] of [["presses and drags (1002)", READS], ["every motion (1003)", "\x1b[?1003h\x1b[?1006h"]] as const) {
+      test(`is the secondary button, pressed and released on that cell; a move after it and the lift send nothing, and nothing is opened: it reads ${name}`, async ({ page, browserName }) => {
+        await linked(page, modes);
+        await handler(page);
+        const f = new Finger(page, browserName);
+        await f.down(6, 4);
+        await rest(page);
+        expect(await read(page)).toBe(SECONDARY);
+        await f.move(9, 6);
+        await f.up();
+        expect(await heard(page)).toEqual({ raw: "", events: [] });
+        expect(await asked(page)).toEqual([]);
+      });
+    }
+
+    test("in an area the program named it is the secondary button too", async ({ page, browserName }) => {
+      await linked(page, READS);
+      await areas(page, { c: 2, r: 4, w: 12, h: 1, drag: "x" });
+      await take(page);
+      const f = new Finger(page, browserName);
+      await f.down(6, 4);
+      await rest(page);
+      expect(await read(page)).toBe(SECONDARY);
+      await f.up();
+      expect(await read(page)).toBe("");
+    });
+
+    test("the program is told that the pointer is a finger before the press", async ({ page, browserName }) => {
+      await linked(page, READS);
+      await send(page, { a: "q", v: "0.11,0.12,0.13" });
+      await take(page);
+      const f = new Finger(page, browserName);
+      await f.down(6, 4);
+      await rest(page);
+      await f.up();
+      const sent = await page.evaluate(() => window.hotty.sent.slice());
+      const [told, pressed] = [sent.findIndex((s) => s.includes("e=pointer")), sent.findIndex((s) => s.includes("\x1b[<2;7;5M"))];
+      expect(told).toBeGreaterThanOrEqual(0);
+      expect(pressed).toBeGreaterThan(told);
+      const kinds = (await take(page)).msgs.filter((m) => m.get("e") === "pointer").map((m) => (m.body as { pointer: string }).pointer);
+      expect(kinds).toEqual(["touch"]);
+    });
+
+    test("lifted before the time it is the tap that opens the link, and no button is pressed", async ({ page, browserName }) => {
+      await linked(page, READS);
+      await handler(page);
+      const f = new Finger(page, browserName);
+      await f.down(6, 4);
+      await page.waitForTimeout(250);
+      await f.up();
+      await rest(page);
+      expect((await asked(page)).map(([what]) => what)).toEqual(["activate"]);
+      expect(await read(page)).toBe("");
+    });
+
+    const before: [string, (f: Finger, page: Page) => Promise<unknown>][] = [
+      ["a move past the slop", (f) => f.move(10, 4)],
+      ["a second finger", (f) => f.second(12, 8)],
+      ["a touch the browser loses", (f) => f.cancel()],
+    ];
+    for (const [what, act] of before) {
+      test(`${what} before the time ends it: no secondary button`, async ({ page, browserName }) => {
+        await linked(page, READS);
+        const f = new Finger(page, browserName);
+        await f.down(6, 4);
+        await page.waitForTimeout(150);
+        await act(f, page);
+        await rest(page);
+        expect(await read(page)).not.toContain("\x1b[<2;");
+      });
+    }
+
+    test("on a cell with no link a finger that rests is what it was", async ({ page, browserName }) => {
+      await linked(page, READS);
+      const f = new Finger(page, browserName);
+      await f.down(14, 4);
+      await rest(page);
+      expect(await read(page)).toBe("");
+      await f.up();
+      expect(await read(page)).not.toContain("\x1b[<2;");
+    });
+
+    test("not while the program reads no mouse, not with Alt held, and not in the scrollback", async ({ page, browserName }) => {
+      await linked(page, "");
+      const f = new Finger(page, browserName);
+      const held = async (keys: Keys = {}, c = 6, r = 4) => {
+        await f.down(c, r, keys);
+        await rest(page);
+        const got = await read(page);
+        await f.up(keys);
+        await read(page);
+        return got;
+      };
+      expect(await held()).toBe("");
+      await write(page, READS);
+      expect(await held({ alt: true })).not.toContain("\x1b[<2;");
+      // Lines enough to scroll, each a link, and the top of them shown.
+      await write(page, `\r\n${Array.from({ length: 80 }, (_, i) => link(URI, `line ${i} of the text`)).join("\r\n")}`);
+      await page.evaluate(() => (window.hotty.term as unknown as Term).scrollToTop());
+      await take(page);
+      expect(await held({}, 3, 6)).not.toContain("\x1b[<2;");
+      // Shown again, the same finger is the secondary button.
+      await page.evaluate(() => (window.hotty.term as unknown as Term).scrollToBottom());
+      expect(await held({}, 3, 6)).toMatch(/^\x1b\[<2;4;7M\x1b\[<2;4;7m$/);
+    });
+
+    /** The browser asks for its menu at a cell: whether it was stopped.
+     * With no kind, it is a browser that does not say whose it is. */
+    const menu = async (page: Page, c: number, r: number, pointerType = "touch") => {
+      const [clientX, clientY] = await screenPoint(page, [c, r]);
+      return page.evaluate(({ clientX, clientY, pointerType }) => {
+        const init = { clientX, clientY, bubbles: true, cancelable: true };
+        const e = pointerType ? new PointerEvent("contextmenu", { ...init, pointerType }) : new MouseEvent("contextmenu", init);
+        document.elementFromPoint(clientX, clientY)!.dispatchEvent(e);
+        return e.defaultPrevented;
+      }, { clientX, clientY, pointerType });
+    };
+
+    test("the browser's own menu for that long press is not shown as well, and where the press is not ours it is left alone", async ({ page }) => {
+      await linked(page, READS);
+      expect(await menu(page, 6, 4)).toBe(true);
+      expect(await menu(page, 14, 4)).toBe(false);
+      expect(await menu(page, 6, 4, "mouse")).toBe(false);
+      expect(await menu(page, 6, 4, "")).toBe(false);
+      await write(page, "\x1b[?1002l");
+      expect(await menu(page, 6, 4)).toBe(false);
+      expect(await read(page)).toBe("");
+    });
+
+    test("a browser that asks for its menu before the time is stopped, and the press still comes, once", async ({ page, browserName }) => {
+      await linked(page, READS);
+      const f = new Finger(page, browserName);
+      await f.down(6, 4);
+      await page.waitForTimeout(150);
+      expect(await menu(page, 6, 4)).toBe(true);
+      expect(await menu(page, 6, 4, "")).toBe(true);
+      expect(await read(page)).toBe("");
+      await rest(page);
+      expect(await read(page)).toBe(SECONDARY);
+      await f.up();
+      expect(await read(page)).toBe("");
+    });
+
+    test("a mouse that presses after the long press ends what it left: its menu, from a browser that names no kind, is left alone", async ({ page, browserName }) => {
+      await linked(page, READS);
+      const f = new Finger(page, browserName);
+      await f.down(6, 4);
+      await rest(page);
+      await f.up();
+      expect(await menu(page, 14, 8, "")).toBe(true);
+      const [clientX, clientY] = await screenPoint(page, [14, 8]);
+      await page.evaluate(({ clientX, clientY }) => {
+        const init = { clientX, clientY, pointerType: "mouse", button: 2, buttons: 2, bubbles: true, cancelable: true };
+        document.elementFromPoint(clientX, clientY)!.dispatchEvent(new PointerEvent("pointerdown", init));
+      }, { clientX, clientY });
+      expect(await menu(page, 14, 8, "")).toBe(false);
+      expect(await menu(page, 6, 4, "")).toBe(false);
+    });
+
+    test("a browser that asks after the press is stopped though the program has drawn over the link by then, at the lift too, and no longer once another touch has begun", async ({ page, browserName }) => {
+      await linked(page, READS);
+      const f = new Finger(page, browserName);
+      await f.down(6, 4);
+      await rest(page);
+      expect(await read(page)).toBe(SECONDARY);
+      // The program opens its menu where the link was.
+      await write(page, "\x1b[5;1H\x1b[2K a menu of its own");
+      expect(await menu(page, 6, 4)).toBe(true);
+      expect(await menu(page, 6, 4, "")).toBe(true);
+      expect(await menu(page, 6, 4, "mouse")).toBe(false);
+      await f.up();
+      expect(await menu(page, 6, 4)).toBe(true);
+      expect(await menu(page, 6, 4, "")).toBe(true);
+      await tap(f, 14, 8);
+      expect(await menu(page, 6, 4)).toBe(false);
+      expect(await menu(page, 6, 4, "")).toBe(false);
+    });
+  });
 });

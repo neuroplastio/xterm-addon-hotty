@@ -135,6 +135,11 @@ export interface TouchHost {
   /** Scroll by dx, dy pixels, at a point in the page (a wheel event for the
    *  terminal). */
   scroll(dx: number, dy: number, pageX: number, pageY: number): void;
+  /** A finger has rested where it touched, at a point in the page, for
+   *  LONG_PRESS_MS: whether the host takes the touch as a long press. One
+   *  it takes is the host's to its lift: it scrolls and swipes nothing, no
+   *  second finger makes a gesture of it, and its lift is no tap. */
+  longPress?(pageX: number, pageY: number, begin: TouchBegin): boolean;
   /** A tap at a point in the page, for a Touch that owns taps too, with
    *  the lift that made it. */
   tap?(pageX: number, pageY: number, e: TouchEvent): void;
@@ -190,6 +195,8 @@ export class Touch {
     held: boolean;
     /** It stopped a fling: lifted where it touched, it is no tap. */
     caught: boolean;
+    /** The host took it as a long press (`longPress`). */
+    taken: boolean;
     swipe?: Swipe;
     begin: TouchBegin;
     /** Every move of the finger, those within the slop too. */
@@ -303,8 +310,28 @@ export class Touch {
     return { x, y };
   }
 
+  /** Whether a finger this Touch follows is down. */
+  get touching(): boolean {
+    return this.touch !== null;
+  }
+
+  /** The last touch was taken as a long press (`longPress`): until the
+   *  next one begins or the host says another pointer has come (`forget`),
+   *  so past its lift, where some browsers only then ask for their menu. */
+  get longPressed(): boolean {
+    return this.pressed;
+  }
+
+  /** Another kind of pointer has pressed: what the last touch was is over. */
+  forget() {
+    this.pressed = false;
+  }
+
+  private pressed = false;
+
   private start(e: TouchEvent) {
     this.keep(e);
+    this.pressed = false;
     const caught = this.fling !== 0;
     this.stopFling();
     if (this.spent) return;
@@ -323,7 +350,7 @@ export class Touch {
       return;
     }
     const s = this.touch;
-    if (s && e.touches.length === 2 && this.host.gestureFor && !s.held && (!s.dragging || s.swipe?.zone)) {
+    if (s && e.touches.length === 2 && this.host.gestureFor && !s.held && !s.taken && (!s.dragging || s.swipe?.zone)) {
       const second = Array.from(e.changedTouches).find((t) => t.identifier !== s.id);
       const first = Array.from(e.touches).find((t) => t.identifier === s.id);
       if (second && first) {
@@ -355,7 +382,15 @@ export class Touch {
       altKey: e.altKey,
       metaKey: e.metaKey,
     };
-    this.touch = { id: t.identifier, x0: x, y0: y, x, y, t: e.timeStamp, t0: e.timeStamp, vx: 0, vy: 0, dragging: false, held: false, caught, begin, motion: new Motion(x, y, e.timeStamp) };
+    this.touch = { id: t.identifier, x0: x, y0: y, x, y, t: e.timeStamp, t0: e.timeStamp, vx: 0, vy: 0, dragging: false, held: false, caught, taken: false, begin, motion: new Motion(x, y, e.timeStamp) };
+    const s1 = this.touch;
+    if (!this.host.longPress) return;
+    // Still this touch, still within the slop, and no second finger beside
+    // it: it has rested.
+    this.win.setTimeout(() => {
+      if (this.touch !== s1 || s1.dragging || s1.held || s1.caught || this.gest) return;
+      if (this.host.longPress!(s1.x0, s1.y0, s1.begin)) s1.taken = this.pressed = true;
+    }, LONG_PRESS_MS);
   }
 
   /** A move of a zone's gesture's fingers, pending or under way. */
@@ -409,6 +444,10 @@ export class Touch {
     }
     const t = [...e.changedTouches].find((c) => c.identifier === s.id);
     if (!t) return;
+    if (s.taken) {
+      e.preventDefault();
+      return;
+    }
     if (s.held) {
       e.preventDefault();
       this.host.dragMove?.(t.clientX, t.clientY, e);
@@ -492,6 +531,11 @@ export class Touch {
     const t = s && [...e.changedTouches].find((c) => c.identifier === s.id);
     if (!s || !t) return;
     this.touch = null;
+    if (s.taken) {
+      // Its lift is no click: the browser makes no mouse events of it.
+      e.preventDefault();
+      return;
+    }
     if (s.swipe) {
       e.preventDefault();
       const [x, y] = this.host.toPage(t.clientX, t.clientY);
