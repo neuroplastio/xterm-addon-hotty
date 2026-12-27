@@ -177,6 +177,76 @@ test("the upper window goes while a touch passes through it: the lower one's dra
   expect(await until(page, "click lo b")).toEqual(["click lo b"]);
 });
 
+/** `hi` over the right of `lo` only, from column 6: a finger left of it
+ * lands on `lo` itself. Fingers by number, as CDP has them. */
+async function beside(page: Page) {
+  await open(page);
+  await write(page, "\x1b[?1000h\x1b[?1006h\x1b[H");
+  await send(page, { a: "doc", s: "lo", scroll: "1", q: "2" }, LO);
+  await send(page, { a: "place", s: "lo", c: "20", r: "10", q: "2" });
+  await write(page, "\x1b[1;7H");
+  await send(page, { a: "doc", s: "hi", q: "2" }, HI);
+  await send(page, { a: "place", s: "hi", c: "30", r: "10", q: "2" });
+  await take(page);
+  const cdp = await page.context().newCDPSession(page);
+  const down = new Map<number, { x: number; y: number }>();
+  const all = () => [...down].map(([id, p]) => ({ id, ...p }));
+  const at = async (c: number, r: number) => {
+    const [x, y] = await screenPoint(page, [c, r]);
+    return { x, y };
+  };
+  return {
+    down: async (id: number, c: number, r: number) => {
+      down.set(id, await at(c, r));
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: all() });
+    },
+    move: async (id: number, c: number, r: number) => {
+      const from = down.get(id)!;
+      const to = await at(c, r);
+      const n = Math.max(1, Math.ceil(Math.hypot(to.x - from.x, to.y - from.y) / 3));
+      for (let i = 1; i <= n; i++) {
+        down.set(id, { x: from.x + ((to.x - from.x) * i) / n, y: from.y + ((to.y - from.y) * i) / n });
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: all() });
+      }
+    },
+    up: async (id: number) => {
+      const p = down.get(id)!;
+      down.delete(id);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [{ id, ...p }] });
+    },
+  };
+}
+
+test("a touch passed down whose end the window above never heard is over with the next touch on the lower window itself: its drag ends cut, once", async ({ page }) => {
+  const f = await beside(page);
+  await f.down(1, 8, 3);
+  await f.move(1, 10, 3);
+  expect((await look(page)).events[0]).toBe("dragstart lo d");
+  // The window above hears nothing of the lift, and tells of none.
+  // (These listeners are the page's: a surface's frame runs no script.)
+  const frame = (s: string) => page.locator(`.hotty-surface[data-surface="${s}"] iframe`);
+  await frame("hi").evaluate((f: HTMLIFrameElement) => {
+    f.contentWindow!.addEventListener("touchend", (e) => e.stopImmediatePropagation(), { capture: true, once: true });
+  });
+  // The lower one is told of a touch that is lost as the browser tells it.
+  await frame("lo").evaluate((f: HTMLIFrameElement) => {
+    const w = window as unknown as { cancels: number };
+    w.cancels = 0;
+    f.contentWindow!.addEventListener("touchcancel", () => w.cancels++, true);
+  });
+  await f.up(1);
+  expect((await look(page)).events).toEqual([]);
+  await f.down(2, 2, 0);
+  expect((await look(page)).events).toEqual(["dragend lo"]);
+  await f.up(2);
+  expect(await until(page, "click lo b")).toEqual(["click lo b"]);
+  expect(await page.evaluate(() => (window as unknown as { cancels: number }).cancels)).toBe(1);
+  // And the next one through the window above is a touch of its own.
+  await f.down(1, 8, 2);
+  await f.up(1);
+  expect(await until(page, "focus lo in")).toEqual(["focus lo in"]);
+});
+
 test("WebKit touch quirks: click with pointerType=mouse keeps touch, Text Touch.target is not swallowed, and passthrough to cells works without TouchEvent constructor", async ({ page }) => {
   await open(page);
   await write(page, "\x1b[?1000h\x1b[?1006h\x1b[H");

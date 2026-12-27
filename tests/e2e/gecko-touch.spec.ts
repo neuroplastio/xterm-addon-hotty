@@ -34,3 +34,35 @@ test("a finger drags and two pinch from pointer events alone, where there are no
   const kinds = (await events(page)).map(([e]) => e);
   for (const kind of ["dragstart", "dragend", "gesturestart", "gestureend"]) expect(kinds).toContain(kind);
 });
+
+// A touch pointer's release can be lost as a finger's lift can. The primary
+// touch pointer is the only one down, so what is still counted then is over.
+test("a touch pointer whose release was never heard is over when the next primary one goes down: its drag ends cut, once", async ({ page }) => {
+  await open(page);
+  await send(page, { a: "doc", s: "x", q: "2" }, `<style>body{margin:0}#d{width:200px;height:40px;touch-action:none}</style><div id=d data-on=drag><span id=in>drag</span></div>`);
+  await send(page, { a: "place", s: "x", c: "34", r: "8", q: "2", pace: "1" });
+  const pointer = (type: string, pointerId: number, x: number, primary = true) =>
+    surface(page, "x").locator("#in").evaluate((el, [type, pointerId, x, primary]) => {
+      el.dispatchEvent(new PointerEvent(type as string, { bubbles: true, cancelable: true, pointerType: "touch", pointerId: pointerId as number, clientX: x as number, clientY: 10, isPrimary: primary as boolean }));
+    }, [type, pointerId, x, primary] as const);
+  await pointer("pointerdown", 1, 20);
+  await pointer("pointermove", 1, 40);
+  await pointer("pointermove", 1, 50);
+  // No release. A second finger beside it is not primary, and ends nothing.
+  await pointer("pointerdown", 2, 120, false);
+  await pointer("pointerup", 2, 120, false);
+  await pointer("pointermove", 1, 60);
+  expect((await look(page, "d")).props["--hotty-translate-x"]).toBe(40);
+  // The next one alone is.
+  await pointer("pointerdown", 3, 20);
+  await pointer("pointermove", 3, 40);
+  await pointer("pointermove", 3, 50);
+  await pointer("pointerup", 3, 50);
+  await page.waitForTimeout(100);
+  await send(page, { a: "ready", s: "x", ack: "1000", q: "2" });
+  const got = (await take(page)).msgs
+    .filter((m) => m.get("a") === "ev" && (m.get("e") === "dragstart" || m.get("e") === "dragend"))
+    .map((m) => [m.get("e"), (m.body as { cut?: boolean } | null)?.cut === true]);
+  expect(got).toEqual([["dragstart", false], ["dragend", true], ["dragstart", false], ["dragend", false]]);
+});
+

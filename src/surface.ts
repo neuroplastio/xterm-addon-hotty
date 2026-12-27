@@ -3244,8 +3244,13 @@ export class Surface {
         }
         const touches = fingerContacts(e.touches);
         // A touch with no finger from before: one that passed through and
-        // whose end was never heard (its node went) is over.
-        if (type === "touchstart" && touches.length === changed.length) this.endThrough();
+        // whose end was never heard (its node went) is over. So is one a
+        // window above passed down to this one and never ended: that
+        // window is hidden or elsewhere now, and tells of nothing.
+        if (type === "touchstart" && touches.length === changed.length) {
+          this.endThrough();
+          if (this.relayed) this.touchLost();
+        }
         if (type === "touchstart" && !this.throughTouch) {
           const t = touches.length === 1 ? touches[0] : undefined;
           this.throughTouch = !!t && !this.takesAt(t.target);

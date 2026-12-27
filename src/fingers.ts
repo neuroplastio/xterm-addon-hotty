@@ -177,6 +177,10 @@ export class Fingers {
         const e = event as unknown as PointerEvent;
         if (e.pointerType !== "touch") return;
         if (type === "pointerdown") {
+          // The primary touch pointer is the only one down: any still
+          // counted here lost its release, as a finger loses its lift
+          // (`start`), and `touches` would count it for ever.
+          if (e.isPrimary) down.clear();
           down.set(e.pointerId, e.composedPath());
           try {
             (target as Document).documentElement.setPointerCapture(e.pointerId);
@@ -224,6 +228,15 @@ export class Fingers {
 
   private start(e: TouchEvent) {
     this.stopFling();
+    // Every finger down has just touched, so none from before is down: what
+    // is still held of one is over, its lift never heard (its frame was
+    // hidden under it, a window above lost it, the browser dropped it). It
+    // ends as a touch the browser cancels does. Left alone, a finger in the
+    // map makes every later tap one beside another, which gives no focus
+    // and no keyboard, and a touch that stayed the host's takes no finger
+    // at all, until the page is loaded again.
+    const fresh = fingerContacts(e.changedTouches).length;
+    if (fresh && fresh === fingerContacts(e.touches).length) this.cancel();
     if (this.over) return;
     if (!this.fingers.size && this.engage && !this.engage(e)) {
       this.over = true; // the browser's

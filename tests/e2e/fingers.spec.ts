@@ -4,7 +4,7 @@
 // Several fingers come from CDP, so Chromium only.
 
 import { expect, test, type Page } from "@playwright/test";
-import { open, sansArea, sansMotion, send, surface, take } from "./helpers.ts";
+import { delta, open, sansArea, sansMotion, send, surface, take, write } from "./helpers.ts";
 
 type P = { x: number; y: number };
 
@@ -237,6 +237,175 @@ test.describe("an 0.11 session's touch", () => {
     await page.keyboard.press("Enter");
     const key = (await take(page)).msgs.filter((m) => m.get("e") === "click").map((m) => (m.body as { pointer?: string } | null)?.pointer);
     expect(key).toEqual([undefined]);
+  });
+});
+
+// A lift the surface never hears (its frame hidden under the finger, a
+// window above that lost it, a browser that dropped it) leaves a finger in
+// its count. The next touch whose fingers are all new shows that none from
+// before is down, and what was left ends as a cancelled touch does.
+test.describe("a finger whose lift was never heard", () => {
+  test.use({ hasTouch: true });
+  test.beforeEach(async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "several fingers come from CDP");
+    await open(page, "?pty=0");
+  });
+
+  /** The surface hears nothing of its next `n` lifts. The listener is the
+   * page's: the frame runs no script of its own. */
+  const deaf = (page: Page, n = 1) =>
+    page.locator('.hotty-surface[data-surface="x"] iframe').evaluate((f: HTMLIFrameElement, n) => {
+      const win = f.contentWindow!;
+      const stop = (e: Event) => {
+        e.stopImmediatePropagation();
+        if (--n <= 0) win.removeEventListener("touchend", stop, true);
+      };
+      win.addEventListener("touchend", stop, true);
+    }, n);
+  const heard = async (page: Page) => evs((await take(page)).msgs).filter(([e]) => e !== "pointer");
+  const names = async (page: Page) => (await heard(page)).map(([e, t]) => [e, t]);
+  /** The drags, gestures and clicks among them, without their moves. */
+  const steps = async (page: Page) => (await names(page)).filter(([e]) => ["click", "dragstart", "dragend", "gesturestart", "gestureend"].includes(e!));
+  const mid = (r: { x: number; y: number; width: number; height: number }): P => ({ x: r.x + r.width / 2, y: r.y + r.height / 2 });
+
+  test("a tap on a field gives it the keyboard as a first tap does, though a second finger's lift before it was never heard", async ({ page }) => {
+    const doc = `<style>body{margin:0}p{margin:0;height:60px}input{display:block}</style><p id=p>text</p><input id=t data-on=click>`;
+    // With its presses told (`p=1`, SPEC §5.2).
+    const place = async (page: Page, html: string) => {
+      await send(page, { a: "q", n: "0", v: "0.11,0.12,0.13" });
+      await send(page, { a: "doc", s: "x", q: "2" }, html);
+      await send(page, { a: "place", s: "x", c: "40", r: "8", p: "1", q: "2" });
+      await take(page);
+    };
+    await place(page, doc);
+    const h = await hand(page);
+    const field = surface(page, "x").locator("#t");
+    // A tap with nothing before it: what the program hears of one.
+    await h.down(1, mid(await box(page, "t")));
+    await h.up(1);
+    await expect(field).toBeFocused();
+    const first = await names(page);
+    expect(first.map(([e]) => e).sort()).toEqual(["click", "focus", "press"]);
+    await place(page, doc);
+    await expect(field).not.toBeFocused();
+    const p = await box(page, "p");
+    await h.down(1, { x: p.x + 40, y: p.y + 30 });
+    await h.down(2, { x: p.x + 140, y: p.y + 30 });
+    await h.up(1);
+    await deaf(page);
+    await h.up(2);
+    await take(page);
+    await h.down(1, mid(await box(page, "t")));
+    await h.up(1);
+    await expect(field).toBeFocused();
+    expect(await names(page)).toEqual(first);
+    await page.keyboard.type("ab");
+    await expect(field).toHaveValue("ab");
+  });
+
+  test("a touch that was the host's ends with the next touch, though its last lift was never heard: a finger drags again", async ({ page }) => {
+    await place(page, `<style>body{margin:0}#d{position:absolute;right:0;top:0;width:120px;bottom:0;touch-action:none}</style><p>plain</p><div id=d data-on=drag></div>`);
+    const d = await box(page, "d");
+    const h = await hand(page);
+    await h.down(1, { x: d.x - 200, y: d.y + 40 });
+    await h.down(2, { x: d.x + 40, y: d.y + 40 });
+    await h.move({ 1: [0, 40] });
+    await h.up(2);
+    await deaf(page);
+    await h.up(1);
+    expect(await heard(page)).toEqual([]);
+    await h.down(1, { x: d.x + 40, y: d.y + 40 });
+    await h.move({ 1: [30, 0] });
+    await h.up(1);
+    expect(await steps(page)).toEqual([["dragstart", "d"], ["dragend", "d"]]);
+  });
+
+  test("a drag left behind ends cut, once, with the next touch, which is then a touch of its own", async ({ page }) => {
+    await place(page, FIELD);
+    const r = await box(page, "f");
+    const b = await box(page, "b");
+    const h = await hand(page);
+    await h.down(1, { x: r.x + 40, y: r.y + 80 });
+    await h.move({ 1: [20, 0] });
+    await deaf(page);
+    await h.up(1);
+    expect(await steps(page)).toEqual([["dragstart", "f"]]);
+    // Another finger, by its number: the one from before would be taken for
+    // the same finger still down.
+    await h.down(2, mid(b));
+    const cut = (await heard(page)).filter(([e]) => e === "dragend");
+    expect(cut.map(([e, t]) => [e, t])).toEqual([["dragend", ""]]);
+    expect(cut[0]![2]).toMatchObject({ cut: true });
+    await h.up(2);
+    let tap: (string | undefined)[][] = [];
+    await expect.poll(async () => (tap = [...tap, ...(await steps(page))])).toEqual([["click", "b"]]);
+    await h.down(1, { x: r.x + 40, y: r.y + 80 });
+    await h.move({ 1: [20, 0] });
+    await h.up(1);
+    expect(await steps(page)).toEqual([["dragstart", "f"], ["dragend", "f"]]);
+  });
+
+  test("a gesture left behind ends, once, with the next touch, and two fingers make a new one", async ({ page }) => {
+    await place(page, FIELD.replace(`data-on="drag"`, `data-on="gesture"`), "18");
+    const r = await box(page, "f");
+    const h = await hand(page);
+    const pinch = async () => {
+      await h.down(1, { x: r.x + 100, y: r.y + 150 });
+      await h.down(2, { x: r.x + 200, y: r.y + 150 });
+      await h.move({ 1: [-30, 0], 2: [30, 0] });
+      await page.waitForTimeout(50);
+    };
+    await pinch();
+    expect(await steps(page)).toEqual([["gesturestart", "f"]]);
+    await deaf(page, 2);
+    await h.up(1);
+    await h.up(2);
+    expect(await heard(page)).toEqual([]);
+    await pinch();
+    expect(await steps(page)).toEqual([["gestureend", "f"], ["gesturestart", "f"]]);
+    await h.up(1);
+    await h.up(2);
+    expect(await steps(page)).toEqual([["gestureend", "f"]]);
+  });
+
+  // The other way round: a finger that is down must stay one, whatever the
+  // browser's list of fingers says of it.
+  test("a finger still down on a node a delta took away is not ended by a second finger that lands: its drag goes on", async ({ page }) => {
+    await place(page, FIELD.replace(`<div id=f data-on="drag" data-steps="100 100"></div>`, `<div id=f data-on="drag" data-steps="100 100"><span id=in style="position:absolute;inset:0">in</span></div>`));
+    const r = await box(page, "f");
+    const b = await box(page, "b");
+    const h = await hand(page);
+    await h.down(1, { x: r.x + 40, y: r.y + 80 });
+    await h.move({ 1: [20, 0] });
+    await delta(page, { s: "x", q: "2" }, { op: "remove", t: "in" });
+    await expect(surface(page, "x").locator("#in")).toHaveCount(0);
+    await h.move({ 1: [20, 0] });
+    expect(await steps(page)).toEqual([["dragstart", "f"]]);
+    await h.down(2, mid(b));
+    await h.up(2);
+    await h.move({ 1: [20, 0] });
+    await h.up(1);
+    expect(await steps(page)).toEqual([["click", "b"], ["dragend", "f"]]);
+  });
+
+  // Chromium gives a whole touch to the frame of its first finger: one
+  // that lands in another frame is heard by neither.
+  test("a finger that lands on another surface ends nothing of a drag on this one", async ({ page }) => {
+    await place(page, FIELD);
+    await write(page, "\x1b[12;1H");
+    await send(page, { a: "doc", s: "y", q: "2" }, `<style>body{margin:0}</style><button id=o style="width:100px;height:40px">o</button>`);
+    await send(page, { a: "place", s: "y", c: "40", r: "4", q: "2" });
+    await take(page);
+    const r = await box(page, "f");
+    const o = (await surface(page, "y").locator("#o").boundingBox())!;
+    const h = await hand(page);
+    await h.down(1, { x: r.x + 40, y: r.y + 80 });
+    await h.move({ 1: [20, 0] });
+    await h.down(2, mid(o));
+    await h.up(2);
+    await h.move({ 1: [20, 0] });
+    await h.up(1);
+    expect((await steps(page)).filter(([e]) => e !== "click")).toEqual([["dragstart", "f"], ["dragend", "f"]]);
   });
 });
 
