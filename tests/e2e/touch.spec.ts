@@ -424,3 +424,262 @@ test.describe("page swipes in the cells", () => {
     expect(await read(page)).toMatch(/\x1b\[<6[45];/);
   });
 });
+
+// A link in the cells is an OSC 8 hyperlink. xterm.js opens one for a mouse
+// that hovers it and clicks; a finger never hovers, so its tap was a click
+// for the program and no more. A tap on one opens it now, and the program
+// hears nothing of that tap.
+test.describe("a tap on a link in the cells", () => {
+  type Term = import("@xterm/xterm").Terminal;
+  const URI = "https://example.com/a?b=1";
+  const link = (uri: string, text: string) => `\x1b]8;;${uri}\x1b\\${text}\x1b]8;;\x1b\\`;
+  type Asked = [what: string, uri: string, ...rest: unknown[]];
+  /** A handler that notes what it is asked, and whether within a lift. */
+  const handler = (page: Page, allowNonHttpProtocols = false) =>
+    page.evaluate((allowNonHttpProtocols) => {
+      const w = window as unknown as { asked: unknown[][]; lifting: boolean };
+      w.asked = [];
+      w.lifting = false;
+      window.addEventListener("touchend", () => {
+        w.lifting = true;
+        setTimeout(() => (w.lifting = false));
+      }, true);
+      (window.hotty.term as unknown as Term).options.linkHandler = {
+        allowNonHttpProtocols,
+        activate: (e, uri, range) => w.asked.push(["activate", uri, e.type, e.button, range.start.x, range.start.y, w.lifting]),
+        hover: (_e, uri) => w.asked.push(["hover", uri]),
+        leave: (_e, uri) => w.asked.push(["leave", uri]),
+      };
+    }, allowNonHttpProtocols);
+  const asked = (page: Page) => page.evaluate(() => (window as unknown as { asked: Asked[] }).asked.splice(0));
+  /** What a mouse's hover came to. xterm.js leaves a link and hovers it
+   * again whenever its rows are drawn anew, which is a matter of timing:
+   * such a pair is left out. */
+  const steady = (list: Asked[]) => {
+    const pair = (a?: Asked, b?: Asked) => a?.[0] === "leave" && b?.[0] === "hover" && a[1] === b[1];
+    return list.filter((a, i) => !pair(a, list[i + 1]) && !pair(list[i - 1], a));
+  };
+  /** The terminal with the link `uri` on the cells [3..11, 4], the program
+   * reading the mouse as `modes` say. */
+  async function linked(page: Page, modes: string, uri = URI) {
+    await open(page);
+    await write(page, `${modes}\x1b[5;4H${link(uri, "link-text")}`);
+    await take(page);
+  }
+  const tap = async (f: Finger, c: number, r: number, keys: Keys = {}) => {
+    await f.down(c, r, keys);
+    await f.up(keys);
+  };
+  /** What the program heard: the bytes, and the events but the one that
+   * says what kind of pointer it is. */
+  const heard = async (page: Page) => {
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+    const { raw, msgs } = await take(page);
+    return { raw, events: msgs.filter((m) => m.get("a") === "ev" && m.get("e") !== "pointer").map((m) => m.get("e")) };
+  };
+  const CLICK = (c: number, r: number): Report[] => [["down", c, r], ["up", c, r]];
+
+  for (const [name, modes] of [["presses and drags (1002)", "\x1b[?1002h\x1b[?1006h"], ["every motion (1003)", "\x1b[?1003h\x1b[?1006h"], ["no mouse", ""]] as const) {
+    test(`opens it through the terminal's linkHandler, within the lift, and the program hears nothing: it reads ${name}`, async ({ page, browserName }) => {
+      await linked(page, modes);
+      await handler(page);
+      const f = new Finger(page, browserName);
+      await tap(f, 6, 4);
+      expect(await asked(page)).toEqual([["activate", URI, "mouseup", 0, 4, 5, true]]);
+      expect(await heard(page)).toEqual({ raw: "", events: [] });
+    });
+  }
+
+  test("beside the link a tap is the click it was", async ({ page, browserName }) => {
+    await linked(page, "\x1b[?1002h\x1b[?1006h");
+    await handler(page);
+    const f = new Finger(page, browserName);
+    await tap(f, 14, 4);
+    await tap(f, 6, 5);
+    expect(await reports(page)).toEqual([...CLICK(14, 4), ...CLICK(6, 5)]);
+    expect(await asked(page)).toEqual([]);
+  });
+
+  test("a link in pieces, one run a row with the same address and no id, opens from each", async ({ page, browserName }) => {
+    await linked(page, "\x1b[?1002h\x1b[?1006h");
+    await write(page, `\x1b[6;1H${link(URI, "its second row")}\x1b[7;1H\x1b[31m${link(URI, "red")}\x1b[32m${link(URI, "green")}\x1b[m`);
+    await handler(page);
+    const f = new Finger(page, browserName);
+    await tap(f, 2, 5);
+    await tap(f, 1, 6);
+    await tap(f, 5, 6);
+    expect((await asked(page)).map(([what, uri]) => [what, uri])).toEqual([["activate", URI], ["activate", URI], ["activate", URI]]);
+    expect(await heard(page)).toEqual({ raw: "", events: [] });
+  });
+
+  test("a mouse that hovers a link while a finger taps elsewhere is told the leave of its hover, and nothing of the look", async ({ page, browserName }) => {
+    await linked(page, "");
+    await write(page, `\x1b[4;1H${link("https://example.com/other", "the row above")}`);
+    await handler(page);
+    const f = new Finger(page, browserName);
+    // The tap on [6, 4] ends its look on the row above, whose link a mouse
+    // then hovers; the next tap looks from that row again.
+    await tap(f, 6, 4);
+    const [x, y] = await screenPoint(page, [2, 3]);
+    await page.mouse.move(x, y);
+    await page.mouse.move(x + 1, y);
+    await tap(f, 7, 4);
+    expect(steady(await asked(page)).map(([what, uri]) => [what, uri])).toEqual([
+      ["activate", URI],
+      ["hover", "https://example.com/other"],
+      ["leave", "https://example.com/other"],
+      ["activate", URI],
+    ]);
+  });
+
+  test("with no linkHandler it is xterm.js's own way: it asks, then opens with no opener", async ({ page, browserName }) => {
+    await linked(page, "\x1b[?1002h\x1b[?1006h");
+    await page.evaluate(() => {
+      const w = window as unknown as { said: string[]; yes: boolean; tab: { opener: unknown; location: { href: string } } | null };
+      w.said = [];
+      w.yes = false;
+      w.tab = null;
+      window.confirm = (text?: string) => (w.said.push(text ?? ""), w.yes);
+      window.open = () => (w.tab = { opener: window, location: { href: "" } }) as unknown as Window;
+    });
+    const state = () => page.evaluate(() => {
+      const w = window as unknown as { said: string[]; tab: { opener: unknown; location: { href: string } } | null };
+      return { said: w.said.length, names: w.said.every((s) => s.includes("https://example.com/a?b=1")), tab: w.tab && [w.tab.opener, w.tab.location.href] };
+    });
+    const f = new Finger(page, browserName);
+    await tap(f, 6, 4);
+    expect(await state()).toEqual({ said: 1, names: true, tab: null });
+    await page.evaluate(() => ((window as unknown as { yes: boolean }).yes = true));
+    await tap(f, 6, 4);
+    expect(await state()).toEqual({ said: 2, names: true, tab: [null, URI] });
+    expect(await heard(page)).toEqual({ raw: "", events: [] });
+  });
+
+  test("a scheme xterm.js opens only where the handler allows it: without that the tap is a click, with it the link is the handler's", async ({ page, browserName }) => {
+    await linked(page, "\x1b[?1002h\x1b[?1006h", "mailto:someone@example.com");
+    await handler(page);
+    const f = new Finger(page, browserName);
+    await tap(f, 6, 4);
+    expect(await asked(page)).toEqual([]);
+    expect(await reports(page)).toEqual(CLICK(6, 4));
+    await handler(page, true);
+    await tap(f, 6, 4);
+    expect((await asked(page)).map(([what, uri]) => [what, uri])).toEqual([["activate", "mailto:someone@example.com"]]);
+    expect(await heard(page)).toEqual({ raw: "", events: [] });
+  });
+
+  test("a link another provider guessed from the text is none: the tap is the click it was", async ({ page, browserName }) => {
+    await linked(page, "\x1b[?1002h\x1b[?1006h");
+    await handler(page);
+    await page.evaluate(() => {
+      const w = window as unknown as { asked: unknown[][] };
+      (window.hotty.term as unknown as Term).registerLinkProvider({
+        provideLinks: (y, done) =>
+          done(y === 8 ? [{ range: { start: { x: 2, y: 8 }, end: { x: 9, y: 8 } }, text: "guessed", activate: () => w.asked.push(["guessed", ""]) }] : undefined),
+      });
+    });
+    const f = new Finger(page, browserName);
+    await tap(f, 4, 7);
+    expect(await asked(page)).toEqual([]);
+    expect(await reports(page)).toEqual(CLICK(4, 7));
+  });
+
+  test("in an area the program named, while it reads the mouse, a tap on the link is the program's press", async ({ page, browserName }) => {
+    await linked(page, "\x1b[?1002h\x1b[?1006h");
+    await handler(page);
+    await areas(page, { c: 2, r: 4, w: 12, h: 1, drag: "x" });
+    await take(page);
+    const f = new Finger(page, browserName);
+    await tap(f, 6, 4);
+    expect(await asked(page)).toEqual([]);
+    expect(await reports(page)).toEqual(CLICK(6, 4));
+  });
+
+  test("in a swipe zone a tap on the link opens it, and a swipe from the link is still the zone's", async ({ page, browserName }) => {
+    await linked(page, "\x1b[?1049h\x1b[?1002h\x1b[?1006h");
+    await handler(page);
+    await send(page, { a: "q", n: "1", v: "0.13" });
+    await take(page);
+    await send(page, { a: "zones", n: "9" }, new Writer().body({ areas: [{ id: "work", c: 0, r: 0, w: 30, h: 12, swipe: true }] }));
+    expect((await take(page)).msgs.find((m) => m.get("re") === "zones")?.get("a")).toBe("ok");
+    const f = new Finger(page, browserName);
+    await tap(f, 6, 4);
+    expect((await asked(page)).map(([what, uri]) => [what, uri])).toEqual([["activate", URI]]);
+    expect(await heard(page)).toEqual({ raw: "", events: [] });
+    await f.down(6, 4);
+    await f.move(6, 9);
+    await f.up();
+    const got = await heard(page);
+    expect(got.raw).toBe("");
+    expect(got.events[0]).toBe("swipestart");
+    expect(got.events.at(-1)).toBe("swipeend");
+    expect(await asked(page)).toEqual([]);
+  });
+
+  test("with Alt held the tap is not the link's", async ({ page, browserName }) => {
+    await linked(page, "");
+    await handler(page);
+    const f = new Finger(page, browserName);
+    await tap(f, 6, 4, { alt: true });
+    expect(await asked(page)).toEqual([]);
+  });
+
+  test("no hover is told or stays, and a mouse's click on that link afterwards still opens it through the handler", async ({ page, browserName }) => {
+    await linked(page, "");
+    await handler(page);
+    const f = new Finger(page, browserName);
+    await tap(f, 6, 4);
+    expect((await asked(page)).map(([what]) => what)).toEqual(["activate"]);
+    expect(await page.locator(".xterm").evaluate((el) => el.classList.contains("xterm-cursor-pointer"))).toBe(false);
+    // The mouse comes to the very cell the finger tapped, and to its
+    // neighbour in the row: the terminal's handler hears its hover and its
+    // click, each as a mouse's.
+    const [x, y] = await screenPoint(page, [6, 4]);
+    await page.mouse.move(x, y);
+    await page.mouse.move(x + 1, y);
+    await page.mouse.down();
+    await page.mouse.up();
+    const got = steady(await asked(page));
+    expect(got.map(([what]) => what)).toEqual(["hover", "activate"]);
+    expect(got[1]!.slice(0, 4)).toEqual(["activate", URI, "mouseup", 0]);
+  });
+
+  test("a link in the scrollback opens where it is shown", async ({ page, browserName }) => {
+    await open(page);
+    await write(page, `${link(URI, "link-text")}\r\n${"line\r\n".repeat(80)}`);
+    await handler(page);
+    await page.evaluate(() => (window.hotty.term as unknown as Term).scrollToTop());
+    await take(page);
+    const f = new Finger(page, browserName);
+    await tap(f, 3, 0);
+    expect((await asked(page)).map(([what, uri]) => [what, uri])).toEqual([["activate", URI]]);
+  });
+
+  test("a tap that stops a fling does that and nothing else: no link, and no click", async ({ page, browserName }) => {
+    await open(page);
+    await write(page, Array.from({ length: 300 }, (_, i) => link(URI, `line ${i} of the text`)).join("\r\n"));
+    await handler(page);
+    await page.evaluate(() => {
+      const w = window as unknown as { presses: number };
+      w.presses = 0;
+      document.querySelector(".xterm-screen")!.addEventListener("mousedown", () => w.presses++, true);
+    });
+    const top = () => page.evaluate(() => (window.hotty.term as unknown as Term).buffer.active.viewportY);
+    const from = await top();
+    const f = new Finger(page, browserName);
+    // A quick drag down the screen, let go at speed: the scrollback flings.
+    await f.down(3, 2);
+    await f.move(3, 12, {}, 5);
+    await f.up();
+    await tap(f, 3, 6);
+    const stopped = await top();
+    expect(stopped).toBeLessThan(from);
+    expect(await asked(page)).toEqual([]);
+    expect(await page.evaluate(() => (window as unknown as { presses: number }).presses)).toBe(0);
+    // It stopped: nothing scrolls on, and the next tap is a tap.
+    await page.waitForTimeout(200);
+    expect(await top()).toBe(stopped);
+    await tap(f, 3, 6);
+    expect((await asked(page)).map(([what, uri]) => [what, uri])).toEqual([["activate", URI]]);
+  });
+});

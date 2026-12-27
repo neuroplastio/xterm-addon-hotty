@@ -135,8 +135,9 @@ export interface TouchHost {
   /** Scroll by dx, dy pixels, at a point in the page (a wheel event for the
    *  terminal). */
   scroll(dx: number, dy: number, pageX: number, pageY: number): void;
-  /** A tap at a point in the page, for a Touch that owns taps too. */
-  tap?(pageX: number, pageY: number): void;
+  /** A tap at a point in the page, for a Touch that owns taps too, with
+   *  the lift that made it. */
+  tap?(pageX: number, pageY: number, e: TouchEvent): void;
   /** The listened-to document's point in the page (an iframe's offset). */
   toPage(x: number, y: number): [number, number];
   /** Whether a drag that has just begun, scrolling by dx, dy pixels so far,
@@ -187,6 +188,8 @@ export class Touch {
     dragging: boolean;
     /** The host's own drag (`claim` said "drag"). */
     held: boolean;
+    /** It stopped a fling: lifted where it touched, it is no tap. */
+    caught: boolean;
     swipe?: Swipe;
     begin: TouchBegin;
     /** Every move of the finger, those within the slop too. */
@@ -302,6 +305,7 @@ export class Touch {
 
   private start(e: TouchEvent) {
     this.keep(e);
+    const caught = this.fling !== 0;
     this.stopFling();
     if (this.spent) return;
     const g = this.gest;
@@ -351,7 +355,7 @@ export class Touch {
       altKey: e.altKey,
       metaKey: e.metaKey,
     };
-    this.touch = { id: t.identifier, x0: x, y0: y, x, y, t: e.timeStamp, t0: e.timeStamp, vx: 0, vy: 0, dragging: false, held: false, begin, motion: new Motion(x, y, e.timeStamp) };
+    this.touch = { id: t.identifier, x0: x, y0: y, x, y, t: e.timeStamp, t0: e.timeStamp, vx: 0, vy: 0, dragging: false, held: false, caught, begin, motion: new Motion(x, y, e.timeStamp) };
   }
 
   /** A move of a zone's gesture's fingers, pending or under way. */
@@ -506,8 +510,9 @@ export class Touch {
     }
     if (this.host.tap && e.timeStamp - s.t0 < LONG_PRESS_MS) {
       // The tap is the click: not the browser's own mouse events as well.
+      // One that stopped a fling did that and nothing else.
       e.preventDefault();
-      this.host.tap(s.x, s.y);
+      if (!s.caught) this.host.tap(s.x, s.y, e);
     }
   }
 

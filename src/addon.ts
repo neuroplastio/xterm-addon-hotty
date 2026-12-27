@@ -2255,7 +2255,8 @@ export class HottyAddon implements ITerminalAddon {
         scroll: (dx, dy, x, y) => this.forwardWheel(new WheelEvent("wheel", { deltaX: dx, deltaY: dy, deltaMode: 0 }), x, y),
         // A tap is the press and release a click would make: xterm.js
         // reports them to the program as it reports a mouse.
-        tap: (x, y) => {
+        tap: (x, y, e) => {
+          if (this.tapLink(x, y, e)) return;
           const at = { clientX: x, clientY: y, button: 0, bubbles: true, cancelable: true, view: el.ownerDocument.defaultView };
           screen()?.dispatchEvent(new MouseEvent("mousedown", { ...at, buttons: 1 }));
           el.ownerDocument.dispatchEvent(new MouseEvent("mouseup", { ...at, buttons: 0 }));
@@ -2276,6 +2277,101 @@ export class HottyAddon implements ITerminalAddon {
       // program reads the mouse, and the page's swipe's never.
       (e) => !this.motion?.contains(e.target) && ((!this.opts.onCellSwipe && !this.penTakes(e)) || fingerContacts(e.touches).length > 0),
     );
+  }
+
+  /**
+   * A tap on a cell that holds an OSC 8 link opens the link, and the
+   * program hears nothing of the tap: through the terminal's linkHandler,
+   * or as xterm.js does without one, for the schemes xterm.js opens. It is
+   * done within the lift itself, where a browser still lets a page open a
+   * tab. Not with Alt held, whose press is the program's (SPEC §9.2), and
+   * not in an area the program named while it reads the mouse, where a tap
+   * is its press (§9.6). A link some other provider guessed from the text
+   * is none: the tap is the click it was.
+   */
+  private tapLink(x: number, y: number, e: TouchEvent): boolean {
+    if (e.altKey) return false;
+    const t = this.term;
+    const buf = t.buffer.active;
+    const [col, row] = this.screenCell(x, y, false);
+    if (col < 0 || row < 0 || col >= t.cols || row >= t.rows) return false;
+    const reads = t.modes.mouseTrackingMode !== "none" && !t.options.mouseEventsRequireAlt;
+    if (reads && buf.viewportY === buf.baseY && areaAt(this.touchAreas[buf.type], col, row)) return false;
+    const link = this.linkAt(x, y, row);
+    if (!link) return false;
+    const { shiftKey, ctrlKey, metaKey } = e;
+    link.activate(new MouseEvent("mouseup", { clientX: x, clientY: y, button: 0, buttons: 0, shiftKey, ctrlKey, metaKey, bubbles: true, cancelable: true, view: t.element!.ownerDocument.defaultView }));
+    return true;
+  }
+
+  /** A look for a cell's link is under way (`linkAt`): what its mouse
+   * hovers is told to nobody. */
+  private linkLook = false;
+
+  /**
+   * The OSC 8 link of the cell at a point of the page, on the screen's row
+   * `row`, as xterm.js has it, with what opens it.
+   *
+   * xterm.js gives no way to read a cell's link, and finds one only for a
+   * mouse that moves over it: its link finder listens on the screen for
+   * the mouse, asks its providers at once, and tells the one for OSC 8 links
+   * through the terminal's linkHandler. So the mouse is moved here, by
+   * events that do not bubble: they reach the link finder alone, never the
+   * mouse reports, which listen on the terminal around it, so that a
+   * program that reads every motion (1003) hears none. A handler of ours
+   * stands in for that moment, which names the link the finder hovers and
+   * passes nothing on, so that no hover is told and none stays.
+   *
+   * The finder keeps the last cell it saw and the links of that cell's row,
+   * each bound to the handler of the time. So the mouse goes to another row
+   * first, to have this one asked anew, and ends on another row, with the
+   * links there bound to the handler of ours. That one may stay: for a
+   * mouse it is the terminal's own, and while a later look is under way it
+   * is as silent as that look's, but for the leave of a hover it told.
+   */
+  private linkAt(x: number, y: number, row: number): { activate(e: MouseEvent): void } | null {
+    const t = this.term;
+    const screen = t.element?.querySelector(".xterm-screen");
+    if (!screen || t.rows < 2) return null;
+    const away = y + (screen.getBoundingClientRect().height / t.rows) * (row ? -1 : 1);
+    const view = screen.ownerDocument.defaultView;
+    const mouse = (type: string, clientY: number) => screen.dispatchEvent(new MouseEvent(type, { clientX: x, clientY, view }));
+    const real = t.options.linkHandler;
+    const open = (e: MouseEvent, uri: string, range: IBufferRange) => (real ? real.activate(e, uri, range) : openAfterConfirm(uri));
+    // Only the hover at the tapped cell is the link: the other row may hold
+    // one of its own.
+    let there = false;
+    let told = false;
+    let found: { activate(e: MouseEvent): void } | null = null;
+    t.options.linkHandler = {
+      allowNonHttpProtocols: real?.allowNonHttpProtocols,
+      activate: open,
+      hover: (e, uri, range) => {
+        if (there) found = { activate: (click) => open(click, uri, range) };
+        if (this.linkLook) return;
+        told = true;
+        real?.hover?.(e, uri, range);
+      },
+      leave: (e, uri, range) => {
+        if (!told) return;
+        told = false;
+        real?.leave?.(e, uri, range);
+      },
+    };
+    this.linkLook = true;
+    try {
+      mouse("mousemove", away);
+      there = true;
+      mouse("mousemove", y);
+      there = false;
+      mouse("mouseleave", y);
+      mouse("mousemove", away);
+      mouse("mouseleave", away);
+    } finally {
+      this.linkLook = false;
+      t.options.linkHandler = real;
+    }
+    return found;
   }
 
   /** Where the finger of a drag that is the program's mouse (SPEC §9.6)
