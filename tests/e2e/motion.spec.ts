@@ -1633,5 +1633,75 @@ test.describe("what has the camera", () => {
       await h.lift(2);
       expect((await told(page)).map(([p]) => p)).toEqual(["rest"]);
     });
+
+    // A lift the page never hears leaves its pointer counted. A touch whose
+    // finger is the first has no other finger down, so what is still counted
+    // then is let go as a lost pointer's is, and that touch is a plain press.
+    test.describe("the first touch after a lift that was never heard", () => {
+      /** The page hears nothing of the lifts in `f`. */
+      const unheard = async (page: Page, f: () => Promise<unknown>) => {
+        await page.evaluate(() => {
+          const stop = (e: Event) => e.stopImmediatePropagation();
+          const kinds = ["pointerup", "pointercancel", "lostpointercapture"];
+          for (const k of kinds) window.addEventListener(k, stop, true);
+          (window as unknown as { hear: () => void }).hear = () => kinds.forEach((k) => window.removeEventListener(k, stop, true));
+        });
+        await f();
+        await page.evaluate(() => (window as unknown as { hear: () => void }).hear());
+      };
+      const tap = { views: [{ id: "a", src: "one", r: [100, 100, 100, 100], world: true, hit: { tap: "in" } }] };
+
+      test("a pan pans and the scale stays, and its lift is the rest", async ({ page }) => {
+        await bare(page, 4);
+        const h = await hand(page);
+        await h.put("touchStart", { 0: [300, 200] });
+        await unheard(page, () => h.lift(0));
+        await h.put("touchStart", { 1: [200, 150] });
+        for (let i = 1; i <= 5; i++) await h.put("touchMove", { 1: [200 + 6 * i, 150 + 2 * i] });
+        await page.waitForTimeout(200);
+        expect(await camera(page)).toEqual([30, 10, 0.5]);
+        await h.lift(1);
+        expect((await told(page)).at(-1)).toEqual(["rest", 4, [30, 10, 0.5]]);
+        await quiet(page);
+      });
+
+      test("a tap taps", async ({ page }) => {
+        await bare(page, 4, tap);
+        const h = await hand(page);
+        await h.put("touchStart", { 0: [300, 200] });
+        await unheard(page, () => h.lift(0));
+        await take(page);
+        await h.put("touchStart", { 1: [75, 75] });
+        await h.lift(1);
+        expect((await moves(page)).map((m) => m.t)).toEqual(["in"]);
+      });
+
+      test("after a pinch neither of whose lifts was heard, a finger is taken again: it pans, and the scale stays", async ({ page }) => {
+        await bare(page, 4);
+        const h = await hand(page);
+        await pinch(h);
+        await unheard(page, () => h.lift(0, 1));
+        await h.put("touchStart", { 2: [200, 150] });
+        for (let i = 1; i <= 5; i++) await h.put("touchMove", { 2: [200 + 6 * i, 150 + 2 * i] });
+        await page.waitForTimeout(200);
+        expect(await camera(page)).toEqual([PINCHED[0]! + 30, PINCHED[1]! + 10, 0.86]);
+        await h.lift(2);
+        expect((await told(page)).at(-1)).toEqual(["rest", 4, [PINCHED[0]! + 30, PINCHED[1]! + 10, 0.86]]);
+      });
+
+      test("on a stage with no camera a swipe goes its route", async ({ page }) => {
+        const { w, h: rows } = await cell(page);
+        await plan(page, 4, { views: [{ id: "a", src: "one", r: [0, 0, 20 * w, 10 * rows].map(float), hit: { left: "go" } }], routes: { go: { views: [] } } });
+        const h = await hand(page);
+        await h.put("touchStart", { 0: [150, 50] });
+        await unheard(page, () => h.lift(0));
+        await take(page);
+        await h.put("touchStart", { 1: [150, 50] });
+        await h.put("touchMove", { 1: [120, 50] });
+        await h.put("touchMove", { 1: [70, 50] });
+        await h.lift(1);
+        expect((await moves(page)).map((m) => m.t)).toEqual(["go"]);
+      });
+    });
   });
 });

@@ -53,6 +53,8 @@ interface Drawn extends View {
 interface Drag {
   view?: View;
   button: number;
+  /** A finger began it. */
+  touch: boolean;
   origin: Point;
   samples: Motion;
   moved: boolean;
@@ -920,6 +922,11 @@ export class MotionStage {
       this.host.cells("down", e, e.button);
       return;
     }
+    // A touch that is the first finger has no other finger down. One still
+    // counted here lifted without its lift being heard: what it began is let
+    // go as a lost pointer's is, so that this touch is a press of its own
+    // and no second finger of a pinch.
+    if (e.pointerType === "touch" && e.isPrimary && this.drag?.touch) this.rollback();
     // The plan a move that plays ends in is the one this press is for.
     const camera = (this.coming ?? this.plan)?.camera;
     if (this.passed || !this.takes() || this.pointers.size >= 2 || (e.button !== 0 && !(e.button === 1 && camera))) return;
@@ -945,7 +952,7 @@ export class MotionStage {
     this.root.setPointerCapture(e.pointerId);
     this.pointers.set(e.pointerId, at);
     const d: Drag = (this.drag = {
-      view, origin: at, samples: new Motion(at[0], at[1], e.timeStamp), button: e.button, sort: false, resizes: false, moved: caught,
+      view, origin: at, samples: new Motion(at[0], at[1], e.timeStamp), button: e.button, touch: e.pointerType === "touch", sort: false, resizes: false, moved: caught,
       camera, offset: this.offsets.get(view?.scroll ?? "") ?? 0, distance: 0, progress: 0,
     });
     clearTimeout(this.hold);
