@@ -3,9 +3,14 @@
 // made by hand in the surface's document, with the lists a browser would
 // give, so every browser runs these; the browser's own fingers and lists
 // are in fingers.spec.ts and through.spec.ts, by CDP.
+//
+// And a lift that is heard in one place only: a touch's events go to the
+// node it began on, and once a delta has taken that node out of the
+// document they reach nothing else. The long press (surface.ts) listens
+// there too.
 
 import { expect, test, type Page } from "@playwright/test";
-import { open, sansArea, sansMotion, send, surface, take } from "./helpers.ts";
+import { delta, open, sansArea, sansMotion, send, surface, take } from "./helpers.ts";
 
 test.use({ hasTouch: true });
 
@@ -15,10 +20,10 @@ const DOC =
   `<style>body{margin:0}#f{position:absolute;inset:0;touch-action:none}#b{position:absolute;right:0;top:0;width:60px;height:40px}</style>` +
   `<div id=f data-on="drag" data-steps="100 100"></div><button id=b>b</button>`;
 
-async function placed(page: Page) {
+async function placed(page: Page, doc = DOC) {
   await open(page, "?pty=0");
   await send(page, { a: "q", n: "0", v: "0.11,0.12,0.13" });
-  await send(page, { a: "doc", s: "x", q: "2" }, DOC);
+  await send(page, { a: "doc", s: "x", q: "2" }, doc);
   await send(page, { a: "place", s: "x", c: "40", r: "8", q: "2" });
   await take(page);
 }
@@ -102,4 +107,89 @@ test("a pen's contact is no finger in the count: one that lands beside a drag en
   expect(await drags(page)).toEqual([["dragend", "", true], ["dragstart", "f", false]]);
   await fire(page, "touchend", [b], [pen]);
   expect(await drags(page)).toEqual([["dragend", "f", false]]);
+});
+
+/** An element that takes a long press, under a node that a delta removes. */
+const held = (on: string) =>
+  `<style>body{margin:0}#m,#in{position:absolute;inset:0}#m{touch-action:none}</style><div id=m ${on}><span id=in>in</span></div>`;
+const MENU = held(`data-on="contextmenu"`);
+/** Past the long press (500 ms, SPEC §9.1). */
+const LONG = 700;
+
+/** What the program heard of `kinds`, each as its event and its target. */
+async function heard(page: Page, ...kinds: string[]) {
+  return (await take(page)).msgs
+    .filter((m) => m.get("a") === "ev" && kinds.includes(m.get("e") ?? ""))
+    .map((m) => [m.get("e"), m.get("t") ?? ""]);
+}
+
+async function gone(page: Page) {
+  await delta(page, { s: "x", q: "2" }, { op: "remove", t: "in" });
+  await expect(surface(page, "x").locator("#in")).toHaveCount(0);
+}
+
+test("a touch that lifts from a node a delta took away is no long press", async ({ page }) => {
+  await placed(page, MENU);
+  const f: Contact = { id: 0, x: 40, y: 60 };
+  // Held on the node, it is one.
+  await fire(page, "touchstart", [f], [f]);
+  await page.waitForTimeout(LONG);
+  expect(await heard(page, "contextmenu")).toEqual([["contextmenu", "m"]]);
+  await fire(page, "touchend", [f], []);
+  // Lifted from the node once it is gone, it is none.
+  await fire(page, "touchstart", [f], [f]);
+  await gone(page);
+  await fire(page, "touchend", [f], []);
+  await page.waitForTimeout(LONG);
+  expect(await heard(page, "contextmenu")).toEqual([]);
+});
+
+test("a touch that moves off on a node a delta took away is no long press, and one held still there is", async ({ page }) => {
+  await placed(page, MENU);
+  let f: Contact = { id: 0, x: 40, y: 60 };
+  await fire(page, "touchstart", [f], [f]);
+  await gone(page);
+  f = { ...f, x: f.x + 40 };
+  await fire(page, "touchmove", [f], [f]);
+  await page.waitForTimeout(LONG);
+  expect(await heard(page, "contextmenu")).toEqual([]);
+  await fire(page, "touchend", [f], []);
+  // Held still, the element that takes the long press is still there.
+  await placed(page, MENU);
+  f = { id: 0, x: 40, y: 60 };
+  await fire(page, "touchstart", [f], [f]);
+  await gone(page);
+  await page.waitForTimeout(LONG);
+  expect(await heard(page, "contextmenu")).toEqual([["contextmenu", "m"]]);
+  await fire(page, "touchend", [f], []);
+});
+
+test(`data-drag="hold": a touch that lifts from a node a delta took away picks nothing up`, async ({ page }) => {
+  await placed(page, held(`data-on="drag" data-drag="hold" data-steps="100 100"`));
+  const f: Contact = { id: 0, x: 40, y: 60 };
+  await fire(page, "touchstart", [f], [f]);
+  await gone(page);
+  await fire(page, "touchend", [f], []);
+  await page.waitForTimeout(LONG);
+  expect(await heard(page, "dragstart", "dragend", "contextmenu")).toEqual([]);
+});
+
+test("the browser's own finger, lifted from a node a delta took away, is no long press", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "a finger of the browser's own is CDP's");
+  await placed(page, MENU);
+  const r = (await surface(page, "x").locator("#m").boundingBox())!;
+  const cdp = await page.context().newCDPSession(page);
+  const at = [{ x: r.x + 40, y: r.y + 60, id: 0 }];
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: at });
+  await gone(page);
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await page.waitForTimeout(LONG);
+  expect(await heard(page, "contextmenu")).toEqual([]);
+  // And held there, it is one.
+  await placed(page, MENU);
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: at });
+  await gone(page);
+  await page.waitForTimeout(LONG);
+  expect(await heard(page, "contextmenu")).toEqual([["contextmenu", "m"]]);
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
 });

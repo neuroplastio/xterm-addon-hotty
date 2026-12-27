@@ -616,6 +616,9 @@ export class Surface {
    * (SPEC §9.1): where and when it began, and the timer that makes it one.
    * `done` once it has: the touch is the surface's to its lift. */
   private longPress: LongPress | null = null;
+  /** The nodes such touches began on, listened to for once they are taken
+   * out of the document (`longPressOn`). */
+  private readonly longPressNodes = new WeakSet<EventTarget>();
   private buttonHold: ButtonHold | null = null;
   private suppressMouse = false;
   private mismatchedButton = false;
@@ -3761,6 +3764,23 @@ export class Surface {
     const lp: LongPress = { id: t.identifier, x: t.clientX, y: t.clientY, el, mods: modsOf(e), timer: null, done: false, drag: !!drag, touched };
     lp.timer = setTimeout(() => this.longPressed(lp), LONG_PRESS_MS);
     this.longPress = lp;
+    this.longPressOn(t.target);
+  }
+
+  /** A touch's events go to the node it began on, and from one taken out of
+   * the document (a delta's) they reach nothing else: not the document,
+   * where the long press listens. Without them a touch that had lifted or
+   * moved off would be held still for all the timer knows. */
+  private longPressOn(node: EventTarget) {
+    if (this.longPressNodes.has(node)) return;
+    this.longPressNodes.add(node);
+    const gone = (type: string, f: (e: TouchEvent) => void) =>
+      node.addEventListener(type, (e) => {
+        if (!(node as Node).isConnected) f(e as TouchEvent);
+      }, { passive: false });
+    gone("touchmove", (e) => this.longPressMove(e));
+    gone("touchend", (e) => this.longPressEnd(e));
+    gone("touchcancel", (e) => this.longPressEnd(e));
   }
 
   /** The host takes the touch as a long press: a `contextmenu`, or the
