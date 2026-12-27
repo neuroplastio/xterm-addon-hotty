@@ -70,6 +70,9 @@ interface Drag {
   offset: number;
 }
 
+/** What has a stage's camera (SPEC §9.12). */
+type Phase = "held" | "coast" | "rest";
+
 interface Burst {
   action: string;
   axis: 0 | 1;
@@ -146,6 +149,13 @@ export class MotionStage {
    * browser tells no place of. */
   private passed: { pointer: number; button: number; last: PointerEvent } | null = null;
   private pointers = new Map<number, Point>();
+  /** What has the camera, as the program was last told or takes it to be
+   * (SPEC §9.12). */
+  private phase: Phase = "rest";
+  /** The pointers that hold the camera, each with its kind: those of a
+   * gesture and those the gesture left on the glass when it ended, to the
+   * last one's lift. */
+  private holding = new Map<number, string>();
 
   constructor(host: StageHost) {
     this.host = host;
@@ -164,10 +174,17 @@ export class MotionStage {
       const on = <K extends keyof HTMLElementEventMap>(type: K, f: (e: HTMLElementEventMap[K]) => void) => el.addEventListener(type, f, { passive: false, signal });
       on("pointerdown", (e) => this.down(e));
       on("pointermove", (e) => this.move(e));
-      on("pointerup", (e) => this.up(e));
+      on("pointerup", (e) => {
+        this.up(e);
+        this.letGo(e.pointerId);
+      });
       on("pointerleave", () => this.tooltip(""));
-      on("pointercancel", (e) => this.lost(e));
-      on("lostpointercapture", (e) => this.lost(e));
+      for (const type of ["pointercancel", "lostpointercapture"] as const) {
+        on(type, (e) => {
+          this.lost(e);
+          this.letGo(e.pointerId);
+        });
+      }
       on("wheel", (e) => this.wheel(e));
       on("contextmenu", (e) => e.preventDefault());
       // xterm.js listens around the stage, and none of this is for the cells:
@@ -192,6 +209,7 @@ export class MotionStage {
     );
     window.addEventListener("blur", () => {
       if (this.drag) this.rollback();
+      this.letGo();
       this.tooltip("");
     }, { signal });
     // A hidden page has no frames: nothing waits for one there.
@@ -412,6 +430,9 @@ export class MotionStage {
   /** Cuts a gesture or a flight short, back to the plan's own pose. */
   cancel() {
     if (!this.plan) return;
+    // The program has no part in this cut: it is told that the camera rests.
+    this.free();
+    this.tell("rest");
     this.stop();
     this.idle();
   }
@@ -676,10 +697,13 @@ export class MotionStage {
     this.drag = null;
     const pointers = [...this.pointers.keys()];
     this.pointers.clear();
-    for (const id of pointers) if (this.root.hasPointerCapture(id)) this.root.releasePointerCapture(id);
+    // A pointer that still holds the camera keeps its capture, so that its
+    // lift is heard wherever it is.
+    for (const id of pointers) if (!this.holding.has(id) && this.root.hasPointerCapture(id)) this.root.releasePointerCapture(id);
   }
 
   private stop() {
+    this.rested();
     this.clearGesture();
     this.stopCoast();
     this.stopCamera();
@@ -710,6 +734,7 @@ export class MotionStage {
 
   private activate(action: string, travel: Point = [0, 0], progress = 0, drop = "") {
     const from = this.plan!;
+    this.rested();
     this.stopCoast();
     this.stopCamera();
     this.clearGesture();
@@ -764,8 +789,46 @@ export class MotionStage {
     }
     this.cameraTimer ||= window.setTimeout(() => {
       this.cameraTimer = 0;
-      this.host.emit("camera", "", { rev: p.rev, camera: p.camera!.map(float) });
+      // A wheel's report says no phase: when it stops, nothing tells. Under
+      // a pointer that holds the camera it says so all the same.
+      this.host.emit("camera", "", { rev: p.rev, camera: p.camera!.map(float), ...(this.phase !== "rest" && { phase: this.phase }) });
     }, CAMERA_MS);
+  }
+
+  /** What has the camera changed (SPEC §9.12): told at once, where the camera
+   * is, in place of a report that waits. During a plan's move, with the plan
+   * and the camera it ends in. */
+  private tell(phase: Phase) {
+    if (phase === this.phase) return;
+    this.phase = phase;
+    const p = this.coming ?? this.plan;
+    if (!p?.camera) return;
+    this.stopCamera();
+    this.host.emit("camera", "", { rev: p.rev, camera: p.camera.map(float), phase });
+  }
+
+  /** A pointer that held the camera is up or lost, or with no `id` all of
+   * them are: when none holds it any more, it coasts or it rests. */
+  private letGo(id?: number) {
+    if (id === undefined) {
+      if (!this.holding.size) return;
+      this.free();
+    } else if (!this.holding.delete(id) || this.holding.size) return;
+    this.tell(this.coast ? "coast" : "rest");
+  }
+
+  /** No pointer holds the camera any more, whatever is still down. */
+  private free() {
+    const ids = [...this.holding.keys()];
+    this.holding.clear();
+    for (const id of ids) if (this.root.hasPointerCapture(id)) this.root.releasePointerCapture(id);
+  }
+
+  /** A plan or a committed action ends what had the camera: it is at rest
+   * with nothing told, and the pointers from before tell nothing more. */
+  private rested() {
+    this.free();
+    this.phase = "rest";
   }
 
   /** Writes now what waited for the frame: the plan's pose under the camera
@@ -804,6 +867,7 @@ export class MotionStage {
       vx *= decay;
       vy *= decay;
       this.coast = Math.hypot(vx, vy) > COAST_MIN ? requestAnimationFrame(tick) : 0;
+      if (!this.coast && this.phase === "coast") this.tell("rest");
     };
     if (Math.hypot(vx, vy) > COAST_MIN) this.coast = requestAnimationFrame(tick);
   }
@@ -870,6 +934,13 @@ export class MotionStage {
     this.tooltip("");
     const caught = this.coast !== 0;
     this.stopCoast();
+    if (camera) {
+      // A touch whose finger is the first has no other finger down: one that
+      // still counts as holding lifted unheard.
+      if (e.pointerType === "touch" && e.isPrimary) for (const [id, kind] of this.holding) if (kind === "touch") this.holding.delete(id);
+      this.holding.set(e.pointerId, e.pointerType);
+      this.tell("held");
+    }
     const view = this.pick(at);
     this.root.setPointerCapture(e.pointerId);
     this.pointers.set(e.pointerId, at);
@@ -1037,6 +1108,7 @@ export class MotionStage {
       return;
     }
     this.stopCoast();
+    if (this.phase === "coast") this.tell("rest");
     this.tooltip("");
     const at = this.point(e);
     if (p.camera) {
