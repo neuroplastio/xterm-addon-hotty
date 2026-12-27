@@ -152,7 +152,8 @@ export const MEASURE = "data-xterm-hotty-measure";
 export const CLIP = "data-xterm-hotty-clip";
 
 /** Set on the root while the addon reads which elements need `CLIP`: the
- * values the document gives them, without the host's. */
+ * values the document gives them, without the host's. Only the marked
+ * elements differ while it is set, so only they are restyled. */
 export const UNCLIPPED = "data-xterm-hotty-unclipped";
 
 /**
@@ -173,8 +174,17 @@ export const UNCLIPPED = "data-xterm-hotty-unclipped";
  *   marks are `overflow: hidden` there, important in the host's layer, so
  *   that the document's CSS cannot undo it: no scrollbar, and nothing the
  *   user does moves it.
+ *
+ * `regains`: the browser gives everything inside a box that scrolls the pan
+ * along its axis back, whatever the root's `touch-action` took (Chromium's
+ * effective touch action). There, a marked element that scrolls across
+ * again while the marks are read (`UNCLIPPED`) would have every element
+ * inside it restyled, and again when the mark holds once more: the whole
+ * list, where the list's scroller is marked. The host then holds the
+ * marked elements' `touch-action` for that moment. Not elsewhere: in WebKit
+ * nothing inside changes without it, and everything inside does with it.
  */
-export function scrollCss(axes: number, pageScrolls: boolean): string {
+export function scrollCss(axes: number, pageScrolls: boolean, regains = false): string {
   if (!axes) {
     return [
       "@layer hotty-host {",
@@ -188,6 +198,14 @@ export function scrollCss(axes: number, pageScrolls: boolean): string {
   if (axes !== 3) {
     const clipped = axes === 1 ? "overflow-x" : "overflow-y";
     lines.push(`:root, :root:not([${UNCLIPPED}]) [${CLIP}] { ${clipped}: hidden !important; }`);
+    if (regains) {
+      // With the root's own value on the marked element for that moment,
+      // nothing inside it changes. Not important, so that a `touch-action`
+      // the document gives the element stays: the host's would change what
+      // is inside it then, where nothing changed before. Nothing is touched
+      // or drawn while it holds.
+      lines.push(`:root[${UNCLIPPED}] [${CLIP}] { touch-action: ${rootTouchAction(axes, pageScrolls)}; }`);
+    }
   }
   lines.push("}");
   return lines.join("\n");

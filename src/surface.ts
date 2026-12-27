@@ -79,7 +79,7 @@ function baseOf(doc: Document): string {
 
 /** The stylesheet of a surface that scrolls along `axes`. */
 const hostSheet = (css: string, axes: number, pageScrolls: boolean, detached: boolean) =>
-  [css, scrollCss(axes, pageScrolls), ...(detached ? [DETACHED_CSS] : [])].join("\n");
+  [css, scrollCss(axes, pageScrolls, chromium), ...(detached ? [DETACHED_CSS] : [])].join("\n");
 
 /** What a new surface's frame is made with. */
 export function frameSpec(host: Pick<SurfaceHost, "layer" | "policy" | "fonts" | "pageScrolls">, css: string, scheme: Scheme): FrameSpec {
@@ -1046,6 +1046,11 @@ export class Surface {
    * rule off (`UNCLIPPED`), each time the document or its style may have
    * changed: a document, a delta, the host stylesheet. Style only, no
    * layout, and only for a document with `scroll` of 1 or 2.
+   *
+   * The rule goes off only where an element is marked: with none, every
+   * element shows the document's own value as it is, and nothing is
+   * restyled for the reading. With some, they alone are restyled, off and
+   * on (`scrollCss`).
    */
   private clip() {
     const prop = this.axes === 1 ? "overflowX" : this.axes === 2 ? "overflowY" : null;
@@ -1055,11 +1060,13 @@ export class Surface {
     if (prop) {
       const root = this.doc.documentElement;
       const win = this.frame.contentWindow!;
-      this.resolver.setOwn(root, UNCLIPPED, "");
-      for (const el of [this.doc.body, ...Array.from(this.doc.body.querySelectorAll("*"))]) {
+      const read = (el: Element) => {
         if (/auto|scroll/.test(win.getComputedStyle(el)[prop])) want.add(el);
-      }
-      this.resolver.removeOwn(root, UNCLIPPED);
+      };
+      if (marked.size) this.resolver.setOwn(root, UNCLIPPED, "");
+      read(this.doc.body);
+      for (const el of this.doc.body.querySelectorAll("*")) read(el);
+      if (marked.size) this.resolver.removeOwn(root, UNCLIPPED);
     }
     for (const el of marked) if (!want.has(el)) this.resolver.removeOwn(el, CLIP);
     for (const el of want) if (!marked.has(el)) this.resolver.setOwn(el, CLIP, "");

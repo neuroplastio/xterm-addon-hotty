@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { fontFaces, fontStack } from "../../src/hostcss.ts";
+import { CLIP, fontFaces, fontStack, scrollCss, UNCLIPPED } from "../../src/hostcss.ts";
 
 test("the font goes just before monospace, which ends every stack", () => {
   const ours = '"AdwaitaMono Nerd Font Propo"';
@@ -45,4 +45,24 @@ test("IBM Plex Sans has its three weights, from the same directory; none without
   for (const f of plex) assert.match(f, /font-display: swap;/);
   // Plex is what a document names, not the terminal's font.
   assert.ok(!fontStack("Iosevka", true).includes("Plex Sans"));
+});
+
+test("a document that scrolls one way clips the marked elements the other way, unless they are being read", () => {
+  assert.match(scrollCss(1, false), new RegExp(`:root, :root:not\\(\\[${UNCLIPPED}\\]\\) \\[${CLIP}\\] \\{ overflow-x: hidden !important; \\}`));
+  assert.match(scrollCss(2, false), /overflow-y: hidden !important/);
+  for (const axes of [0, 3]) assert.doesNotMatch(scrollCss(axes, false), new RegExp(CLIP));
+});
+
+test("where a box that scrolls gives the pan back, a marked element keeps the root's touch-action while it is read, and gives way to the document's", () => {
+  const held = (axes: number, pageScrolls: boolean) => new RegExp(`:root\\[${UNCLIPPED}\\] \\[${CLIP}\\] \\{ touch-action: ${axes === 1 ? (pageScrolls ? "manipulation" : "pan-y") : pageScrolls ? "manipulation" : "pan-x"}; \\}`);
+  for (const axes of [1, 2]) {
+    for (const pageScrolls of [false, true]) {
+      assert.match(scrollCss(axes, pageScrolls, true), held(axes, pageScrolls));
+      // Not important: the document's own value on the element stays.
+      assert.doesNotMatch(scrollCss(axes, pageScrolls, true), /touch-action: [a-z -]+ !important/);
+      // Elsewhere nothing is held: there it would change what nothing changed.
+      assert.doesNotMatch(scrollCss(axes, pageScrolls), new RegExp(`\\[${UNCLIPPED}\\] \\[${CLIP}\\] \\{ touch-action`));
+    }
+  }
+  for (const axes of [0, 3]) assert.doesNotMatch(scrollCss(axes, false, true), new RegExp(UNCLIPPED));
 });
