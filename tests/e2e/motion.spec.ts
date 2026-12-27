@@ -467,16 +467,16 @@ test("with the WebGL renderer, or none whose rows can be copied, there are no ce
   expect(await answers(page)).toEqual(["EINVAL"]);
 });
 
+const fingers = async (page: Page) => {
+  const cdp = await page.context().newCDPSession(page);
+  const o = (await stage(page).boundingBox())!;
+  return (type: "touchStart" | "touchMove" | "touchEnd" | "touchCancel", ...points: [number, number][]) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y], id) => ({ x: o.x + x, y: o.y + y, id })) });
+};
+
 test.describe("touch", () => {
   test.use({ hasTouch: true });
   test.beforeEach(({ browserName }) => test.skip(browserName !== "chromium", "Playwright gives Firefox no touch moves"));
-
-  const fingers = async (page: Page) => {
-    const cdp = await page.context().newCDPSession(page);
-    const o = (await stage(page).boundingBox())!;
-    return (type: "touchStart" | "touchMove" | "touchEnd" | "touchCancel", ...points: [number, number][]) =>
-      cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y], id) => ({ x: o.x + x, y: o.y + y, id })) });
-  };
 
   test("a finger scrubs, holds and carries, and two pinch; none of it reaches the terminal", async ({ page }) => {
     const { r } = await start(page);
@@ -535,6 +535,386 @@ test.describe("touch", () => {
     expect(Math.round(k! * 1000) / 1000).toBe(0.86);
     const [x, y, w] = await at(page, box("one"));
     expect([x, y, w]).toEqual([-22, 14, 86]);
+  });
+});
+
+// A plan's own move, and a rollback, play on under a pointer that goes down
+// meanwhile, and are over where they end once it has moved (SPEC §9.12 holds
+// the stage only while an action waits for its answer).
+test.describe("a gesture that begins while a move plays", () => {
+  const rev = (page: Page) => stage(page).getAttribute("data-rev");
+  const camera = (page: Page) => page.evaluate(() => window.hotty.addon.motionCamera!.map((n) => Math.round(n * 100) / 100));
+  /** A view of the world with a tap, 50 px wide at (50, 50) under the first
+   * camera and at (90, 70) under the second: (95, 85) is on it all the way. */
+  const scene = ([x, y, k]: [number, number, number], more: Record<string, unknown> = {}) => ({
+    camera: [x, y, float(k)],
+    views: [{ id: "a", src: "one", r: [100, 100, 100, 100], world: true, hit: { tap: "in" } }],
+    ...more,
+  });
+  /** The first plan at rest, and the second on its way for `ms`. */
+  const moving = async (page: Page, ms: number, more: Record<string, unknown> = {}) => {
+    await start(page);
+    await plan(page, 1, scene([0, 0, 0.5]));
+    expect(await plan(page, 2, scene([40, 20, 0.5], { ms, ...more }))).toBe("ok");
+    return (await stage(page).boundingBox())!;
+  };
+
+  test("a press is taken and the move plays on; when the pointer has moved, the move is over where it ends and the pan goes on from there", async ({ page }) => {
+    const o = await moving(page, 2000);
+    await page.mouse.move(o.x + 300, o.y + 200);
+    await page.mouse.down();
+    await page.mouse.move(o.x + 305, o.y + 200);
+    expect(await rev(page)).toBe("1");
+    // Past the slop: the plan's own pose, and nothing of the way here added.
+    await page.mouse.move(o.x + 320, o.y + 200);
+    expect(await rev(page)).toBe("2");
+    expect(await camera(page)).toEqual([40, 20, 0.5]);
+    await frames(page);
+    expect(await at(page, box("one"))).toEqual([90, 70, 50, 50]);
+    await page.mouse.move(o.x + 350, o.y + 210);
+    await frames(page);
+    expect(await at(page, box("one"))).toEqual([120, 80, 50, 50]);
+    await page.waitForTimeout(200);
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    // One plan's camera is told: the one the move ended in.
+    const told = await moves(page, "camera");
+    expect(told.length).toBeGreaterThan(0);
+    expect(told.map((t) => t.rev)).toEqual(told.map(() => 2));
+    expect(values(told.at(-1)!.camera)).toEqual([70, 30, 0.5]);
+  });
+
+  test("a press that moves nowhere leaves the move whole; its tap acts when the move has landed, and two of them act once", async ({ page }) => {
+    await start(page);
+    await plan(page, 1, scene([0, 0, 0.5]));
+    await page.evaluate(() => {
+      const el = document.querySelector<HTMLElement>(".hotty-motion")!;
+      const w = window as unknown as { sent: number; landed?: number };
+      w.sent = performance.now();
+      new MutationObserver(() => {
+        if (el.dataset.rev === "2") w.landed ??= performance.now();
+      }).observe(el, { attributes: true, attributeFilter: ["data-rev"] });
+    });
+    await plan(page, 2, scene([40, 20, 0.5], { ms: 1500 }));
+    const o = (await stage(page).boundingBox())!;
+    await page.mouse.click(o.x + 95, o.y + 85);
+    await page.mouse.click(o.x + 95, o.y + 85);
+    expect(await rev(page)).toBe("1");
+    expect(await moves(page)).toEqual([]);
+    await expect(stage(page)).toHaveAttribute("data-rev", "2");
+    expect(await page.evaluate(() => (window as unknown as { sent: number; landed: number }).landed - (window as unknown as { sent: number }).sent)).toBeGreaterThan(1490);
+    await page.waitForTimeout(100);
+    const told = await moves(page);
+    expect(told).toHaveLength(1);
+    expect(told[0]).toMatchObject({ s: "scene", t: "in", rev: 2, drop: "" });
+    expect([values(told[0]!.travel), values(told[0]!.camera)]).toEqual([[0, 0], [40, 20, 0.5]]);
+    // It waits for its answer as any action does.
+    await page.mouse.click(o.x + 95, o.y + 85);
+    expect(await moves(page)).toEqual([]);
+  });
+
+  test("a tap that waits is dropped by a gesture that begins after it", async ({ page }) => {
+    const o = await moving(page, 2000);
+    await page.mouse.click(o.x + 95, o.y + 85);
+    await grab(page, 300, 200, 40, 20);
+    expect(await rev(page)).toBe("2");
+    await page.waitForTimeout(200);
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    expect(await moves(page)).toEqual([]);
+  });
+
+  test("a tap that waits is dropped by a plan that is not the one it was made under", async ({ page }) => {
+    const o = await moving(page, 2000);
+    await page.mouse.click(o.x + 95, o.y + 85);
+    expect(await plan(page, 3, scene([40, 20, 0.5], { ms: 0 }))).toBe("ok");
+    await expect(stage(page)).toHaveAttribute("data-rev", "3");
+    await page.waitForTimeout(200);
+    expect(await moves(page)).toEqual([]);
+    // The stage is the new plan's: a tap now is an ordinary one.
+    await page.mouse.click(o.x + 95, o.y + 85);
+    expect((await moves(page)).map((m) => [m.t, m.rev])).toEqual([["in", 3]]);
+  });
+
+  test("a tap that waits is dropped when the motion ends", async ({ page }) => {
+    const o = await moving(page, 400);
+    await page.mouse.click(o.x + 95, o.y + 85);
+    await send(page, { a: "place", s: "scene", c: "30", r: "5" });
+    await page.waitForTimeout(600);
+    expect(await moves(page)).toEqual([]);
+  });
+
+  test("a press let go after the move has landed is an ordinary tap", async ({ page }) => {
+    const o = await moving(page, 400);
+    await page.mouse.move(o.x + 95, o.y + 85);
+    await page.mouse.down();
+    await expect(stage(page)).toHaveAttribute("data-rev", "2");
+    expect(await moves(page)).toEqual([]);
+    await page.mouse.up();
+    expect((await moves(page)).map((m) => [m.t, m.rev])).toEqual([["in", 2]]);
+  });
+
+  test("a view that is leaving is nothing to press: its tap is not told under the plan that does not have it", async ({ page }) => {
+    await start(page);
+    await plan(page, 1, { views: [{ id: "old", src: "one", r: [0, 0, 100, 100], hit: { tap: "gone" } }] });
+    await plan(page, 2, { ms: 600, views: [{ id: "new", src: "two", r: [200, 0, 100, 100], hit: { tap: "here" } }] });
+    const o = (await stage(page).boundingBox())!;
+    await page.mouse.click(o.x + 50, o.y + 50);
+    await expect(stage(page)).toHaveAttribute("data-rev", "2");
+    await page.waitForTimeout(100);
+    expect(await moves(page)).toEqual([]);
+  });
+
+  test("while an action waits for its answer, and while its plan waits for the action's move, a press is nothing", async ({ page }) => {
+    await start(page);
+    const to = { camera: [0, 0, float(1)], views: [{ id: "a", src: "one", r: [100, 100, 100, 100], world: true }] };
+    expect(await plan(page, 1, scene([0, 0, 0.5], { ms: 2000, routes: { in: to } }))).toBe("ok");
+    const o = (await stage(page).boundingBox())!;
+    await page.mouse.click(o.x + 60, o.y + 60);
+    expect((await moves(page)).map((m) => m.t)).toEqual(["in"]);
+    await grab(page, 300, 200, 40, 20);
+    await page.mouse.up();
+    expect(await camera(page)).toEqual([0, 0, 0.5]);
+    // The answer comes while the action's move plays, and waits for it.
+    expect(await plan(page, 2, scene([0, 0, 0.5], { ack: "in" }))).toBe("ok");
+    expect(await rev(page)).toBe("1");
+    await grab(page, 300, 200, 40, 20);
+    await page.mouse.up();
+    await page.mouse.click(o.x + 60, o.y + 60);
+    expect(await rev(page)).toBe("1");
+    await expect(stage(page)).toHaveAttribute("data-rev", "2");
+    await page.waitForTimeout(200);
+    expect(await camera(page)).toEqual([0, 0, 0.5]);
+    const { msgs } = await take(page);
+    expect(msgs.filter((m) => m.get("a") === "ev" && m.get("e") !== "pointer")).toEqual([]);
+  });
+
+  test("a swipe that begins while a rollback plays counts from its press", async ({ page }) => {
+    const { r } = await start(page);
+    await plan(page, 1, {
+      views: [{ id: "a", src: "one", r, hit: { left: "go" } }],
+      routes: { go: { distance: 100, threshold: 80, views: [{ id: "a", src: "two", r: [-100, 0, r[2], r[3]] }] } },
+    });
+    // Let go short of the threshold, it goes back for a moment. The view is
+    // drawn under the second press all the way back.
+    await grab(page, 90, 60, -75, 0);
+    await page.mouse.up();
+    await grab(page, 90, 60, -85, 0);
+    await page.mouse.up();
+    const told = await moves(page);
+    expect(told.map((m) => [m.t, values(m.travel)])).toEqual([["go", [-85, 0]]]);
+  });
+
+  test("a window that loses the focus under a press lets it go, and the move plays on with its cells as they were", async ({ page }) => {
+    const { pose } = await live(page);
+    expect(await plan(page, 2, { ...pose, ms: 2000 })).toBe("ok");
+    const frozen = page.locator(".hotty-frozen");
+    await expect(frozen).toHaveCount(1);
+    const o = (await stage(page).boundingBox())!;
+    await page.mouse.move(o.x + 250, o.y + 230);
+    await page.mouse.down();
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    await frames(page);
+    await expect(frozen).toHaveCount(1);
+    expect(await rev(page)).toBe("1");
+    await page.mouse.up();
+    await expect(stage(page)).toHaveAttribute("data-rev", "2");
+    await expect(frozen).toHaveCount(0);
+    await page.waitForTimeout(100);
+    expect(await moves(page)).toEqual([]);
+  });
+
+  // At rest the stage is open over the live cells, and a press there is the
+  // terminal's. While a move plays they are a picture of themselves on the
+  // stage, and a press on it is nobody's.
+  test("a press on the live cells is nothing while a move plays, whatever their view's zone says; at rest it is the terminal's", async ({ page }) => {
+    const { w, h, pose } = await live(page, [], { hit: { tap: "go", left: "go" } });
+    await write(page, "\x1b[?1000h\x1b[?1006h");
+    await take(page);
+    expect(await plan(page, 2, { ...pose, ms: 2000 })).toBe("ok");
+    const o = (await stage(page).boundingBox())!;
+    await page.mouse.click(o.x + 4.5 * w, o.y + 1.5 * h);
+    await grab(page, 10.5 * w, 1.5 * h, -60, 0);
+    expect(await rev(page)).toBe("1");
+    await page.mouse.up();
+    await expect(stage(page)).toHaveAttribute("data-rev", "2");
+    await page.waitForTimeout(100);
+    const { raw, msgs } = await take(page);
+    expect(raw).toBe("");
+    expect(msgs.filter((m) => m.get("a") === "ev" && m.get("e") !== "pointer")).toEqual([]);
+    await page.mouse.click(o.x + 4.5 * w, o.y + 1.5 * h);
+    const rest = await take(page);
+    expect(rest.raw).toContain("\x1b[<0;5;2M");
+    expect(rest.msgs.filter((m) => m.get("a") === "ev" && m.get("e") !== "pointer")).toEqual([]);
+  });
+
+  /** Live cells with no zone beside a view of the world, under a camera. */
+  const beside = async (page: Page) => {
+    const s = await start(page);
+    await send(page, { a: "cells", s: "grid" });
+    await write(page, "\x1b[2;3H");
+    await send(page, { a: "place", s: "grid", c: "20", r: "5", C: "1" });
+    const pose = { camera: [0, 0, float(1)], views: [{ id: "a", cells: "grid" }, { id: "w", src: "one", r: [300, 150, 100, 100], world: true }] };
+    expect(await plan(page, 1, pose)).toBe("ok");
+    expect(await plan(page, 2, { ...pose, ms: 2000 })).toBe("ok");
+    return { ...s, o: (await stage(page).boundingBox())! };
+  };
+
+  test("a drag on live cells with no zone pans no camera while a move plays", async ({ page }) => {
+    const { w, h } = await beside(page);
+    await grab(page, 10.5 * w, 1.5 * h, -60, 20);
+    expect(await rev(page)).toBe("1");
+    await page.mouse.up();
+    await expect(stage(page)).toHaveAttribute("data-rev", "2");
+    await page.waitForTimeout(200);
+    expect(await camera(page)).toEqual([0, 0, 1]);
+    expect((await take(page)).msgs.filter((m) => m.get("a") === "ev" && m.get("e") !== "pointer")).toEqual([]);
+  });
+
+  test("a view with a zone over the live cells is pressed while a move plays as any view is", async ({ page }) => {
+    const { pose } = await live(page, [{ id: "top", src: "one", r: [60, 30, 40, 20], hit: { tap: "go" } }]);
+    expect(await plan(page, 2, { ...pose, ms: 1000 })).toBe("ok");
+    const o = (await stage(page).boundingBox())!;
+    await page.mouse.click(o.x + 80, o.y + 40);
+    expect(await rev(page)).toBe("1");
+    await expect(stage(page)).toHaveAttribute("data-rev", "2");
+    await page.waitForTimeout(100);
+    expect((await moves(page)).map((m) => [m.t, m.rev])).toEqual([["go", 2]]);
+  });
+
+  /** Two views that can be carried, and the same plan again on its way. */
+  const carried = async (page: Page) => {
+    const { r } = await start(page);
+    const pose = { views: [{ id: "a", src: "one", r, hit: { reorder: "a" } }, { id: "b", src: "two", r: [250, 0, 80, 80], hit: { reorder: "b" } }] };
+    await plan(page, 1, pose);
+    expect(await plan(page, 2, { ...pose, ms: 2000 })).toBe("ok");
+    const o = (await stage(page).boundingBox())!;
+    await page.mouse.move(o.x + 50, o.y + 50);
+    await page.mouse.down();
+    // Longer than a view is held to be carried, and the move still plays.
+    await page.waitForTimeout(600);
+    expect(await rev(page)).toBe("1");
+    await expect(copies(page, "one").filter({ visible: true })).toHaveCount(1);
+    return o;
+  };
+
+  test("a view held long enough under a move is drawn as carried when the move is over, and its drop is told under the plan it ended in", async ({ page }) => {
+    const o = await carried(page);
+    await expect(stage(page)).toHaveAttribute("data-rev", "2");
+    // The view where it is, and the one the pointer carries.
+    await expect(copies(page, "one").filter({ visible: true })).toHaveCount(2);
+    await page.mouse.move(o.x + 280, o.y + 40, { steps: 3 });
+    await page.mouse.up();
+    expect((await moves(page)).map((m) => [m.t, m.drop, m.rev])).toEqual([["a", "b", 2]]);
+  });
+
+  test("a view held long enough and let go before the move is over is not carried, and nothing is told", async ({ page }) => {
+    await carried(page);
+    await page.mouse.up();
+    expect(await rev(page)).toBe("1");
+    await expect(stage(page)).toHaveAttribute("data-rev", "2");
+    await expect(copies(page, "one").filter({ visible: true })).toHaveCount(1);
+    await page.waitForTimeout(100);
+    expect(await moves(page)).toEqual([]);
+  });
+
+  test.describe("by touch", () => {
+    test.use({ hasTouch: true });
+    test.beforeEach(({ browserName }) => test.skip(browserName !== "chromium", "Playwright gives Firefox no touch moves"));
+
+    test("a second finger on the live cells is not taken: the move plays on, and the first pans alone", async ({ page }) => {
+      const { w, h } = await beside(page);
+      const touch = await fingers(page);
+      await touch("touchStart", [350, 250]);
+      await touch("touchStart", [350, 250], [10.5 * w, 1.5 * h]);
+      // With two fingers down the browser brings a move with its next frame.
+      await touch("touchMove", [350, 250], [10.5 * w + 30, 1.5 * h]);
+      await frames(page);
+      expect(await rev(page)).toBe("1");
+      await touch("touchMove", [370, 250], [10.5 * w + 30, 1.5 * h]);
+      await frames(page);
+      expect(await rev(page)).toBe("2");
+      await touch("touchMove", [400, 260], [10.5 * w + 30, 1.5 * h]);
+      await page.waitForTimeout(200);
+      await touch("touchEnd");
+      expect(await camera(page)).toEqual([30, 10, 1]);
+    });
+
+    /** Two fingers 100 px apart about (150, 100), to 172 px. */
+    const pinch = async (touch: Awaited<ReturnType<typeof fingers>>) => {
+      await touch("touchStart", [100, 100], [200, 100]);
+      for (let i = 1; i <= 6; i++) await touch("touchMove", [100 - 6 * i, 100], [200 + 6 * i, 100]);
+      await touch("touchEnd");
+    };
+
+    test("one finger leaves the move playing; a second ends it at once, and the two pinch from the camera it ended at", async ({ page }) => {
+      await start(page);
+      await plan(page, 1, scene([0, 0, 0.5]));
+      await plan(page, 2, scene([20, 10, 0.6], { ms: 2000 }));
+      const touch = await fingers(page);
+      await touch("touchStart", [100, 100]);
+      expect(await rev(page)).toBe("1");
+      await touch("touchStart", [100, 100], [200, 100]);
+      expect(await rev(page)).toBe("2");
+      for (let i = 1; i <= 6; i++) await touch("touchMove", [100 - 6 * i, 100], [200 + 6 * i, 100]);
+      await touch("touchEnd");
+      // 1.72 times about (150, 100), from [20, 10, 0.6].
+      expect(await camera(page)).toEqual([-73.6, -54.8, 1.03]);
+      await page.waitForTimeout(200);
+      const told = await moves(page, "camera");
+      expect(told.length).toBeGreaterThan(0);
+      expect(told.map((t) => t.rev)).toEqual(told.map(() => 2));
+    });
+
+    test("a finger pans from where the move ends", async ({ page }) => {
+      await moving(page, 2000);
+      const touch = await fingers(page);
+      await touch("touchStart", [300, 200]);
+      await touch("touchMove", [305, 200]);
+      expect(await rev(page)).toBe("1");
+      await touch("touchMove", [320, 200]);
+      expect(await rev(page)).toBe("2");
+      await touch("touchMove", [350, 210]);
+      await page.waitForTimeout(200);
+      await touch("touchEnd");
+      expect(await camera(page)).toEqual([70, 30, 0.5]);
+    });
+
+    test("a finger lifted without moving leaves the move playing, and one that is lost does too", async ({ page }) => {
+      await moving(page, 2000);
+      const touch = await fingers(page);
+      await touch("touchStart", [300, 200]);
+      await touch("touchCancel");
+      await touch("touchStart", [300, 200]);
+      await touch("touchEnd");
+      expect(await rev(page)).toBe("1");
+      expect(await at(page, box("one"))).not.toEqual([90, 70, 50, 50]);
+    });
+
+    for (const gap of [0, 60, 120, 170, 250, 400]) {
+      test(`a pinch that begins ${gap} ms after a plan with a move of 180 ms counts whole`, async ({ page }) => {
+        await start(page);
+        await plan(page, 1, scene([0, 0, 0.5]));
+        const touch = await fingers(page);
+        await pinch(touch);
+        expect(await camera(page)).toEqual([-108, -72, 0.86]);
+        await page.waitForTimeout(200);
+        await take(page);
+        // The program's plan for where the camera is now, as it comes a
+        // while after the camera was told.
+        await plan(page, 2, scene([-108, -72, 0.86], { ms: 180 }));
+        await page.waitForTimeout(gap);
+        await touch("touchStart", [100, 100], [200, 100]);
+        for (let i = 1; i <= 6; i++) await touch("touchMove", [100 + 3 * i, 100], [200 - 3 * i, 100]);
+        await touch("touchEnd");
+        // 0.64 times about (150, 100), from [-108, -72, 0.86].
+        expect(await camera(page)).toEqual([-15.12, -10.08, 0.55]);
+        await page.waitForTimeout(200);
+        const told = await moves(page, "camera");
+        expect(told.length).toBeGreaterThan(0);
+        expect(told.map((t) => t.rev)).toEqual(told.map(() => 2));
+      });
+    }
   });
 });
 

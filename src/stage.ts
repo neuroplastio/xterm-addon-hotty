@@ -127,6 +127,11 @@ export class MotionStage {
   private tip = "";
 
   private frame = 0;
+  /** What the move that plays does when it ends. */
+  private landing: (() => void) | null = null;
+  /** A tap made while a move played, which acts when it has landed: the
+   * view's id and its action. */
+  private tapped: [string, string] | null = null;
   private coast = 0;
   /** The frame a camera move waits for to write its views. */
   private late = 0;
@@ -524,12 +529,24 @@ export class MotionStage {
   /** Opens the stage over the live cells, but where a later view covers
    * them, and takes the pointer for the views above them that want it. */
   private open(views: Drawn[], live: number) {
-    const at = live < 0 ? null : overlap(views[live]!.r, [0, 0, ...this.size]);
-    if (!at) {
+    const cells = this.above(views, live);
+    if (!cells) {
       this.root.style.clipPath = "";
       this.guard([]);
       return;
     }
+    const box = ([x, y, w, h]: Rect) => `M${x} ${y}h${w}v${h}h${-w}Z`;
+    this.root.style.clipPath = `path(evenodd, "${[[0, 0, ...this.size] as Rect, ...uncovered(cells.at, cells.covers)].map(box).join("")}")`;
+    this.guard(cells.takes);
+  }
+
+  /** Where the cells' view, `views[live]`, is on the stage, and where the
+   * views after it lie over it: those that cover the cells (a source), and
+   * those that take the pointer there (a zone). Null with no such view on
+   * the stage. */
+  private above(views: Drawn[], live: number): { at: Rect; covers: Rect[]; takes: Rect[] } | null {
+    const at = live < 0 ? null : overlap(views[live]!.r, [0, 0, ...this.size]);
+    if (!at) return null;
     const covers: Rect[] = [];
     const takes: Rect[] = [];
     for (const v of views.slice(live + 1)) {
@@ -537,9 +554,19 @@ export class MotionStage {
       if (r && v.src) covers.push(r);
       if (r && v.hit) takes.push(r);
     }
-    const box = ([x, y, w, h]: Rect) => `M${x} ${y}h${w}v${h}h${-w}Z`;
-    this.root.style.clipPath = `path(evenodd, "${[[0, 0, ...this.size] as Rect, ...uncovered(at, covers)].map(box).join("")}")`;
-    this.guard(takes);
+    return { at, covers, takes };
+  }
+
+  /** A point is the cells' in the picture of a move that plays: on the view
+   * that shows them live in the plan it ends in, where it is drawn now,
+   * and under no later view that covers them or takes the pointer. At rest
+   * the stage is open there and the terminal has the pointer (`open`);
+   * while the move plays the cells are a picture of themselves, somewhere
+   * else perhaps, and a press on it is neither's. */
+  private onCells(at: Point): boolean {
+    const id = (this.coming ?? this.plan)?.views.find((v) => v.cells !== undefined)?.id;
+    const cells = id === undefined ? null : this.above(this.pose, this.pose.findIndex((v) => v.id === id));
+    return cells !== null && contains(cells.at, at) && ![...cells.covers, ...cells.takes].some((r) => contains(r, at));
   }
 
   /** The same boxes stay the same elements: one made anew under the pointer
@@ -599,16 +626,46 @@ export class MotionStage {
       const t = duration ? clamp((now - start) / duration) : 1;
       this.draw(this.between(from, to, shift, b + (a - b) * (1 - t) ** 3));
       this.frame = t < 1 ? requestAnimationFrame(tick) : 0;
-      if (t >= 1) done();
+      if (t >= 1) this.land();
     };
+    this.landing = done;
     tick(start);
+  }
+
+  /** The move that plays is over, where it ends: in time, or now, because
+   * a gesture that began under it is under way. Then a tap made meanwhile
+   * acts, if the plan still has its view with that action. */
+  private land() {
+    const done = this.landing;
+    cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    this.landing = null;
+    done?.();
+    const d = this.drag;
+    const tap = this.tapped;
+    this.tapped = null;
+    if (!this.plan || this.placed === null) return;
+    if (d?.sort) {
+      // Held long enough while the move played: it is carried from here.
+      const at = this.pointers.values().next().value ?? d.origin;
+      this.lift(d, at[0] - d.origin[0], at[1] - d.origin[1]);
+    } else if (tap && !d && this.ready() && this.plan.views.some((v) => v.id === tap[0] && v.hit?.tap === tap[1])) this.activate(tap[1]);
   }
 
   // --- Gestures ---------------------------------------------------------------
 
-  /** A gesture may begin. */
+  /** The stage is at rest: a gesture may act. */
   private ready(): boolean {
     return this.plan !== null && this.placed !== null && !this.frame && !this.pending;
+  }
+
+  /** A pointer may be taken: at rest, and while a move plays that no action
+   * waits behind, a plan's own or a rollback. That move plays on under a
+   * press, and is over where it ends once the pointer has moved or a second
+   * finger is down (`land`). While an action waits for its answer nothing
+   * is taken (SPEC §9.12). */
+  private takes(): boolean {
+    return this.plan !== null && this.placed !== null && !this.pending;
   }
 
   private clearGesture() {
@@ -628,6 +685,8 @@ export class MotionStage {
     this.stopCamera();
     cancelAnimationFrame(this.frame);
     this.frame = 0;
+    this.landing = null;
+    this.tapped = null;
     this.pending = "";
     this.queued = null;
     this.coming = null;
@@ -643,6 +702,9 @@ export class MotionStage {
   }
 
   private rollback() {
+    // Under a move that plays, a press was no gesture yet: it is let go and
+    // the move plays on, with its cells as they are.
+    if (this.frame) return this.clearGesture();
     this.back(this.drag?.action, this.drag?.progress ?? 0);
   }
 
@@ -673,8 +735,18 @@ export class MotionStage {
     else this.idle();
   }
 
+  /** The view at a point. While a move plays, the one drawn there now, of
+   * those the plan it ends in has: a view that is leaving is nothing to
+   * press, and its zone is the old plan's. */
   private pick(at: Point): View | undefined {
-    return this.plan ? this.project(this.plan).findLast((v) => v.hit && v.alpha > 0 && contains(v.r, at) && (!v.clip || contains(v.clip, at))) : undefined;
+    const end = this.coming ?? this.plan;
+    if (!end) return undefined;
+    const rest = this.project(end);
+    const under = (v: Drawn) => v.alpha > 0 && contains(v.r, at) && (!v.clip || contains(v.clip, at));
+    if (!this.frame) return rest.findLast((v) => v.hit && under(v));
+    const zones = new Map(rest.filter((v) => v.hit).map((v) => [v.id, v]));
+    const drawn = this.pose.findLast((v) => zones.has(v.id) && under(v));
+    return drawn && zones.get(drawn.id);
   }
 
   /** Moves the camera. The views are written once a frame, however many
@@ -784,18 +856,26 @@ export class MotionStage {
       this.host.cells("down", e, e.button);
       return;
     }
-    if (this.passed || !this.ready() || this.pointers.size >= 2 || (e.button !== 0 && !(e.button === 1 && this.plan!.camera))) return;
+    // The plan a move that plays ends in is the one this press is for.
+    const camera = (this.coming ?? this.plan)?.camera;
+    if (this.passed || !this.takes() || this.pointers.size >= 2 || (e.button !== 0 && !(e.button === 1 && camera))) return;
+    const at = this.point(e);
+    if (this.frame && this.onCells(at)) return;
+    // Another gesture begins: a tap that waited for the move is none.
+    this.tapped = null;
+    // A second finger ends the move now, and the two pinch from where it
+    // ended; one alone leaves it playing until it has moved.
+    if (this.frame && this.pointers.size) this.land();
     if (this.burst) this.back(this.burst.action, 0);
     this.tooltip("");
     const caught = this.coast !== 0;
     this.stopCoast();
-    const at = this.point(e);
     const view = this.pick(at);
     this.root.setPointerCapture(e.pointerId);
     this.pointers.set(e.pointerId, at);
     const d: Drag = (this.drag = {
       view, origin: at, samples: new Motion(at[0], at[1], e.timeStamp), button: e.button, sort: false, resizes: false, moved: caught,
-      camera: this.plan!.camera, offset: this.offsets.get(view?.scroll ?? "") ?? 0, distance: 0, progress: 0,
+      camera, offset: this.offsets.get(view?.scroll ?? "") ?? 0, distance: 0, progress: 0,
     });
     clearTimeout(this.hold);
     if (this.pointers.size === 2) {
@@ -805,7 +885,8 @@ export class MotionStage {
     } else if (view?.hit?.reorder && !d.camera) {
       this.hold = window.setTimeout(() => {
         d.sort = true;
-        this.lift(d, 0, 0);
+        // Under a move that plays it is drawn as carried when that is over.
+        if (!this.frame) this.lift(d, 0, 0);
       }, HOLD_MS);
     }
   }
@@ -847,12 +928,23 @@ export class MotionStage {
       if (!e.buttons && e.pointerType !== "touch") this.tooltip(this.pick(at)?.hit?.tip ?? "");
       return;
     }
-    if (!this.ready() || !this.pointers.has(e.pointerId)) return;
+    if (!this.takes() || !this.pointers.has(e.pointerId)) return;
     this.pointers.set(e.pointerId, at);
     if (d.pinch !== undefined) return this.pinched(d, d.pinch);
-    const [dx, dy] = [at[0] - d.origin[0], at[1] - d.origin[1]];
+    let [dx, dy] = [at[0] - d.origin[0], at[1] - d.origin[1]];
     d.samples.add(at[0], at[1], e.timeStamp);
     if (!d.moved && !d.sort && Math.hypot(dx, dy) < SLOP) return;
+    if (this.frame) {
+      // The gesture is under way: the move it began under is over, where it
+      // ends. A pan goes on from this point, so that the pointer's first
+      // pixels add nothing to that step; a swipe counts from the press, as
+      // its threshold does.
+      this.land();
+      if (d.camera) {
+        d.origin = at;
+        dx = dy = 0;
+      }
+    }
     clearTimeout(this.hold);
     d.moved = true;
     if (d.camera) return this.look([d.camera[0] + dx, d.camera[1] + dy, this.plan!.camera![2]]);
@@ -892,7 +984,12 @@ export class MotionStage {
     const at = this.point(e);
     const hit = d.view?.hit;
     const travel: Point = [at[0] - d.origin[0], at[1] - d.origin[1]];
-    if (!this.ready()) return this.clearGesture();
+    if (!this.ready()) {
+      // Let go while the move still plays, having moved nowhere: a tap, for
+      // when the move has landed. The last one, if there are several.
+      if (this.takes() && !d.moved && !d.sort && d.button === 0 && hit?.tap) this.tapped = [d.view!.id, hit.tap];
+      return this.clearGesture();
+    }
     if (d.sort && hit?.reorder) {
       const drop = this.pick(at)?.hit?.reorder;
       if (drop && drop !== hit.reorder) return this.activate(hit.reorder, travel, 0, drop);
@@ -920,6 +1017,12 @@ export class MotionStage {
   private wheel(e: WheelEvent) {
     e.preventDefault();
     e.stopPropagation();
+    // Not while a move plays, unlike a pointer (`takes`), and on purpose. A
+    // wheel has no press to miss: what falls inside the move is all that is
+    // lost, and the next one works. And a touchpad's momentum goes on
+    // wheeling with no hand on it, which the browser does not tell apart:
+    // if a wheel ended a move, the tail of a swipe would cut whatever move
+    // the program began meanwhile.
     if (!this.ready() || this.drag) return;
     const p = this.plan!;
     const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? this.size[1] : 1;
