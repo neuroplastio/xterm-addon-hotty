@@ -204,8 +204,9 @@ async function listed(page: Page, rows: number, scroller = "") {
 
 const settled = (page: Page) => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 30))));
 
-test("a delta reads each element's style once, however many are marked", async ({ page }) => {
-  await listed(page, 200);
+/** Counts the styles read in the document from now on: `elements`, the
+ * body and what it holds, and `reads`, how many since it was last asked. */
+async function counting(page: Page) {
   const frame = page.locator('.hotty-surface[data-surface="s"] iframe');
   const elements = await frame.evaluate((f: HTMLIFrameElement) => {
     const win = f.contentWindow as unknown as { getComputedStyle: typeof getComputedStyle; reads: number };
@@ -217,11 +218,75 @@ test("a delta reads each element's style once, however many are marked", async (
   const reads = () => frame.evaluate((f: HTMLIFrameElement) => { const w = f.contentWindow as unknown as { reads: number }; const n = w.reads; w.reads = 0; return n; });
   await settled(page);
   await reads();
+  return { elements, reads };
+}
+
+test("a delta reads each element's style once, however many are marked", async ({ page }) => {
+  await listed(page, 200);
+  const { elements, reads } = await counting(page);
   await delta(page, { s: "s" }, { op: "attr", t: "field", k: "value", v: "one key" });
   await settled(page);
   const one = await reads();
   expect(one).toBeGreaterThanOrEqual(elements);
   expect(one).toBeLessThan(elements + 20);
+});
+
+// `reveal` and `scroll` change no node, attribute or style (SPEC §6.1), and
+// a list that follows its newest line sends one with every frame it draws.
+test("a delta of reveal and scroll ops alone reads no styles for the marks; one that edits as well, or would have, reads them all", async ({ page }) => {
+  await listed(page, 200);
+  const { elements, reads } = await counting(page);
+  await delta(page, { s: "s" }, { op: "reveal", t: "r150" });
+  await delta(page, { s: "s" }, { op: "reveal", t: "r10", v: "start" }, { op: "scroll", t: "box", v: "scroll-end" });
+  // One that fails, too: nothing was changed.
+  await delta(page, { s: "s" }, { op: "reveal", t: "nowhere" });
+  await settled(page);
+  expect(await reads()).toBeLessThan(60);
+  expect(await marks(page)).toEqual(["box", "pre"]);
+  await delta(page, { s: "s" }, { op: "reveal", t: "r5" }, { op: "text", t: "note", v: "new" });
+  await settled(page);
+  expect(await reads()).toBeGreaterThanOrEqual(elements);
+  // What the delta holds decides, not what became of it.
+  await delta(page, { s: "s" }, { op: "attr", t: "nowhere", k: "class", v: "x" }, { op: "reveal", t: "r5" });
+  await settled(page);
+  expect(await reads()).toBeGreaterThanOrEqual(elements);
+});
+
+test("the marks stay as they are through a delta that only reveals or scrolls, and follow the edit before it and the one after", async ({ page }) => {
+  await shown(page, "1");
+  await delta(page, { s: "s" }, { op: "attr", t: "anc", k: "class", v: "wide" });
+  await delta(page, { s: "s" }, { op: "reveal", t: "inner" });
+  await agree(page, ["a", "b", "c", "inner"]);
+  await delta(page, { s: "s" }, { op: "scroll", v: "scroll-end" }, { op: "reveal", t: "a", v: "start" });
+  await agree(page, ["a", "b", "c", "inner"]);
+  await delta(page, { s: "s" }, { op: "reveal", t: "a" }, { op: "unattr", t: "anc", k: "class" });
+  await agree(page, ["a", "b", "c"]);
+  await delta(page, { s: "s" }, { op: "attr", t: "a", k: "style", v: "overflow:visible" });
+  await delta(page, { s: "s" }, { op: "reveal", t: "e" });
+  await agree(page, ["b", "c"]);
+});
+
+// A detached surface is looked over after each delta for what the delta may
+// have added: a control, which is disabled, and a hyperlink, which is
+// marked as the terminal's. Both depend on the document's nodes and
+// attributes alone.
+test("a detached surface's marks, controls and hyperlinks stay as they are through a delta that only reveals", async ({ page }) => {
+  await shown(page, "1", { d: "1" });
+  await delta(
+    page,
+    { s: "s" },
+    { op: "append", t: "list", v: `<button id=go>go</button><a id=out target=_blank href="https://example.com/">out</a>` },
+    { op: "attr", t: "anc", k: "class", v: "wide" },
+  );
+  const kept = async () => {
+    await agree(page, ["a", "b", "c", "inner"]);
+    expect(await surface(page, "s").locator("#go").evaluate((el) => el.matches(":disabled"))).toBe(true);
+    expect(await surface(page, "s").locator("#out").evaluate((el) => el.hasAttribute("data-xterm-hotty-hyperlink"))).toBe(true);
+  };
+  await kept();
+  await delta(page, { s: "s" }, { op: "reveal", t: "go" });
+  await delta(page, { s: "s" }, { op: "scroll", v: "scroll-start" });
+  await kept();
 });
 
 test.describe("what a small delta restyles", () => {
@@ -323,6 +388,17 @@ test.describe("a style sheet that loads after its document", () => {
     await come(page, ["z"]);
     await send(page, { a: "res", id: "late", type: "text/css", q: "2" }, "#y { overflow-x: scroll }");
     await come(page, ["y", "z"]);
+  });
+
+  test("a delta that only reveals, sent while a sheet loads, takes nothing from it: the marks come with the sheet", async ({ page }) => {
+    await open(page, "?pty=0");
+    await send(page, { a: "doc", s: "s", scroll: "1", q: "2" }, `<link rel=stylesheet href=cid:late>${BOXES}`);
+    await send(page, { a: "place", s: "s", c: "30", r: "6", q: "2" });
+    await delta(page, { s: "s" }, { op: "reveal", t: "y" });
+    await come(page, []);
+    await send(page, { a: "res", id: "late", type: "text/css", q: "2" }, "#y { overflow-x: scroll }");
+    await delta(page, { s: "s" }, { op: "reveal", t: "z" });
+    await come(page, ["y"]);
   });
 
   test("so does a sheet a style element imports, and one a delta's link brings", async ({ page }) => {

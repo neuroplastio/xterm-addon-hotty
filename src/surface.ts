@@ -900,15 +900,24 @@ export class Surface {
 
   /** A delta (SPEC §6.1): its ops in order, as one unit, and the first that
    * failed, if any. On a detached surface, the controls it adds are
-   * disabled too, and so is one whose `disabled` it removes. */
+   * disabled too, and so is one whose `disabled` it removes.
+   *
+   * `reveal` and `scroll` change no node, attribute or style, so a delta
+   * of those alone leaves the marks (`clip`) and the controls as they are,
+   * unread: a list that follows its newest line asks with every frame it
+   * draws, and each reading is the whole document's. What the delta holds
+   * decides, not whether its ops succeeded. */
   delta(ops: Op[]): DeltaError | null {
     if (ops.some((o) => o.op !== "scroll")) this.scrollDestinations.clear();
+    const edits = ops.some((o) => o.op !== "reveal" && o.op !== "scroll");
     try {
       const error = this.asProgram(() => this.editDocument(() => this.deltas.apply(ops)));
       this.hold.rebind(this.doc);
       return error;
     } finally {
-      if (this.detachedState) this.sync();
+      if (!edits) {
+        /* nothing a mark or a control depends on has changed */
+      } else if (this.detachedState) this.sync();
       else this.clip();
       this.relayout();
       this.hold.redraw();
@@ -1044,8 +1053,8 @@ export class Surface {
    * (SPEC §5.3): no scrollbar, and nothing the user does scrolls it. CSS
    * cannot select by a computed value, so the addon reads it, with its own
    * rule off (`UNCLIPPED`), each time the document or its style may have
-   * changed: a document, a delta, the host stylesheet, a style sheet that
-   * has loaded, failed or lost its resource. Style only, no layout, and
+   * changed: a document, a delta that edits it (`delta`), the host
+   * stylesheet, a style sheet that has loaded, failed or lost its resource. Style only, no layout, and
    * only for a document with `scroll` of 1 or 2.
    *
    * The rule goes off only where an element is marked: with none, every
