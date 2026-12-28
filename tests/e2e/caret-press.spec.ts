@@ -259,6 +259,44 @@ test.describe("a finger presses when it lifts as a tap, or becomes a drag, and n
     });
   });
 
+  // A selection that stood in the finger's own surface when it went down
+  // is no press of this finger, whatever becomes of it.
+  test("a finger that pans on a surface with a selection of its own drops nothing elsewhere", async ({ page }) => {
+    await begin(page);
+    // Two at once only a test can make: the one elsewhere is what a wrong
+    // press would drop.
+    await surface(page, "b").locator("#q").evaluate((q) => q.ownerDocument.getSelection()!.selectAllChildren(q));
+    await select(page);
+    await take(page);
+    await finger(page, "pointerdown", 30);
+    for (const x of [50, 80, 120]) await finger(page, "pointermove", x);
+    await page.waitForTimeout(150);
+    expect(await selected(page)).toBe("Some words");
+    expect(await selected(page, "b")).toBe("Other words");
+    expect(await names(page)).toEqual([]);
+  });
+
+  // A touch that pressed nothing leaves nothing owed: a mouse's secondary
+  // press drops no selection (a menu may offer to copy it), also where
+  // the browser selects the word under it, as some do.
+  test("a pan that ended owes no press to what a mouse selects later", async ({ page }) => {
+    await begin(page);
+    await select(page);
+    await finger(page, "pointerdown", 30);
+    for (const x of [50, 80, 120]) await finger(page, "pointermove", x);
+    await surface(page, "b").locator("#b").evaluate((el) => {
+      el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, composed: true, pointerType: "touch", pointerId: 7, isPrimary: true, button: 0, buttons: 0, clientX: 120, clientY: 30 }));
+    });
+    await page.waitForTimeout(100);
+    const q = (await surface(page, "b").locator("#q").boundingBox())!;
+    await page.mouse.move(q.x + 10, q.y + q.height / 2);
+    await page.mouse.down({ button: "right" });
+    await surface(page, "b").locator("#q").evaluate((q) => q.ownerDocument.getSelection()!.selectAllChildren(q));
+    await page.waitForTimeout(150);
+    await page.mouse.up({ button: "right" });
+    expect(await selected(page)).toBe("Some words");
+  });
+
   // The browser makes a long press's selection itself, where it makes one
   // (a phone does). Here the test makes it for the browser, while the
   // finger is down.
