@@ -122,6 +122,261 @@ test.describe("§10.1: a click takes the keyboard only through an element that t
   });
 });
 
+// A finger's tap makes its press only when it lifts, and the browser's
+// default for that press moves the focus into the frame. On what takes no
+// focus the surface gave it back a moment later: long enough for a phone's
+// on-screen keyboard to go. So the terminal's textarea is watched for its
+// own blur, not looked at afterwards.
+// Playwright's WebKit makes a press of a tap only on a link or a control,
+// so what takes no focus is a hyperlink where every browser runs, and text
+// and an element that reports its click where the others do.
+test.describe("§10.1 by touch: a tap on what takes no focus never takes the focus from the terminal", () => {
+  test.use({ hasTouch: true });
+  test.beforeEach(async ({ page }) => open(page, "?pty=0&record-links"));
+
+  // Each a row of its own with a gap under it, so that a finger's tap is
+  // on the one it is meant for.
+  const BLOCKS = "<style>body{margin:0}p,span,a,label,input,button{display:block;box-sizing:border-box;height:24px;width:12em;margin:0 0 24px}</style>";
+  const HYPER = `<a id=hyper target=_blank href="https://example.com/x">hyper</a>`;
+  /** A surface of 14 rows, for the rows of `BLOCKS`, that reports presses. */
+  const put = async (page: Page, s: string, html: string) => {
+    await send(page, { a: "doc", s, q: "2" }, BLOCKS + html);
+    await send(page, { a: "place", s, c: "60", r: "14", p: "1", q: "2" });
+    await take(page);
+  };
+  /** Counts the blurs of the terminal's textarea from now on, with the
+   * terminal focused first. */
+  const watch = (page: Page) =>
+    page.evaluate(() => {
+      window.hotty.term.focus();
+      const w = window as unknown as { blurs: number };
+      w.blurs = 0;
+      document.querySelector(".xterm-helper-textarea")!.addEventListener("blur", () => w.blurs++);
+    });
+  const blurs = (page: Page) => page.evaluate(() => (window as unknown as { blurs: number }).blurs);
+  /** A finger's tap on an element of a surface. */
+  const tap = async (page: Page, s: string, sel: string) => {
+    const b = (await surface(page, s).locator(sel).boundingBox())!;
+    await page.touchscreen.tap(b.x + 12, b.y + b.height / 2);
+  };
+  /** The browser and the surface are done with the last tap. */
+  const settled = (page: Page) => page.waitForTimeout(150);
+  const heard = async (page: Page) => evs((await take(page)).msgs).filter(([e]) => e !== "pointer").map(([e, t]) => [e, t]);
+
+  test("on a hyperlink: no blur, and the link opens", async ({ page }) => {
+    await put(page, "p", `${HYPER}<button id=b>b</button>`);
+    await watch(page);
+    await tap(page, "p", "#hyper");
+    await settled(page);
+    expect(await blurs(page)).toBe(0);
+    expect(await heard(page)).toEqual([]);
+    expect(await opened(page)).toEqual(["https://example.com/x"]);
+    // The keys are the terminal's throughout.
+    await terminalHasKeyboard(page);
+    await page.keyboard.press("x");
+    expect((await take(page)).raw).toBe("x");
+    // A button takes focus, as from a mouse: the textarea gives it up.
+    await tap(page, "p", "#b");
+    await settled(page);
+    expect((await heard(page)).sort()).toEqual([["click", "b"], ["focus", "b"], ["press", "b"]]);
+    expect(await blurs(page)).toBe(1);
+  });
+
+  test("on text and on an element that reports its click: no blur, and the press and the click arrive", async ({ page, browserName }) => {
+    test.skip(browserName === "webkit", "Playwright's WebKit makes no press of a tap on these");
+    await put(page, "p", `<p id=p>printed text</p><span id=s data-on=click>s</span>`);
+    await watch(page);
+    await tap(page, "p", "#s");
+    await settled(page);
+    expect(await blurs(page)).toBe(0);
+    expect(await heard(page)).toEqual([["press", "s"], ["click", "s"]]);
+    await tap(page, "p", "#p");
+    await settled(page);
+    expect(await blurs(page)).toBe(0);
+    expect(await heard(page)).toEqual([["press", "p"]]);
+    await terminalHasKeyboard(page);
+    await page.keyboard.press("x");
+    expect((await take(page)).raw).toBe("x");
+  });
+
+  test("on a field, on a label and on a button it focuses as before", async ({ page }) => {
+    await put(page, "f", `${HYPER}<label id=l for=i>name</label><input id=i><button id=b data-on=click>b</button>`);
+    await watch(page);
+    await tap(page, "f", "#i");
+    await settled(page);
+    expect(await heard(page)).toEqual([["press", "i"], ["focus", "i"]]);
+    expect(await blurs(page)).toBe(1);
+    await page.keyboard.type("ab");
+    await expect(surface(page, "f").locator("#i")).toHaveValue("ab");
+    await tap(page, "f", "#b");
+    await settled(page);
+    expect((await heard(page)).sort()).toEqual([["change", "i"], ["click", "b"], ["focus", "b"], ["press", "b"]]);
+    await tap(page, "f", "#hyper");
+    await terminalHasKeyboard(page);
+    expect(await heard(page)).toEqual([["blur", ""]]);
+    // A label's control. Where the caret is then is the browser's.
+    await tap(page, "f", "#l");
+    await settled(page);
+    expect(await heard(page)).toEqual([["press", "l"], ["focus", "i"]]);
+    await page.keyboard.type("c");
+    await expect(surface(page, "f").locator("#i")).toHaveValue(/c/);
+  });
+
+  test("beside a focused field of the same surface: the field commits, then blur, and the terminal has the keyboard", async ({ page }) => {
+    await put(page, "f", `${HYPER}<input id=i>`);
+    await tap(page, "f", "#i");
+    await page.keyboard.type("Ada");
+    expect(await heard(page)).toEqual([["press", "i"], ["focus", "i"]]);
+    await tap(page, "f", "#hyper");
+    await terminalHasKeyboard(page);
+    await page.keyboard.press("y");
+    const { msgs, raw } = await take(page);
+    expect(evs(msgs)).toEqual([["change", "i", { value: "Ada", rev: 3 }], ["blur", "", null]]);
+    expect(raw).toBe("y");
+    // And from there on a tap beside it takes nothing again.
+    await watch(page);
+    await tap(page, "f", "#hyper");
+    await settled(page);
+    expect(await blurs(page)).toBe(0);
+  });
+
+  test("on another surface than the one whose field has the keyboard: that field commits, its surface says blur, and the terminal has the keyboard", async ({ page }) => {
+    await put(page, "a", `<input id=i>`);
+    await send(page, { a: "doc", s: "b", q: "2" }, BLOCKS + HYPER);
+    await send(page, { a: "place", s: "b", c: "60", r: "4", q: "2" });
+    await tap(page, "a", "#i");
+    await page.keyboard.type("Ada");
+    await take(page);
+    await tap(page, "b", "#hyper");
+    await terminalHasKeyboard(page);
+    await page.keyboard.press("y");
+    const { msgs, raw } = await take(page);
+    expect(msgs.filter((m) => m.get("a") === "ev" && m.get("e") !== "pointer").map((m) => [m.get("s"), m.get("e")])).toEqual([["a", "change"], ["a", "blur"]]);
+    expect(raw).toBe("y");
+  });
+
+  test("it drops the surface's selection, as the press it prevents would have", async ({ page }) => {
+    await put(page, "p", `${HYPER}<p id=p>printed text</p>`);
+    await watch(page);
+    const selected = () => surface(page, "p").locator("body").evaluate(() => getSelection()!.toString());
+    await surface(page, "p").locator("#p").evaluate((el) => getSelection()!.selectAllChildren(el));
+    expect(await selected()).toBe("printed text");
+    await tap(page, "p", "#hyper");
+    await settled(page);
+    expect(await selected()).toBe("");
+    expect(await blurs(page)).toBe(0);
+  });
+
+  // The browser makes no press of a tap on a disabled control, and moves the
+  // focus all the same: the tap itself is prevented there.
+  const NO_TOUCH = "Firefox, as Playwright drives it, sends no touch event for a tap on a disabled control, and focuses the frame: there is nothing to prevent";
+  test("on a disabled control: no blur, and nothing is heard", async ({ page, browserName }) => {
+    test.skip(browserName === "firefox", NO_TOUCH);
+    await put(page, "x", `<button id=b disabled>b</button><input id=i disabled value=v><button id=ok data-on=click>ok</button>`);
+    await watch(page);
+    for (const sel of ["#b", "#i"]) {
+      await tap(page, "x", sel);
+      await settled(page);
+    }
+    expect(await blurs(page)).toBe(0);
+    await terminalHasKeyboard(page);
+    expect(await heard(page)).toEqual([]);
+    // A control that is not disabled is tapped as before.
+    await tap(page, "x", "#ok");
+    await settled(page);
+    expect((await heard(page)).sort()).toEqual([["click", "ok"], ["focus", "ok"], ["press", "ok"]]);
+  });
+
+  test("in a detached surface nothing takes the focus, a field and a button neither: no blur", async ({ page, browserName }) => {
+    await put(page, "x", `<p id=p>text</p>${HYPER}<input id=i><button id=b>b</button>`);
+    await send(page, { a: "detach", s: "x", q: "2" });
+    await take(page);
+    await watch(page);
+    // Its controls act disabled (NO_TOUCH).
+    for (const sel of ["#p", "#hyper", ...(browserName === "firefox" ? [] : ["#i", "#b"])]) {
+      await tap(page, "x", sel);
+      await settled(page);
+    }
+    expect(await blurs(page)).toBe(0);
+    await terminalHasKeyboard(page);
+    expect(evs((await take(page)).msgs)).toEqual([]);
+    await page.keyboard.press("x");
+    expect((await take(page)).raw).toBe("x");
+  });
+
+  /** Notes each mousedown the surface's document gets from now on: its
+   * button, and whether its default was prevented by the time it passed. */
+  const presses = (page: Page, s: string) =>
+    page.locator(`.hotty-surface[data-surface="${s}"] iframe`).evaluate((f: HTMLIFrameElement) => {
+      const all: string[] = ((window as unknown as { presses: string[] }).presses = []);
+      f.contentWindow!.addEventListener("mousedown", (e) => all.push(e.button + (e.defaultPrevented ? " prevented" : "")));
+    });
+  const pressed = (page: Page) => page.evaluate(() => (window as unknown as { presses: string[] }).presses.splice(0));
+
+  test("a mouse's press on what takes no focus is left to the browser, which starts a selection with it; a finger's is not", async ({ page }) => {
+    await put(page, "p", `${HYPER}<p id=p>printed text</p>`);
+    await presses(page, "p");
+    const link = surface(page, "p").locator("#hyper");
+    await link.click();
+    expect(await pressed(page)).toEqual(["0"]);
+    await tap(page, "p", "#hyper");
+    await settled(page);
+    expect(await pressed(page)).toEqual(["0 prevented"]);
+    // A mouse again, after the finger: its own.
+    await link.click();
+    expect(await pressed(page)).toEqual(["0"]);
+    // And a mouse's double click selects the word.
+    await surface(page, "p").locator("#p").dblclick({ position: { x: 12, y: 8 } });
+    expect(await surface(page, "p").locator("body").evaluate(() => getSelection()!.toString())).toBe("printed");
+  });
+
+  test("a pen's press on text is left to the browser as a mouse's is", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "a pen with the browser's own mouse events comes from CDP");
+    await put(page, "p", `<p id=p>printed text</p>`);
+    await presses(page, "p");
+    // A finger first, so that the pen's press is not taken for one.
+    await tap(page, "p", "#p");
+    await settled(page);
+    expect(await pressed(page)).toEqual(["0 prevented"]);
+    const b = (await surface(page, "p").locator("#p").boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    for (const [type, buttons] of [["mousePressed", 1], ["mouseReleased", 0]] as const) {
+      await cdp.send("Input.dispatchMouseEvent", { type, x: b.x + 12, y: b.y + 8, button: "left", buttons, clickCount: 1, pointerType: "pen" });
+    }
+    await cdp.detach();
+    expect(await pressed(page)).toEqual(["0"]);
+  });
+
+  // A long press's selection is the browser's, and so is the press it may
+  // make for it while the finger is down. Neither can be made here: a
+  // finger held still by CDP is a slow tap to a headless browser. So this
+  // checks what keeps the surface off it: a press that comes before the
+  // finger has lifted is left alone, and the tap's own, after, is not.
+  test("a press that comes while the finger is still down, as a long press's does, is left to the browser", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "a finger held still comes from CDP");
+    await put(page, "p", `<p id=p>printed text</p>`);
+    await watch(page);
+    await presses(page, "p");
+    const b = (await surface(page, "p").locator("#p").boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    const touchPoints = [{ x: b.x + 20, y: b.y + 10, id: 0 }];
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints });
+    await page.waitForTimeout(700);
+    await surface(page, "p").locator("#p").evaluate((el) => {
+      el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, composed: true, button: 0, buttons: 1, detail: 1, clientX: 20, clientY: 10 }));
+    });
+    expect(await pressed(page)).toEqual(["0"]);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await cdp.detach();
+    await settled(page);
+    // The made-up press took the lift's place: the next tap is a tap again.
+    await pressed(page);
+    await tap(page, "p", "#p");
+    await settled(page);
+    expect(await pressed(page)).toEqual(["0 prevented"]);
+  });
+});
+
 test.describe("§5.5: a detached surface", () => {
   test.beforeEach(async ({ page }) => open(page, "?pty=0&record-links"));
 

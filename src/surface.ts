@@ -150,8 +150,10 @@ export interface SurfaceHost {
   /** Gives the keyboard back to the terminal. */
   focusTerminal(): void;
   /** A click (SPEC §10.1) in surface `name`: an `a=focus` that waits in
-   *  another surface ends, and the keyboard goes back. */
-  clicked(name: string): void;
+   *  another surface ends, and the keyboard goes back. `kept`: the click
+   *  moves no focus in the browser (a tap's on what takes none), so a
+   *  surface that has the keyboard hears of it here and gives it back. */
+  clicked(name: string, kept?: boolean): void;
   /** The host's half of the network policy (SPEC §7.2). */
   policy: Policy;
   /** The directory of the host's font (the `fonts` option), or "". */
@@ -628,6 +630,15 @@ export class Surface {
    * with no secondary pointerdown before it came from. The keyboard's (the
    * Menu key, Shift+F10) is a key for the program (§10.2), not a press. */
   private lastDown: { type: string } | null = null;
+  /** Whether the finger that pressed last has lifted, null where no finger
+   * pressed last: a tap's press comes once it has, a long press's while it
+   * is still down. */
+  private touchUp: boolean | null = null;
+  /** The press being taken is a tap's (`touchUp`). */
+  private tapPress = false;
+  /** A finger that touched alone, from its start: what tells its lift a
+   * tap (`tapOnDisabled`). */
+  private lone: { id: number; x: number; y: number; time: number } | null = null;
   /** Such a gesture just ended at a release: the browser's click that
    * follows in the same task is not the surface's. */
   private altReleased = false;
@@ -1643,9 +1654,22 @@ export class Surface {
     // A press that focuses an element ends a prefix (SPEC §10.5), and one
     // that takes the keyboard from the surface does.
     this.prefix = false;
-    // A focus that waits elsewhere ends: this is a click elsewhere.
-    this.host.clicked(this.name);
     const el = this.detachedState ? null : focusTargetAt(e, this.hyper);
+    // A finger's tap makes its press once it has lifted, and the browser's
+    // default for that press moves the focus into the frame. Where nothing
+    // takes it, `settle` gives it back, but a moment late: a phone's
+    // on-screen keyboard has gone by then. So that default is prevented,
+    // and the focus never leaves the terminal. That default also drops the
+    // document's selection, which is done here in its place. A mouse's and
+    // a pen's press are left alone, whose default starts a selection, and
+    // so is a press that comes while the finger is down, a long press's.
+    const kept = !el && this.tapPress && e.type === "mousedown";
+    if (kept) {
+      e.preventDefault();
+      this.clearSelection();
+    }
+    // A focus that waits elsewhere ends: this is a click elsewhere.
+    this.host.clicked(this.name, kept);
     // One that waits here ends too. On an element that takes focus, the
     // focus is the user's, and reported; on anything else, the keyboard the
     // surface had goes back, as below.
@@ -3830,6 +3854,20 @@ export class Surface {
     if (lifted || e.type === "touchcancel") this.endLongPress();
   }
 
+  /** A tap on a disabled control, as every control of a detached surface
+   * is: the browser makes no press of it, so there is none to prevent
+   * (`pressAt`), and moves the focus into the frame all the same. The tap
+   * itself is prevented, then: it had nothing to click. A fieldset is no
+   * control of its own, and what is in a disabled one is told by itself. */
+  private tapOnDisabled(e: TouchEvent) {
+    const l = this.lone;
+    this.lone = null;
+    const t = e.changedTouches[0];
+    if (!l || !t || t.identifier !== l.id || e.touches.length || !e.cancelable) return;
+    if (e.timeStamp - l.time >= LONG_PRESS_MS || Math.hypot(t.clientX - l.x, t.clientY - l.y) >= DRAG_SLOP) return;
+    if (e.composedPath().some((n) => isElement(n) && n.localName !== "fieldset" && n.matches(":disabled"))) e.preventDefault();
+  }
+
   private endLongPress() {
     if (this.longPress?.timer) clearTimeout(this.longPress.timer);
     this.longPress = null;
@@ -3918,6 +3956,7 @@ export class Surface {
     }, true);
     // A held button holds hover and move to its release (SPEC §9.4).
     d.addEventListener("pointerup", (e) => {
+      if (e.pointerType === "touch" && this.touchUp === false) this.touchUp = true;
       if (e.pointerType === "touch" || e.buttons) return;
       const [x, y] = this.toPage(e);
       this.host.pointerRelease(x, y, e);
@@ -3931,6 +3970,7 @@ export class Surface {
     d.addEventListener(
       "pointerdown",
       (e) => {
+        this.touchUp = e.pointerType === "touch" ? false : null;
         // Older WebKit can label a side button as primary or middle.
         // Leave it to the platform before doing anything for that label.
         this.mismatchedButton = e.pointerType !== "touch" &&
@@ -3970,6 +4010,8 @@ export class Surface {
     d.addEventListener(
       "mousedown",
       (e) => {
+        const tap = this.touchUp === true && e.button === 0;
+        this.touchUp = null;
         if (this.mismatchedButton) {
           // The compatibility press can still focus or select as primary.
           // Leave genuine side-button events to the browser.
@@ -3991,7 +4033,9 @@ export class Surface {
         // the click the drag reports (the pointerdown's detail is 0).
         if (this.drag && e.button === 0 && e.detail > 0) this.drag.clicks = e.detail;
         this.pointerPress = false;
+        this.tapPress = tap;
         this.onPress(e);
+        this.tapPress = false;
       },
       true,
     );
@@ -4036,10 +4080,15 @@ export class Surface {
     d.addEventListener("focusin", () => this.scrollDestinations.clear(), true);
     d.addEventListener("touchstart", (e) => {
       this.scrollDestinations.clear();
+      const t = e.touches.length === 1 ? e.touches[0] : undefined;
+      this.lone = t ? { id: t.identifier, x: t.clientX, y: t.clientY, time: e.timeStamp } : null;
       this.longPressStart(e);
     }, { capture: true, passive: true });
     d.addEventListener("touchmove", (e) => this.longPressMove(e), { capture: true, passive: false });
-    d.addEventListener("touchend", (e) => this.longPressEnd(e), { capture: true, passive: false });
+    d.addEventListener("touchend", (e) => {
+      this.tapOnDisabled(e);
+      this.longPressEnd(e);
+    }, { capture: true, passive: false });
     d.addEventListener("touchcancel", (e) => this.longPressEnd(e), { capture: true, passive: true });
     d.addEventListener("mouseover", (e) => this.onOver(e), true);
     d.addEventListener("mouseout", (e) => this.onOut(e), true);

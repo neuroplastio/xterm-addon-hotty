@@ -1670,8 +1670,14 @@ export class HottyAddon implements ITerminalAddon {
         if (this.forwarding) this.focusAfter = true;
         else this.term.focus();
       },
-      clicked: (name) => {
-        for (const [n, s] of this.surfaces) if (n !== name) s.dropWait(true);
+      clicked: (name, kept) => {
+        for (const [n, s] of this.surfaces) {
+          if (n === name) continue;
+          s.dropWait(true);
+          // The browser moves no focus for this click, so the surface that
+          // has the keyboard does not see it leave: it gives it back here.
+          if (kept && s.hasKeyboard()) s.blur();
+        }
       },
       policy: this.policy,
       fonts: this.fonts,
