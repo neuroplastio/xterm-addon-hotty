@@ -24,9 +24,11 @@ async function hand(page: Page) {
       for (const [id, p] of Object.entries(fingers)) down.set(Number(id), p);
       await cdp.send("Input.dispatchTouchEvent", { type, touchPoints: [...down].map(([id, [x, y]]) => ({ id, x, y })) });
     },
-    lift: async () => {
-      down.clear();
-      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    /** Every finger up, or `only` that one; `type` for a touch the browser takes away. */
+    lift: async (only?: number, type: "touchEnd" | "touchCancel" = "touchEnd") => {
+      if (only === undefined) down.clear();
+      else down.delete(only);
+      await cdp.send("Input.dispatchTouchEvent", { type, touchPoints: [...down].map(([id, [x, y]]) => ({ id, x, y })) });
     },
   };
 }
@@ -296,6 +298,84 @@ test.describe("a surface that goes under a finger", () => {
       expect(ends(await pinched(page, h, at))).toEqual(PINCHED);
     });
   }
+
+  // What a program does whose connection is lost and comes back: its
+  // surface goes, and a moment later it is there anew, the finger resting
+  // on it all the while.
+  const BUTTON = `<style>body{margin:0}#b{position:absolute;inset:0;touch-action:none}</style><button id=b data-on="click">b</button>`;
+  const button = () => cmd({ a: "doc", s: "x", q: "2" }, BUTTON) + "\x1b[H" + cmd({ a: "place", s: "x", c: "40", r: "18", q: "2" });
+  for (const [gone, end] of [
+    [cmd({ a: "del", s: "x" }), "touchEnd"],
+    ["\x1bc", "touchEnd"],
+    [cmd({ a: "del", s: "x" }), "touchCancel"],
+  ] as const) {
+    test(`a surface that goes and comes back anew under a resting finger (${gone.length < 4 ? "a reset" : "a=del"}, then ${end}): the next tap is a whole one, and its click is reported`, async ({ page }) => {
+      const at = await begin(page);
+      await write(page, button());
+      const h = await hand(page);
+      await touch(h, at, 1);
+      await page.waitForTimeout(100);
+      await write(page, gone);
+      await page.waitForTimeout(150);
+      expect(await left(page).count()).toBe(1);
+      await write(page, button());
+      await expect(surface(page, "x").locator("#b")).toBeVisible();
+      // Longer than any clock would wait.
+      await page.waitForTimeout(1500);
+      expect(await left(page).count()).toBe(1);
+      await h.lift(undefined, end);
+      await expect(left(page)).toHaveCount(0);
+      await page.waitForTimeout(100);
+      await events(page);
+      await listen(page, `.hotty-surface[data-surface="x"] iframe`);
+      await page.touchscreen.tap(...at(100, 100));
+      await expect.poll(async () => (await events(page)).filter((e) => e.startsWith("click"))).toEqual(["click x b"]);
+      expect((await heard(page, "inner")).filter((e) => e.startsWith("pointer"))).toEqual(["pointerdown touch", "pointerup touch"]);
+    });
+  }
+
+  test("a finger that rests for long on a surface that went, and nothing comes in its place: the frame waits for the lift", async ({ page }) => {
+    const at = await begin(page);
+    await write(page, button());
+    const h = await hand(page);
+    await touch(h, at, 1);
+    await page.waitForTimeout(300);
+    await send(page, { a: "del", s: "x" });
+    for (let i = 0; i < 5; i++) {
+      await page.waitForTimeout(1000);
+      expect(await left(page).count()).toBe(1);
+    }
+    await h.lift();
+    await expect(left(page)).toHaveCount(0);
+    // The page's touches are whole: a surface made now hears its tap.
+    await write(page, button());
+    await page.waitForTimeout(100);
+    await events(page);
+    await listen(page, `.hotty-surface[data-surface="x"] iframe`);
+    await page.touchscreen.tap(...at(100, 100));
+    await expect.poll(async () => (await events(page)).filter((e) => e.startsWith("click"))).toEqual(["click x b"]);
+    expect((await heard(page, "inner")).filter((e) => e.startsWith("pointer"))).toEqual(["pointerdown touch", "pointerup touch"]);
+  });
+
+  test("two fingers on two surfaces that both go: no frame leaves while a finger that began in it is down, each leaves with its own", async ({ page }) => {
+    const at = await begin(page);
+    await write(page, cmd({ a: "doc", s: "y", q: "2" }, FIELD) + "\x1b[20;1H" + cmd({ a: "place", s: "y", c: "40", r: "4", q: "2" }));
+    const y = (await page.locator(`.hotty-surface[data-surface="y"]`).boundingBox())!;
+    const o = at(0, 0);
+    const h = await hand(page);
+    await h.put("touchStart", { 0: at(100, 100) });
+    await h.put("touchStart", { 1: at(y.x - o[0] + 100, y.y - o[1] + y.height / 2) });
+    await page.waitForTimeout(100);
+    await write(page, cmd({ a: "del", s: "x" }) + cmd({ a: "del", s: "y" }));
+    expect(await left(page).count()).toBe(2);
+    await h.lift(0);
+    await expect(left(page)).toHaveCount(1);
+    await h.lift(1);
+    await expect(left(page)).toHaveCount(0);
+    await write(page, stage(1));
+    await take(page);
+    expect(ends(await pinched(page, h, at))).toEqual(PINCHED);
+  });
 
   test("a stage that goes under its pinch: the next stage's pinch is heard", async ({ page }) => {
     const at = await begin(page);
