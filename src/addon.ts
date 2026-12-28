@@ -633,6 +633,9 @@ export class HottyAddon implements ITerminalAddon {
     for (const d of this.disposables) d.dispose();
     this.disposables.length = 0;
     this.pool.drop();
+    // The page wants its element back at once: a frame that waited for its
+    // fingers lets their pointers go, and leaves with the layer.
+    this.pool.leaving.dispose();
     this.layer?.remove();
     this.layer = null;
     this.unwatch();
@@ -1238,6 +1241,7 @@ export class HottyAddon implements ITerminalAddon {
         else this.reportMouse(kind, e, e.clientX, e.clientY, button, true);
       },
       background: () => palette(this.term.options.theme).bg,
+      leave: (el) => this.pool.leaving.out(el),
     });
     this.spares(this.motion.layer, SPARE_SOURCES);
     return this.motion;

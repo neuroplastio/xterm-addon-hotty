@@ -19,6 +19,10 @@ neuroplastio/hotty; this repository implements it and must not grow it.
   (`tests/e2e/hostile.spec.ts`): the sanitizer (`src/resolver.ts`), and the
   iframe's sandbox and CSP (`src/surface.ts`). Never weaken either to make a
   test pass.
+- **A surface's frame leaves the document through `src/leave.ts`**, never
+  by `remove()` and never by a move to another parent: Chromium loses a
+  page's touch pointers for good when a frame goes with a finger down in it
+  (`tests/e2e/lost-fingers.spec.ts`).
 - **A behaviour the spec does not state** is a question for the hotty
   repository, not a quiet choice here. If the vectors and this addon
   disagree, fix the addon or propose a spec change there.

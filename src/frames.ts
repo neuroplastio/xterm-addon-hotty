@@ -6,6 +6,7 @@
 // own spares. They are used in their order in the layer and new ones go last,
 // which keeps the boxes in the order the surfaces were created in.
 
+import { Leaving } from "./leave.ts";
 import { NO_BASE } from "./resources.ts";
 
 export type Scheme = "light" | "dark";
@@ -153,6 +154,8 @@ interface Pool {
 const wanted = (p: Pool) => Math.min(p.most, Math.max(p.burst > 1 ? p.burst : 0, p.expected));
 
 export class Frames {
+  /** How a frame leaves the document (`leave.ts`). */
+  readonly leaving = new Leaving();
   private readonly pools = new Map<HTMLElement, Pool>();
   private cancel: (() => void) | null = null;
   private used = 0;

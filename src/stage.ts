@@ -30,6 +30,9 @@ export interface StageHost {
   cells(kind: "down" | "move" | "up", e: PointerEvent, button: number): void;
   /** The terminal's background. */
   background(): string;
+  /** Takes an element of the stage out of the document: now, or when the
+   * fingers in its frames are up (`leave.ts`). */
+  leave(el: HTMLElement): void;
 }
 
 interface Source {
@@ -225,8 +228,8 @@ export class MotionStage {
     this.end();
     this.abort.abort();
     for (const name of [...this.sources.keys()]) this.forget(name);
-    this.root.remove();
-    this.shield.remove();
+    this.host.leave(this.root);
+    this.host.leave(this.shield);
   }
 
   // --- Sources --------------------------------------------------------------

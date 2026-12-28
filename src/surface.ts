@@ -782,6 +782,7 @@ export class Surface {
     this.doc = doc;
     this.hostStyle = hostStyle;
     this.css = hostCss;
+    host.frames.leaving.watch(frame);
     this.restyle();
     this.resolver = new Resolver(host.store);
     this.deltas = new Deltas(doc, this.resolver, (el, where) => this.reveal(el, where), (el) => this.valueSet(el), (el, action) => this.scrollAction(el, action));
@@ -1448,6 +1449,9 @@ export class Surface {
     this.box.style.display = "none";
   }
 
+  /** Destroyed: it says nothing more. */
+  private gone = false;
+
   destroy() {
     this.endThrough();
     this.setFit(null);
@@ -1460,7 +1464,10 @@ export class Surface {
     // A focus that waits leaves the page's focus where it is.
     if ((this.keyboard && this.waiting === null) || this.frameFocused()) this.host.focusTerminal();
     this.waiting = null;
-    this.box.remove();
+    // Gone for the program and the user from here on, though its frame can
+    // stay, hidden, until the fingers in it are up (`leave.ts`).
+    this.gone = true;
+    this.host.frames.leaving.out(this.box);
   }
 
   // --- Keyboard (PROTOCOL §8, Q-0005) -------------------------------------
@@ -4553,7 +4560,7 @@ export class Surface {
 
   /** An event for the program (SPEC §9); a detached surface sends none (§5.5). */
   private emit(kind: string, target: string, detail?: Body, mark?: (count: number) => void, follows?: boolean) {
-    if (this.detachedState) return;
+    if (this.detachedState || this.gone) return;
     if (this.via && POINTER_KINDS.has(kind)) detail = { ...detail, pointer: this.via };
     this.host.event(this.name, kind, target, detail, mark, follows);
   }
