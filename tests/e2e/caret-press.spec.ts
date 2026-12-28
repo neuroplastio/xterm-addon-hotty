@@ -1,18 +1,25 @@
-// A press on one surface drops what is selected in the others (SPEC §11).
-// A caret is no selection: the field that has the keyboard keeps its own
-// (§10.2) while a finger rests or pans on another surface, which is the one
-// press that drops selections and moves no keyboard (a click does, once
-// the finger lifts: §10.1). Taking the range out of the field's document
-// left the field focused and reading as [0, 0] in Chromium, so the program
-// heard a `caret` the user never made, and what was selected in the field
-// was not dropped by it either: the next key had it back.
+// A press on one surface drops what is selected in the others, and on the
+// cells (SPEC §11). A finger is no press when it goes down (§9.1): it
+// presses when it lifts as a tap, when it becomes a drag, and when the
+// browser's long press selects text with it; a pan and a long press that
+// is a `contextmenu` press nothing, and drop nothing.
+//
+// A caret is no selection, and what is selected in a field is the field's
+// own (§10.2): where a text field has the focus, a press elsewhere leaves
+// its document alone. Taking the range out of it left the field focused
+// and reading as [0, 0] in Chromium and WebKit, so the program heard a
+// `caret` the user never made, and a phone put its on-screen keyboard
+// away; and what was selected in the field was not dropped by it either:
+// the next key had it back.
 import { expect, test, type Page } from "@playwright/test";
 import { cmd, open, send, surface, take, write } from "./helpers.ts";
 
 test.use({ hasTouch: true });
 
 const A = `<style>body{margin:0}</style><p id=p>Some words</p><input id=i data-on="caret input" value="field text">`;
-const B = `<style>body{margin:0}#b{position:absolute;left:0;top:0;width:200px;height:60px;touch-action:none}</style><button id=b data-on="click">b</button><p id=q>Other words</p>`;
+const B =
+  `<style>body{margin:0}#b,#d,#m{position:absolute;top:0;height:40px;touch-action:none}#b{left:0;width:200px}#d{left:210px;width:60px}#m{left:280px;width:60px}#q{position:absolute;left:0;top:48px;margin:0}</style>` +
+  `<button id=b data-on="click">b</button><div id=d data-on="drag">d</div><div id=m data-on="contextmenu">m</div><p id=q>Other words</p>`;
 
 /** Surface `a` with a paragraph and a field, and `b` below it, a button. */
 async function begin(page: Page) {
@@ -57,10 +64,11 @@ const field = (page: Page) =>
 
 const sent = async (page: Page) => (await take(page)).msgs.filter((m) => m.get("a") === "ev").map((m) => `${m.get("e")} ${m.get("s")} ${JSON.stringify(m.body)}`);
 
-/** A finger's pointer on `b`'s button, as the browser would say it: a
- * finger that stays down has no other way in Firefox and WebKit here. */
-const finger = (page: Page, type: "pointerdown" | "pointermove", x: number) =>
-  surface(page, "b").locator("#b").evaluate((el, [type, x]) => {
+/** A finger's pointer on `b`'s button, or on `on`, as the browser would
+ * say it: a finger that stays down has no other way in Firefox and WebKit
+ * here. */
+const finger = (page: Page, type: "pointerdown" | "pointermove", x: number, on = "#b") =>
+  surface(page, "b").locator(on).evaluate((el, [type, x]) => {
     el.dispatchEvent(new PointerEvent(type as string, { bubbles: true, cancelable: true, composed: true, pointerType: "touch", pointerId: 7, isPrimary: true, button: type === "pointerdown" ? 0 : -1, buttons: 1, clientX: x as number, clientY: 30 }));
   }, [type, x] as const);
 
@@ -136,13 +144,140 @@ for (const ms of [0, 30, 80, 150]) {
   });
 }
 
-test("a finger that goes down on another surface still drops what is selected in a document", async ({ page }) => {
-  await begin(page);
-  const selected = () => surface(page, "a").locator("#p").evaluate((p) => p.ownerDocument.getSelection()!.toString());
-  await surface(page, "a").locator("#p").evaluate((p) => p.ownerDocument.getSelection()!.selectAllChildren(p));
-  expect(await selected()).toBe("Some words");
-  await finger(page, "pointerdown", 30);
-  expect(await selected()).toBe("");
+/** `a`'s paragraph is selected. */
+const select = (page: Page) => surface(page, "a").locator("#p").evaluate((p) => p.ownerDocument.getSelection()!.selectAllChildren(p));
+const selected = (page: Page, s = "a") => surface(page, s).locator("body").evaluate((b) => b.ownerDocument.getSelection()!.toString());
+/** Three cells of the row written under the surfaces are selected. */
+const selectCells = (page: Page) =>
+  page.evaluate(() => {
+    const t = window.hotty.term as unknown as { select(c: number, r: number, n: number): void; buffer: { active: { baseY: number } } };
+    t.select(0, t.buffer.active.baseY + 12, 3);
+  });
+const cellsSelected = (page: Page) => page.evaluate(() => (window.hotty.term as unknown as { getSelection(): string }).getSelection());
+const names = async (page: Page) => (await sent(page)).map((e) => e.split(" ", 2).join(" "));
+
+test.describe("a finger presses when it lifts as a tap, or becomes a drag, and not when it goes down", () => {
+  test("a tap on another surface drops what is selected in a document", async ({ page }) => {
+    await begin(page);
+    await select(page);
+    const b = (await page.locator(`.hotty-surface[data-surface="b"]`).boundingBox())!;
+    await page.touchscreen.tap(b.x + 30, b.y + 20);
+    await expect.poll(() => selected(page)).toBe("");
+  });
+
+  test("a tap on a surface drops what is selected on the cells", async ({ page }) => {
+    await begin(page);
+    await selectCells(page);
+    expect(await cellsSelected(page)).toBe("cel");
+    const b = (await page.locator(`.hotty-surface[data-surface="b"]`).boundingBox())!;
+    await page.touchscreen.tap(b.x + 30, b.y + 20);
+    await expect.poll(() => cellsSelected(page)).toBe("");
+  });
+
+  test("a finger that goes down on another surface and pans drops nothing: a document's selection and the cells' stay", async ({ page }) => {
+    await begin(page);
+    for (const kind of ["document", "cells"] as const) {
+      if (kind === "document") await select(page);
+      else await selectCells(page);
+      const has = () => (kind === "document" ? selected(page) : cellsSelected(page));
+      const text = await has();
+      expect(text).not.toBe("");
+      await finger(page, "pointerdown", 30);
+      await page.waitForTimeout(100);
+      expect(await has()).toBe(text);
+      for (const x of [50, 80, 120]) await finger(page, "pointermove", x);
+      await page.waitForTimeout(100);
+      expect(await has()).toBe(text);
+    }
+  });
+
+  test.describe("with a real finger", () => {
+    test.beforeEach(({ browserName }) => test.skip(browserName !== "chromium", "a finger that stays down comes from CDP"));
+
+    test("a tap drops the document's selection and the cells' at its lift, not before", async ({ page }) => {
+      await begin(page);
+      const h = await hand(page);
+      for (const kind of ["document", "cells"] as const) {
+        if (kind === "document") await select(page);
+        else await selectCells(page);
+        const has = () => (kind === "document" ? selected(page) : cellsSelected(page));
+        const text = await has();
+        expect(text).not.toBe("");
+        await h.down(30);
+        await page.waitForTimeout(150);
+        expect(await has()).toBe(text);
+        await h.up();
+        await expect.poll(has).toBe("");
+        await page.waitForTimeout(100);
+        await take(page);
+      }
+    });
+
+    test("a pan drops nothing, to its end", async ({ page }) => {
+      await begin(page);
+      await select(page);
+      await take(page);
+      const h = await hand(page);
+      await h.down(30);
+      for (const x of [50, 80, 120]) await h.move(x);
+      await page.waitForTimeout(100);
+      expect(await selected(page)).toBe("Some words");
+      await h.up();
+      await page.waitForTimeout(200);
+      expect(await selected(page)).toBe("Some words");
+      // It was no tap either.
+      expect(await names(page)).toEqual([]);
+    });
+
+    test("a touch that becomes a drag drops the selection then, and not when it went down", async ({ page }) => {
+      await begin(page);
+      await select(page);
+      await take(page);
+      const h = await hand(page);
+      await h.down(230);
+      await page.waitForTimeout(100);
+      expect(await selected(page)).toBe("Some words");
+      expect(await names(page)).toEqual([]);
+      for (const x of [240, 255, 265]) await h.move(x);
+      await expect.poll(async () => (await page.evaluate(() => window.hotty.sent.join(""))).includes("e=dragstart")).toBe(true);
+      expect(await selected(page)).toBe("");
+      await h.up();
+    });
+
+    test("a long press that is a contextmenu drops nothing", async ({ page }) => {
+      await begin(page);
+      await select(page);
+      await take(page);
+      const h = await hand(page);
+      await h.down(300);
+      await expect.poll(async () => (await page.evaluate(() => window.hotty.sent.join(""))).includes("e=contextmenu"), { timeout: 3000 }).toBe(true);
+      expect(await selected(page)).toBe("Some words");
+      await h.up();
+      await page.waitForTimeout(200);
+      expect(await selected(page)).toBe("Some words");
+      expect(await names(page)).toEqual(["contextmenu b"]);
+    });
+  });
+
+  // The browser makes a long press's selection itself, where it makes one
+  // (a phone does). Here the test makes it for the browser, while the
+  // finger is down.
+  test("text that a finger's long press selects is the one selection: the other document's and the cells' go", async ({ page }) => {
+    await begin(page);
+    for (const kind of ["document", "cells"] as const) {
+      if (kind === "document") await select(page);
+      else await selectCells(page);
+      const has = () => (kind === "document" ? selected(page) : cellsSelected(page));
+      expect(await has()).not.toBe("");
+      await finger(page, "pointerdown", 30, "#q");
+      await page.waitForTimeout(100);
+      expect(await has()).not.toBe("");
+      await surface(page, "b").locator("#q").evaluate((q) => q.ownerDocument.getSelection()!.selectAllChildren(q));
+      await expect.poll(has).toBe("");
+      expect(await selected(page, "b")).toBe("Other words");
+      await surface(page, "b").locator("#q").evaluate((q) => q.ownerDocument.getSelection()!.removeAllRanges());
+    }
+  });
 });
 
 // There is one selection to copy (SPEC §11): the terminal's comes first,

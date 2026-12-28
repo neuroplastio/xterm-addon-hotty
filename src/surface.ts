@@ -636,6 +636,14 @@ export class Surface {
   private touchUp: boolean | null = null;
   /** The press being taken is a tap's (`touchUp`). */
   private tapPress = false;
+  /** A finger went down here and has pressed nothing yet. A touch is no
+   * press when it begins (SPEC §9.1): it presses when it lifts as a tap,
+   * when it becomes a drag, a long press's included, and when the
+   * browser's own long press selects text with it. A pan, a scroll, a
+   * pinch and a long press that is a `contextmenu` press nothing. Its
+   * press is what drops the selections elsewhere (§11), as a mouse's
+   * does when its button goes down. */
+  private touchOwes = false;
   /** A finger that touched alone, from its start: what tells its lift a
    * tap (`tapOnDisabled`). */
   private lone: { id: number; x: number; y: number; time: number } | null = null;
@@ -1511,6 +1519,20 @@ export class Surface {
     const keymap = this.keymapOf(null, "selection");
     const named = pressNames(e).find((n) => keymap.binds(n));
     return named !== undefined && keymap.lookup(named) === "copy" ? text : false;
+  }
+
+  /** The browser's own long press selected text here with a finger that
+   * had pressed nothing yet: that is its press (SPEC §9.1), and there is
+   * one selection (§11). The browser makes the selection itself, so it is
+   * taken as it appears. A field's own is not the document's. */
+  private touchSelected() {
+    if (!this.touchOwes) return;
+    const sel = this.doc.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+    const active = this.doc.activeElement;
+    if (active && (this.isTextField(active) || (active as HTMLElement).isContentEditable)) return;
+    this.touchOwes = false;
+    this.host.pressed(this.name);
   }
 
   /** Drops the document's selection: the user pressed elsewhere (SPEC §11).
@@ -2838,6 +2860,9 @@ export class Surface {
     const [c, r] = this.cellAt(begin.x, begin.y);
     const mods = modsOf(begin);
     this.via = "touch";
+    // The touch presses now, and that drops what is selected elsewhere.
+    this.touchOwes = false;
+    this.host.pressed(this.name);
     // The touch's own events have its start as their target, so the
     // press's path is the touched element's.
     this.reportPress(e, el, [begin.x, begin.y]);
@@ -3989,6 +4014,7 @@ export class Surface {
       "pointerdown",
       (e) => {
         this.touchUp = e.pointerType === "touch" ? false : null;
+        if (e.isPrimary) this.touchOwes = false;
         // Older WebKit can label a side button as primary or middle.
         // Leave it to the platform before doing anything for that label.
         this.mismatchedButton = e.pointerType !== "touch" &&
@@ -4008,7 +4034,11 @@ export class Surface {
         // A secondary press clears no selection (a Mac's Control with the
         // primary button is one), so it comes before `pressed`.
         if (this.buttonDown(e)) return;
-        if (e.button === 0 && e.isPrimary) this.host.pressed(e.altKey ? null : this.name);
+        // A finger's comes later, if it presses at all (`touchOwes`).
+        if (e.button === 0 && e.isPrimary) {
+          if (e.pointerType === "touch") this.touchOwes = true;
+          else this.host.pressed(e.altKey ? null : this.name);
+        }
         if (this.onAltDown(e)) return;
         if (e.button === 0) this.maskField(e.target, false);
         this.pointerPress = e.pointerType !== "touch";
@@ -4030,6 +4060,8 @@ export class Surface {
       (e) => {
         const tap = this.touchUp === true && e.button === 0;
         this.touchUp = null;
+        const owed = tap && this.touchOwes;
+        this.touchOwes = false;
         if (this.mismatchedButton) {
           // The compatibility press can still focus or select as primary.
           // Leave genuine side-button events to the browser.
@@ -4045,6 +4077,8 @@ export class Surface {
           e.stopImmediatePropagation();
           return;
         }
+        // A tap presses at its lift (SPEC §9.1), whatever the keys held.
+        if (owed) this.host.pressed(this.name);
         // A press with no pointerdown before it is a tap's (SPEC §9).
         if (!this.pointerPress && e.button === 0) this.reportPress(e);
         // The press that started a drag: its place in a run of clicks, for
@@ -4082,7 +4116,10 @@ export class Surface {
     }, true);
     // The user moving a field's selection (SPEC §9, `caret`): the browser
     // tells some moves, and every key and press may make one.
-    d.addEventListener("selectionchange", () => this.noteCaret(), true);
+    d.addEventListener("selectionchange", () => {
+      this.noteCaret();
+      this.touchSelected();
+    }, true);
     d.addEventListener("pointerup", () => this.noteCaret(), true);
     d.addEventListener("mouseup", () => this.noteCaret(), true);
     d.addEventListener("keyup", () => this.noteCaret(), true);
