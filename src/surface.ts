@@ -1513,10 +1513,21 @@ export class Surface {
     return named !== undefined && keymap.lookup(named) === "copy" ? text : false;
   }
 
-  /** Drops the document's selection: the user pressed elsewhere (SPEC §11). */
+  /** Drops the document's selection: the user pressed elsewhere (SPEC §11).
+   * Not where a text field or an editing host has the focus: what is
+   * selected in it, or its caret alone, is the field's own (§10.2), and the
+   * document's selection is how the browser holds it. Taking that out
+   * drops nothing (the next key has it back), but the field reads as
+   * [0, 0] meanwhile, which goes out as a `caret` the user never made, and
+   * a phone may put its on-screen keyboard away. A press that moves the
+   * keyboard blurs the field anyway; one that does not, a finger that
+   * rests or pans elsewhere, leaves it as it is. */
   clearSelection() {
     const sel = this.doc.getSelection();
-    if (sel && sel.rangeCount > 0) sel.removeAllRanges();
+    if (!sel || sel.rangeCount === 0) return;
+    const active = this.doc.activeElement;
+    if (active && (this.isTextField(active) || (active as HTMLElement).isContentEditable)) return;
+    sel.removeAllRanges();
   }
 
   /** `a=focus`: the surface takes the keyboard, at `target` if given. With
