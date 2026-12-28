@@ -1180,9 +1180,22 @@ test.describe("what has the camera", () => {
   const bare = (page: Page, rev: number, more: Record<string, unknown> = {}) =>
     plan(page, rev, { camera: [0, 0, float(0.5)], views: [{ id: "a", src: "one", r: [100, 100, 100, 100], world: true }], ...more });
   test.beforeEach(({ page }) => start(page).then(() => {}));
-  type Told = [phase: string | undefined, rev: number, camera: number[]];
+  /** A report, with its `cut` only where it has the field: so one that
+   * should have none is unequal to one that has. */
+  type Told = [phase: string | undefined, rev: number, camera: number[], cut?: unknown];
+  const one = (m: Record<string, unknown>): Told => {
+    const t: Told = [m.phase as string | undefined, m.rev as number, values(m.camera)];
+    return "cut" in m ? [...t, m.cut] as unknown as Told : t;
+  };
   /** The camera's reports since the last look. */
-  const told = async (page: Page): Promise<Told[]> => (await moves(page, "camera")).map((m) => [m.phase as string | undefined, m.rev as number, values(m.camera)]);
+  const told = async (page: Page): Promise<Told[]> => (await moves(page, "camera")).map(one);
+  /** Every event since the last look but the pointer's kind, the camera's
+   * reports among them: what `told` would drop. */
+  const heard = async (page: Page) => {
+    const evs = (await take(page)).msgs.filter((m) => m.get("a") === "ev" && m.get("e") !== "pointer");
+    const body = (m: (typeof evs)[number]) => m.body as Record<string, unknown>;
+    return { kinds: evs.map((m) => m.get("e")!), actions: evs.filter((m) => m.get("e") === "motion").map((m) => m.get("t")), camera: evs.filter((m) => m.get("e") === "camera").map((m) => one(body(m))) };
+  };
   /** Their phases, each run of the same one once. */
   const runs = (t: Told[]) => t.map(([p]) => p).filter((p, i, all) => p !== all[i - 1]);
   /** The reports up to the first that says `phase`, which is the last. */
@@ -1301,6 +1314,22 @@ test.describe("what has the camera", () => {
     expect(all.at(-1)).toEqual([undefined, 4, at]);
   });
 
+  test("a wheel's zoom in to 1.5 activates the tap of the view under it, as it did: a wheel has no lift", async ({ page }) => {
+    await bare(page, 4, { views: [{ id: "a", src: "one", r: [100, 100, 100, 100], world: true, hit: { tap: "in" } }] });
+    const zoom = (deltaY: number) =>
+      stage(page).evaluate((root, deltaY) => {
+        const o = root.getBoundingClientRect();
+        root.dispatchEvent(new WheelEvent("wheel", { deltaY, ctrlKey: true, clientX: o.left + 75, clientY: o.top + 75, bubbles: true, cancelable: true }));
+      }, deltaY);
+    // Not yet there: nothing.
+    await zoom(-50);
+    await page.waitForTimeout(250);
+    expect((await heard(page)).actions).toEqual([]);
+    await zoom(-150);
+    const all = await heard(page);
+    expect(all.actions).toEqual(["in"]);
+  });
+
   test("none for a press that is the program's, one the stage does not take, or a plan with no camera", async ({ page }) => {
     await bare(page, 4);
     const o = (await stage(page).boundingBox())!;
@@ -1391,15 +1420,53 @@ test.describe("what has the camera", () => {
       await quiet(page);
     };
 
-    test("by a pointer the browser cancels: rest at once", async ({ page }) => {
+    test("by a pointer the browser cancels: rest at once, and cut, since nobody let go", async ({ page }) => {
       await bare(page, 4);
       await hold(page);
       await stage(page).evaluate((root) => root.dispatchEvent(new PointerEvent("pointercancel", { pointerId: (window as unknown as { pid: number }).pid, bubbles: true })));
-      expect(await told(page)).toEqual([["rest", 4, [0, 0, 0.5]]]);
+      expect(await told(page)).toEqual([["rest", 4, [0, 0, 0.5], true]]);
       await after(page);
     });
 
-    test("by a capture that is lost: rest when the browser says so", async ({ page }) => {
+    test("a cancel and the capture lost after it are one end: one report, cut", async ({ page }) => {
+      await bare(page, 4);
+      const o = await hold(page);
+      await page.mouse.move(o.x + 340, o.y + 220, { steps: 3 });
+      await stage(page).evaluate((root) => {
+        const pointerId = (window as unknown as { pid: number }).pid;
+        for (const type of ["pointercancel", "lostpointercapture"]) root.dispatchEvent(new PointerEvent(type, { pointerId, bubbles: true }));
+      });
+      const all = await told(page);
+      expect(all.filter(([p]) => p === "rest")).toEqual([["rest", 4, [40, 20, 0.5], true]]);
+      expect(all.at(-1)![0]).toBe("rest");
+      await after(page);
+    });
+
+    test("a lift is no cut, though its capture is lost after it; nor is the press after a cut one's lift", async ({ page }) => {
+      await bare(page, 4);
+      // The browser's own order at a lift: pointerup, then lostpointercapture.
+      await stage(page).evaluate((root) => {
+        const seen: string[] = ((window as unknown as { seen: string[] }).seen = []);
+        for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) root.addEventListener(type, () => seen.push(type), true);
+      });
+      const o = await hold(page);
+      await page.mouse.move(o.x + 302, o.y + 200);
+      await page.mouse.up();
+      expect(await told(page)).toEqual([["rest", 4, [0, 0, 0.5]]]);
+      await quiet(page);
+      expect(await page.evaluate(() => (window as unknown as { seen: string[] }).seen)).toEqual(["pointerup", "lostpointercapture"]);
+      // Cut once, then a press and a lift as any other.
+      await press(page);
+      await stage(page).evaluate((root) => root.dispatchEvent(new PointerEvent("pointercancel", { pointerId: (window as unknown as { pid: number }).pid, bubbles: true })));
+      expect(await told(page)).toEqual([["held", 4, [0, 0, 0.5]], ["rest", 4, [0, 0, 0.5], true]]);
+      await page.mouse.up();
+      await press(page);
+      await page.mouse.up();
+      expect(await told(page)).toEqual([["held", 4, [0, 0, 0.5]], ["rest", 4, [0, 0, 0.5]]]);
+      await quiet(page);
+    });
+
+    test("by a capture that is lost: rest when the browser says so, and cut", async ({ page }) => {
       await bare(page, 4);
       const o = await hold(page);
       // A capture is the root's from the pointer's next event on, and only
@@ -1407,27 +1474,28 @@ test.describe("what has the camera", () => {
       await page.mouse.move(o.x + 302, o.y + 200);
       await stage(page).evaluate((root) => root.releasePointerCapture((window as unknown as { pid: number }).pid));
       await page.mouse.move(o.x + 304, o.y + 200);
-      expect(await upTo(page, "rest")).toEqual([["rest", 4, [0, 0, 0.5]]]);
+      expect(await upTo(page, "rest")).toEqual([["rest", 4, [0, 0, 0.5], true]]);
       await page.mouse.move(o.x + 340, o.y + 220, { steps: 3 });
       expect(await camera(page)).toEqual([0, 0, 0.5]);
       await after(page);
     });
 
-    test("by the page that cuts the motion short (cancelMotion): rest at once", async ({ page }) => {
+    test("by the page that cuts the motion short (cancelMotion): rest at once, and cut", async ({ page }) => {
       await bare(page, 4);
       const o = await hold(page);
       await page.mouse.move(o.x + 340, o.y + 220, { steps: 3 });
       await page.evaluate(() => window.hotty.addon.cancelMotion());
       const all = await told(page);
-      expect(all.at(-1)).toEqual(["rest", 4, [40, 20, 0.5]]);
+      expect(all.at(-1)).toEqual(["rest", 4, [40, 20, 0.5], true]);
+      expect(all.filter(([p]) => p === "rest").length).toBe(1);
       await after(page);
     });
 
-    test("by a window that loses the focus: rest at once", async ({ page }) => {
+    test("by a window that loses the focus: rest at once, and cut", async ({ page }) => {
       await bare(page, 4);
       await hold(page);
       await page.evaluate(() => window.dispatchEvent(new Event("blur")));
-      expect(await told(page)).toEqual([["rest", 4, [0, 0, 0.5]]]);
+      expect(await told(page)).toEqual([["rest", 4, [0, 0, 0.5], true]]);
       await after(page);
     });
 
@@ -1603,8 +1671,171 @@ test.describe("what has the camera", () => {
       await page.waitForTimeout(200);
       await told(page);
       await h.cancel();
-      expect(await told(page)).toEqual([["rest", 4, PINCHED]]);
+      expect(await told(page)).toEqual([["rest", 4, PINCHED, true]]);
       await quiet(page);
+    });
+
+    /** Notes each touch's pointer id as it comes down, for `cancelled`. */
+    const ids = (page: Page) =>
+      stage(page).evaluate((root) => {
+        const all: number[] = ((window as unknown as { pids: number[] }).pids = []);
+        root.addEventListener("pointerdown", (e) => all.push((e as PointerEvent).pointerId), true);
+      });
+    /** The browser cancels the `n`th touch that came down, and no other. */
+    const cancelled = (page: Page, n: number) =>
+      stage(page).evaluate((root, n) => {
+        const pointerId = (window as unknown as { pids: number[] }).pids[n]!;
+        for (const type of ["pointercancel", "lostpointercapture"]) root.dispatchEvent(new PointerEvent(type, { pointerId, pointerType: "touch", bubbles: true }));
+      }, n);
+
+    test("one of two is cancelled while the other is down: still held, and the later end decides: a lift is no cut", async ({ page }) => {
+      await bare(page, 4);
+      await ids(page);
+      const h = await hand(page);
+      await pinch(h);
+      await page.waitForTimeout(200);
+      await told(page);
+      await cancelled(page, 0);
+      await page.waitForTimeout(300);
+      expect(runs(await told(page)).filter((p) => p !== "held")).toEqual([]);
+      await h.lift(1);
+      expect(await told(page)).toEqual([["rest", 4, PINCHED]]);
+      await h.lift(0);
+      await quiet(page);
+    });
+
+    test("one of two lifts and the other is cancelled: the later end decides, cut", async ({ page }) => {
+      await bare(page, 4);
+      const h = await hand(page);
+      await pinch(h);
+      await h.lift(0);
+      await page.waitForTimeout(200);
+      expect(runs(await told(page))).toEqual(["held"]);
+      await h.cancel();
+      expect(await told(page)).toEqual([["rest", 4, PINCHED, true]]);
+      await quiet(page);
+    });
+
+    test("one of two is cancelled and then the other: one report, cut", async ({ page }) => {
+      await bare(page, 4);
+      await ids(page);
+      const h = await hand(page);
+      await pinch(h);
+      await page.waitForTimeout(200);
+      await told(page);
+      await cancelled(page, 1);
+      await cancelled(page, 0);
+      expect(await told(page)).toEqual([["rest", 4, PINCHED, true]]);
+      await h.lift(0, 1);
+      await quiet(page);
+    });
+
+    // A held zoom opens nothing by itself (SPEC §9.12): the program decides
+    // at the lift, whose report has the scale.
+    test.describe("a pinch all the way in", () => {
+      /** The view at [50, 50, 50, 50] on the glass, with a tap. */
+      const tap = { views: [{ id: "a", src: "one", r: [100, 100, 100, 100], world: true, hit: { tap: "in" } }] };
+      /** Two fingers about (75, 75), on the view, `span` px apart. */
+      const spread = (h: Awaited<ReturnType<typeof hand>>, type: "touchStart" | "touchMove", span: number) => h.put(type, { 0: [75 - span / 2, 75], 1: [75 + span / 2, 75] });
+      /** From `from` px apart to `to`, in steps of at most 16. They begin 40
+       * apart at 0.5: 120 is the scale 1.5. */
+      const open = async (h: Awaited<ReturnType<typeof hand>>, from: number, to: number) => {
+        for (let span = from; span !== to; ) await spread(h, "touchMove", (span += Math.sign(to - span) * Math.min(16, Math.abs(to - span))));
+      };
+      const IN = [-150, -150, 1.5];
+
+      test("activates nothing, neither there nor at the lift: the scale stops at 1.5, and the lift is the rest with it", async ({ page }) => {
+        await bare(page, 4, tap);
+        const h = await hand(page);
+        await h.put("touchStart", { 0: [55, 75] });
+        await h.put("touchStart", { 1: [95, 75] });
+        // To 1.5 and past it.
+        await open(h, 40, 136);
+        await page.waitForTimeout(300);
+        const there = await heard(page);
+        expect(there.kinds.filter((k) => k !== "camera")).toEqual([]);
+        expect(runs(there.camera)).toEqual(["held"]);
+        expect(there.camera.at(-1)).toEqual(["held", 4, IN]);
+        expect(await camera(page)).toEqual(IN);
+        await h.lift(0, 1);
+        const lift = await heard(page);
+        expect(lift.kinds).toEqual(["camera"]);
+        expect(lift.camera).toEqual([["rest", 4, IN]]);
+        await page.waitForTimeout(250);
+        expect((await heard(page)).kinds).toEqual([]);
+        // The stage is the user's still: a tap on the view is its tap.
+        await h.put("touchStart", { 2: [75, 75] });
+        await h.lift(2);
+        expect((await heard(page)).actions).toEqual(["in"]);
+      });
+
+      test("on, out again and in again in the same pinch: the scale follows, and nothing is activated", async ({ page }) => {
+        await bare(page, 4, tap);
+        const h = await hand(page);
+        await h.put("touchStart", { 0: [55, 75] });
+        await h.put("touchStart", { 1: [95, 75] });
+        // A move is two pointer events, and the camera follows each: it is
+        // looked at until both have come.
+        await open(h, 40, 120);
+        await expect.poll(() => camera(page)).toEqual(IN);
+        await open(h, 120, 168);
+        await expect.poll(() => camera(page)).toEqual(IN);
+        // 80 px apart is twice the start: the scale 1.
+        await open(h, 168, 80);
+        await expect.poll(() => camera(page)).toEqual([-75, -75, 1]);
+        await open(h, 80, 136);
+        await expect.poll(() => camera(page)).toEqual(IN);
+        await page.waitForTimeout(300);
+        const all = await heard(page);
+        expect(all.kinds.filter((k) => k !== "camera")).toEqual([]);
+        expect(runs(all.camera)).toEqual(["held"]);
+        // One finger up, the other after it: still nothing but the rest.
+        await h.lift(0);
+        await h.lift(1);
+        const lift = await heard(page);
+        expect(lift.kinds.filter((k) => k !== "camera")).toEqual([]);
+        expect(lift.camera.at(-1)).toEqual(["rest", 4, IN]);
+        expect(lift.camera.filter(([p]) => p === "rest").length).toBe(1);
+      });
+
+      test("a wheel under a finger that still holds activates nothing either: the last finger's lift is the rest, with the scale", async ({ page }) => {
+        await bare(page, 4, tap);
+        const h = await hand(page);
+        await h.put("touchStart", { 0: [55, 75] });
+        await h.put("touchStart", { 1: [95, 75] });
+        await open(h, 40, 56);
+        await h.lift(0);
+        await page.waitForTimeout(200);
+        await heard(page);
+        // Ctrl and the wheel, all the way in about (75, 75).
+        await stage(page).evaluate((root) => {
+          const o = root.getBoundingClientRect();
+          root.dispatchEvent(new WheelEvent("wheel", { deltaY: -200, ctrlKey: true, clientX: o.left + 75, clientY: o.top + 75, bubbles: true, cancelable: true }));
+        });
+        await page.waitForTimeout(250);
+        const wheeled = await heard(page);
+        expect(wheeled.kinds.filter((k) => k !== "camera")).toEqual([]);
+        expect(runs(wheeled.camera)).toEqual(["held"]);
+        expect((await camera(page))[2]).toBe(1.5);
+        await h.lift(1);
+        const lift = await heard(page);
+        expect(lift.kinds).toEqual(["camera"]);
+        expect(lift.camera).toEqual([["rest", 4, await camera(page)]]);
+      });
+
+      test("cancelled there: the rest is cut, and nothing is activated", async ({ page }) => {
+        await bare(page, 4, tap);
+        const h = await hand(page);
+        await h.put("touchStart", { 0: [55, 75] });
+        await h.put("touchStart", { 1: [95, 75] });
+        await open(h, 40, 136);
+        await page.waitForTimeout(300);
+        await heard(page);
+        await h.cancel();
+        const end = await heard(page);
+        expect(end.kinds).toEqual(["camera"]);
+        expect(end.camera).toEqual([["rest", 4, IN, true]]);
+      });
     });
 
     test("a lift that is never heard does not leave it held: the next touch, whose fingers are all new, holds it, and its lift is the rest", async ({ page }) => {

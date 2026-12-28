@@ -18,9 +18,9 @@ export const HOTTY_DIR = ((): string => {
   throw new Error("no hotty checkout: set HOTTY_DIR, or clone neuroplastio/hotty next to this repository");
 })();
 
-/** The hotty commit whose vectors the addon passes: 0.13 with `phase` in a
+/** The hotty commit whose vectors the addon passes: 0.13 with `cut` in a
  * stage's camera report (SPEC §9.12). publish.yml checks out the same. */
-export const HOTTY_REF = "0b0200c83fd363f34dc3de1ff53f6289af7b7d54";
+export const HOTTY_REF = "6d47a1737d6b90d64ce01b085e341d5d18d97fa4";
 
 /**
  * conformance/vectors.json, each number of the type its README gives it: a

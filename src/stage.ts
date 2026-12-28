@@ -180,11 +180,13 @@ export class MotionStage {
         this.up(e);
         this.letGo(e.pointerId);
       });
+      // Cancelled, or its capture lost: nobody let go. After a lift the
+      // capture is lost as well, and that pointer holds nothing by then.
       on("pointerleave", () => this.tooltip(""));
       for (const type of ["pointercancel", "lostpointercapture"] as const) {
         on(type, (e) => {
           this.lost(e);
-          this.letGo(e.pointerId);
+          this.letGo(e.pointerId, true);
         });
       }
       on("wheel", (e) => this.wheel(e));
@@ -211,7 +213,7 @@ export class MotionStage {
     );
     window.addEventListener("blur", () => {
       if (this.drag) this.rollback();
-      this.letGo();
+      this.letGo(undefined, true);
       this.tooltip("");
     }, { signal });
     // A hidden page has no frames: nothing waits for one there.
@@ -432,9 +434,10 @@ export class MotionStage {
   /** Cuts a gesture or a flight short, back to the plan's own pose. */
   cancel() {
     if (!this.plan) return;
-    // The program has no part in this cut: it is told that the camera rests.
+    // The program has no part in this cut: it is told that the camera
+    // rests, and, where an input held it, that nobody let go.
     this.free();
-    this.tell("rest");
+    this.tell("rest", this.phase === "held");
     this.stop();
     this.idle();
   }
@@ -799,24 +802,28 @@ export class MotionStage {
 
   /** What has the camera changed (SPEC §9.12): told at once, where the camera
    * is, in place of a report that waits. During a plan's move, with the plan
-   * and the camera it ends in. */
-  private tell(phase: Phase) {
+   * and the camera it ends in. `cut`: it rests because the input that held
+   * it was cancelled or lost its capture, and nobody let go. */
+  private tell(phase: Phase, cut = false) {
     if (phase === this.phase) return;
     this.phase = phase;
     const p = this.coming ?? this.plan;
     if (!p?.camera) return;
     this.stopCamera();
-    this.host.emit("camera", "", { rev: p.rev, camera: p.camera.map(float), phase });
+    this.host.emit("camera", "", { rev: p.rev, camera: p.camera.map(float), phase, ...(cut && { cut: true }) });
   }
 
-  /** A pointer that held the camera is up or lost, or with no `id` all of
-   * them are: when none holds it any more, it coasts or it rests. */
-  private letGo(id?: number) {
+  /** A pointer that held the camera is up or, `cut`, lost, or with no `id`
+   * all of them are: when none holds it any more, it coasts or it rests.
+   * Of several, the last to end says which: a lift after another's cancel
+   * is a lift. */
+  private letGo(id?: number, cut = false) {
     if (id === undefined) {
       if (!this.holding.size) return;
       this.free();
     } else if (!this.holding.delete(id) || this.holding.size) return;
-    this.tell(this.coast ? "coast" : "rest");
+    if (this.coast) this.tell("coast");
+    else this.tell("rest", cut);
   }
 
   /** No pointer holds the camera any more, whatever is still down. */
@@ -875,11 +882,14 @@ export class MotionStage {
   }
 
   /** What was at `from` under the camera `c` is at `at`, `ratio` times as
-   * large. All the way in on a view of the world, that view is tapped. */
-  private zoom([x, y, s]: Camera, from: Point, at: Point, ratio: number) {
+   * large. A `wheel` all the way in on a view of the world taps that view.
+   * An input that holds the camera taps nothing there, nor does a wheel
+   * under one (SPEC §9.12): its lift's report has the scale, and the
+   * program decides. */
+  private zoom([x, y, s]: Camera, from: Point, at: Point, ratio: number, wheel = false) {
     const k = clamp(s * ratio, ZOOM_MIN, ZOOM_MAX);
     this.look([at[0] + ((x - from[0]) * k) / s, at[1] + ((y - from[1]) * k) / s, k]);
-    if (k < ZOOM_MAX || ratio <= 1) return;
+    if (!wheel || this.phase === "held" || k < ZOOM_MAX || ratio <= 1) return;
     const v = this.pick(at);
     if (v?.world && v.hit?.tap) this.activate(v.hit.tap);
   }
@@ -1119,7 +1129,7 @@ export class MotionStage {
     this.tooltip("");
     const at = this.point(e);
     if (p.camera) {
-      if (e.ctrlKey || (!precise && !dx)) this.zoom(p.camera, at, at, Math.exp(-dy * 0.009));
+      if (e.ctrlKey || (!precise && !dx)) this.zoom(p.camera, at, at, Math.exp(-dy * 0.009), true);
       else this.look([p.camera[0] - dx, p.camera[1] - dy, p.camera[2]]);
       return;
     }

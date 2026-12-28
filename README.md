@@ -167,9 +167,10 @@ pages get the program's fallback.
   stage's over live cells too where the plan has a camera or a `reveal`.
 - **`prefers-reduced-motion`** has each move done at once.
 - **For the page**: `addon.cancelMotion()` takes a gesture or a move under
-  way back to the plan's own views, as a page's Back wants, and
-  `addon.motionCamera` is where the user has the camera now, which the last
-  `camera` event may be behind.
+  way back to the plan's own views, as a page's Back wants: where a pointer
+  held the camera, the program hears that it rests with `cut`, as for a
+  pointer the browser cancels. `addon.motionCamera` is where the user has
+  the camera now, which the last `camera` event may be behind.
 
 [`examples/pod-canvas`](examples/pod-canvas/README.md) puts a stage's visits
 in the browser's history, from Go in WebAssembly.

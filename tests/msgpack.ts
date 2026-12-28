@@ -215,7 +215,7 @@ export const DETAIL: Record<string, Type> = {
   move: { c: "int", r: "int", x: "int", y: "int", mods: "int", pointer: "str", out: "bool" },
   view: { in: { "*": AREA }, end: "bool" },
   motion: { rev: "int", travel: "vec2", drop: "str", camera: "vec3" },
-  camera: { rev: "int", camera: "vec3", phase: "str" },
+  camera: { rev: "int", camera: "vec3", phase: "str", cut: "bool" },
   command: { name: "str", key: "str", text: "str", times: "int" },
   caps: CAPS,
 };
