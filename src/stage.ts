@@ -143,6 +143,8 @@ export class MotionStage {
   private coast = 0;
   /** The frame a camera move waits for to write its views. */
   private late = 0;
+  /** A stage at rest has yet to draw what changed under it (`redraw`). */
+  private owed = false;
   private hold = 0;
   private cameraTimer = 0;
   private wheelTimer = 0;
@@ -388,6 +390,14 @@ export class MotionStage {
   install(next: Plan) {
     // A flight starts from where the camera is, not from where it was drawn.
     this.flush();
+    // And from the plan as it is now: what a stage at rest has yet to draw
+    // (`redraw`) this plan draws, with its flight's first frame or itself.
+    if (this.owed) {
+      this.owed = false;
+      this.thaw();
+      this.tip = "";
+      if (this.plan) this.pose = this.project(this.plan);
+    }
     const confirmed = this.pending !== "" && next.ack === this.pending;
     // An answer that comes quickly does not cut the flight short.
     if (this.frame && (confirmed || this.queued)) {
@@ -506,16 +516,34 @@ export class MotionStage {
 
   /** At rest: the plan's own pose, the cells live. */
   private idle() {
+    this.owed = false;
     this.thaw();
     this.tip = "";
     if (this.plan) this.draw(this.project(this.plan), true);
   }
 
-  /** Draws again what changed under a stage at rest; a flight's next frame
-   * does. */
+  /** Draws again what changed under a stage at rest: a source's document
+   * or size, the cells' size, a cells surface that left. A flight's next
+   * frame does, and a gesture's next move.
+   *
+   * Several come in one write, a document for each of a plan's views and
+   * then often the plan, so it draws once, when whoever called is through:
+   * in a microtask, which runs before anything is painted and before any
+   * input is heard, in a frame's callback and in a hidden page too. Not at
+   * all where the plan's own draw comes first (`install`). */
   private redraw() {
-    if (this.placed === null || !this.plan || this.frame || this.drag || this.burst || this.pending) return;
-    this.idle();
+    if (this.owed || !this.rests()) return;
+    this.owed = true;
+    queueMicrotask(() => {
+      if (!this.owed) return;
+      this.owed = false;
+      if (this.rests()) this.idle();
+    });
+  }
+
+  /** Placed, with a plan, and nothing that moves it or waits for one. */
+  private rests(): boolean {
+    return this.placed !== null && this.plan !== null && !this.frame && !this.drag && !this.burst && !this.pending;
   }
 
   private draw(views: Drawn[], rest = false) {

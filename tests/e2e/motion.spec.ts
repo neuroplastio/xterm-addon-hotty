@@ -5,7 +5,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { float, Writer, type Body } from "../../src/msgpack.ts";
 import type { Float } from "../../src/msgpack.ts";
-import { cell, delta, mouseReports, open, send, surface, take, write } from "./helpers.ts";
+import { cell, cmd, delta, mouseReports, open, send, surface, take, write } from "./helpers.ts";
 
 const stage = (page: Page) => page.locator(".hotty-motion");
 const copies = (page: Page, s: string) => page.locator(`.hotty-motion > .hotty-surface[data-surface="${s}"]`);
@@ -1934,5 +1934,391 @@ test.describe("what has the camera", () => {
         expect((await moves(page)).map((m) => m.t)).toEqual(["go"]);
       });
     });
+  });
+});
+
+// A source's document, a new cell size and a cells surface that left each
+// draw a stage at rest again. Many come in one write, a document for each
+// card and then the plan: the stage draws once, when the write is through,
+// and not at all where the plan's own draw comes first. What is painted
+// is as it was.
+test.describe("what changes under a stage at rest is drawn once, when the write is through", () => {
+  const names = (n: number) => Array.from({ length: n }, (_, i) => `s${i}`);
+  const doc = (s: string, text: string, c = 6, r = 3) => cmd({ a: "doc", s, source: "scene", c: String(c), r: String(r) }, `<body style="margin:0"><p id=p>${text}</p>`);
+  /** The views of `n` sources, six in a row, each 40 by 30. */
+  const grid = (n: number, dx = 0): View[] => names(n).map((s, i) => ({ id: s, src: s, r: [(i % 6) * 50 + dx, Math.floor(i / 6) * 40, 40, 30] }));
+  const place = (rev: number, body: Plan) => "\x1b[H" + cmd({ a: "place", s: "scene", c: "60", r: "20", C: "1", motion: "1" }, new Writer().body({ rev, ...body } as Body));
+  const text = (page: Page, s: string) => page.locator(box(s)).first().frameLocator("iframe").locator("#p");
+
+  interface Held {
+    draws: (s: string) => number;
+    frame: () => number;
+  }
+  /**
+   * From now on the draws are counted, and the page's frames come when the
+   * test says (`frame`): what is drawn without one did not wait for it. A draw assigns each box it shows its styles at
+   * once, the transform among them, the same values or others: no browser
+   * tells of a style set to what it was, so the assignments are counted.
+   */
+  const hold = (page: Page) =>
+    page.evaluate(() => {
+      const w = window as unknown as Held;
+      const sets = new Map<object, number>();
+      const assign = Object.assign;
+      Object.assign = function (this: unknown, target: object, ...from: object[]) {
+        if (target instanceof CSSStyleDeclaration && from.some((f) => "transform" in f)) sets.set(target, (sets.get(target) ?? 0) + 1);
+        return assign.call(this, target, ...from);
+      } as typeof Object.assign;
+      w.draws = (s) => {
+        const el = document.querySelector<HTMLElement>(`.hotty-motion > .hotty-surface[data-surface="${s}"]`);
+        return el ? (sets.get(el.style) ?? 0) : -1;
+      };
+      const held = new Map<number, FrameRequestCallback>();
+      const cancel = window.cancelAnimationFrame.bind(window);
+      let id = 1e9;
+      window.requestAnimationFrame = (f) => {
+        held.set(++id, f);
+        return id;
+      };
+      window.cancelAnimationFrame = (h) => {
+        if (!held.delete(h)) cancel(h);
+      };
+      w.frame = () => {
+        const run = [...held.values()];
+        held.clear();
+        for (const f of run) f(performance.now());
+        return run.length;
+      };
+    });
+  /** A frame: what waited for it runs. */
+  const frame = (page: Page) => page.evaluate(() => (window as unknown as Held).frame());
+  const draws = (page: Page, ...of: string[]) => page.evaluate((of) => of.map((s) => (window as unknown as Held).draws(s)), of);
+  /** How often every box of `n` was drawn, where they all agree. */
+  const each = async (page: Page, n: number) => [...new Set(await draws(page, ...names(n)))];
+
+  /** `n` sources in a plan that shows each, at rest. */
+  async function rest(page: Page, n: number, more: Partial<Plan> = {}, extra: View[] = []) {
+    await open(page);
+    await write(page, "\x1b[?1049h\x1b[H");
+    await send(page, { a: "q", v: "0.13" });
+    await send(page, { a: "doc", s: "scene" }, "<p id=own>the stage's own</p>");
+    await write(page, names(n).map((s) => doc(s, s)).join(""));
+    expect(await plan(page, 1, { views: [...grid(n), ...extra], ...more })).toBe("ok");
+    await frames(page);
+    await take(page);
+  }
+  /** The same, with the frames held. */
+  async function scene(page: Page, n: number, more: Partial<Plan> = {}, extra: View[] = []) {
+    await rest(page, n, more, extra);
+    await hold(page);
+  }
+
+  interface Shot {
+    root: number[];
+    open: boolean;
+    clip: string;
+    boxes: Record<string, number[] | null>;
+  }
+  interface Watched {
+    shots: Shot[];
+  }
+  /**
+   * From now on what is on the screen at each paint is kept: the stage's
+   * size, whether it is open to the cells, and where the boxes
+   * of `of` are, from the stage's top left. A paint comes after the
+   * frame's callbacks and its layout, which is when a ResizeObserver
+   * hears of a size that one of those callbacks changed; an observer made
+   * later is heard later, so this one is made after the page's own.
+   */
+  const watch = (page: Page, of: string[]) =>
+    page.evaluate((of) => {
+      const w = window as unknown as Watched;
+      w.shots = [];
+      const root = document.querySelector<HTMLElement>(".hotty-motion")!;
+      const shot = (): Shot => {
+        const o = root.getBoundingClientRect();
+        const boxes: Shot["boxes"] = {};
+        for (const s of of) {
+          const el = root.querySelector<HTMLElement>(`:scope > .hotty-surface[data-surface="${s}"]`);
+          const b = el && el.style.display !== "none" ? el.getBoundingClientRect() : null;
+          boxes[s] = b && [b.left - o.left, b.top - o.top, b.width, b.height].map(Math.round);
+        }
+        return { root: [o.width, o.height].map(Math.round), open: root.style.clipPath !== "", clip: root.style.clipPath, boxes };
+      };
+      const probe = document.createElement("div");
+      Object.assign(probe.style, { position: "fixed", left: "0", top: "0", width: "1px", height: "1px", visibility: "hidden", pointerEvents: "none" });
+      document.body.append(probe);
+      new ResizeObserver(() => w.shots.push(shot())).observe(probe);
+      let n = 0;
+      const tick = () => {
+        probe.style.width = `${1 + (++n % 2)}px`;
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    }, of);
+  /** The pictures that were painted, each once, in their order. */
+  const painted = async (page: Page, of: (s: Shot) => unknown) => {
+    const all = (await page.evaluate(() => (window as unknown as Watched).shots)).map((s) => JSON.stringify(of(s)));
+    return all.filter((s, i) => s !== all[i - 1]);
+  };
+  /** Writes `data` inside a frame, after a key: xterm.js handles the first
+   * write after the user's input at once. True if it did. */
+  const writeInFrame = (page: Page, data: string) =>
+    page.evaluate(
+      (data) =>
+        new Promise<boolean>((done) =>
+          requestAnimationFrame(() => {
+            const term = (window.hotty as unknown as { term: { input: (d: string, user: boolean) => void; write: (d: string, f: () => void) => void } }).term;
+            let through = false;
+            term.input("\x1b[I", true);
+            term.write(data, () => (through = true));
+            done(through);
+          }),
+        ),
+      data,
+    );
+
+  for (const n of [6, 22]) {
+    test(`${n} documents and then a plan, in one write: one draw, the plan's`, async ({ page }) => {
+      await scene(page, n);
+      await write(page, names(n).map((s) => doc(s, `${s} again`)).join("") + place(2, { ms: 0, views: grid(n, 10) }));
+      expect(await each(page, n)).toEqual([1]);
+      expect(await at(page, box("s0"))).toEqual([10, 0, 40, 30]);
+      expect(await at(page, box(`s${n - 1}`))).toEqual([((n - 1) % 6) * 50 + 10, Math.floor((n - 1) / 6) * 40, 40, 30]);
+      await expect(text(page, "s3")).toHaveText("s3 again");
+      // Nothing of the stage's waits for the frame, and it draws nothing.
+      await frame(page);
+      await frame(page);
+      expect(await each(page, n)).toEqual([1]);
+    });
+
+    test(`${n} documents and then a plan that flies, in one write: the flight's first frame is the one draw`, async ({ page }) => {
+      await scene(page, n);
+      await write(page, names(n).map((s) => doc(s, `${s} again`)).join("") + place(2, { ms: 2000, views: grid(n, 60) }));
+      expect(await each(page, n)).toEqual([1]);
+      // It starts where the views were.
+      expect(await at(page, box("s0"))).toEqual([0, 0, 40, 30]);
+      await page.waitForTimeout(100);
+      await frame(page);
+      expect(await each(page, n)).toEqual([2]);
+      const [x] = await at(page, box("s0"));
+      expect(x).toBeGreaterThan(0);
+      expect(x).toBeLessThan(60);
+      await page.waitForTimeout(2000);
+      await frame(page);
+      await frame(page);
+      expect(await at(page, box("s0"))).toEqual([60, 0, 40, 30]);
+      await expect(text(page, "s3")).toHaveText("s3 again");
+    });
+
+    test(`${n} documents with no plan after them: one draw, when the write is through`, async ({ page }) => {
+      await scene(page, n);
+      // One of them at twice the size: its box is scaled anew.
+      await write(page, names(n).map((s, i) => doc(s, `${s} again`, i ? 6 : 12, i ? 3 : 6)).join(""));
+      expect(await each(page, n)).toEqual([1]);
+      expect(await at(page, box("s0"))).toEqual([0, 0, 40, 30]);
+      expect(await at(page, box("s1"))).toEqual([50, 0, 40, 30]);
+      await expect(text(page, "s0")).toHaveText("s0 again");
+      await frame(page);
+      expect(await each(page, n)).toEqual([1]);
+    });
+  }
+
+  test("a plan and then its documents, in one write: the plan's draw, and one for the documents", async ({ page }) => {
+    await scene(page, 6);
+    await write(page, place(2, { ms: 0, views: grid(6, 10) }) + names(6).map((s) => doc(s, `${s} again`)).join(""));
+    expect(await each(page, 6)).toEqual([2]);
+    expect(await at(page, box("s5"))).toEqual([260, 0, 40, 30]);
+    await frame(page);
+    expect(await each(page, 6)).toEqual([2]);
+  });
+
+  test("a document in each of three writes: a draw for each write", async ({ page }) => {
+    await scene(page, 6);
+    for (const turn of ["again", "once more", "a third time"]) await write(page, doc("s1", `s1 ${turn}`) + doc("s2", `s2 ${turn}`));
+    expect(await each(page, 6)).toEqual([3]);
+    await expect(text(page, "s2")).toHaveText("s2 a third time");
+  });
+
+  test("a source that was deleted and comes again under the plan that shows it: its view is there when the write is through", async ({ page }) => {
+    await scene(page, 3);
+    await write(page, cmd({ a: "del", s: "s2" }));
+    await expect(page.locator(box("s2"))).toHaveCount(0);
+    await write(page, doc("s2", "anew"));
+    expect(await at(page, box("s2"))).toEqual([100, 0, 40, 30]);
+    await expect(text(page, "s2")).toHaveText("anew");
+  });
+
+  test("in a hidden page, which has no frames, it is drawn all the same", async ({ page }) => {
+    await scene(page, 3);
+    await write(page, cmd({ a: "del", s: "s2" }));
+    await page.evaluate(() => Object.defineProperty(document, "visibilityState", { get: () => "hidden", configurable: true }));
+    await write(page, doc("s2", "anew") + doc("s0", "s0 again", 12, 6));
+    expect(await draws(page, "s0")).toEqual([1]);
+    expect(await at(page, box("s2"))).toEqual([100, 0, 40, 30]);
+    expect(await at(page, box("s0"))).toEqual([0, 0, 40, 30]);
+  });
+
+  test("a source that is gone, or has another document, by the end of the write: the draw is of what there is then", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await scene(page, 4);
+    await write(page, doc("s1", "s1 again") + cmd({ a: "del", s: "s1" }) + doc("s2", "first", 12, 6) + doc("s2", "second", 6, 3) + cmd({ a: "del", s: "s3" }) + doc("s3", "s3 anew", 12, 6));
+    await expect(page.locator(box("s1"))).toHaveCount(0);
+    expect(await at(page, box("s0"))).toEqual([0, 0, 40, 30]);
+    expect(await at(page, box("s2"))).toEqual([100, 0, 40, 30]);
+    await expect(text(page, "s2")).toHaveText("second");
+    expect(await at(page, box("s3"))).toEqual([150, 0, 40, 30]);
+    await expect(text(page, "s3")).toHaveText("s3 anew");
+    expect(await draws(page, "s0")).toEqual([1]);
+    expect(errors).toEqual([]);
+  });
+
+  test("while a move plays a document draws nothing of its own, as before: the move's next frame shows it", async ({ page }) => {
+    await scene(page, 6);
+    await write(page, place(2, { ms: 400, views: grid(6, 60) }));
+    expect(await each(page, 6)).toEqual([1]);
+    await write(page, names(6).map((s, i) => doc(s, `${s} again`, i ? 6 : 12, i ? 3 : 6)).join(""));
+    expect(await each(page, 6)).toEqual([1]);
+    await page.waitForTimeout(450);
+    await frame(page);
+    await frame(page);
+    expect(await at(page, box("s0"))).toEqual([60, 0, 40, 30]);
+    await expect(text(page, "s0")).toHaveText("s0 again");
+  });
+
+  test("while a drag holds a view a document draws nothing of its own, as before: the drag's next move does", async ({ page }) => {
+    await scene(page, 6, { routes: { go: { distance: 100, views: [{ id: "bar", src: "s0", r: [0, 0, 400, 300] }] } } }, [{ id: "bar", src: "s0", r: [0, 200, 300, 60], hit: { left: "go" } }]);
+    await grab(page, 250, 230, -40, 0);
+    const before = await draws(page, "s1");
+    await write(page, names(6).map((s) => doc(s, `${s} again`)).join(""));
+    await frame(page);
+    expect(await draws(page, "s1")).toEqual(before);
+    const o = (await stage(page).boundingBox())!;
+    await page.mouse.move(o.x + 200, o.y + 230);
+    expect(await draws(page, "s1")).toEqual([before[0]! + 1]);
+    await page.mouse.up();
+  });
+
+  test("a route laid over the stage for the pointer goes with a document, as before; a pointer that moves lays it again", async ({ page }) => {
+    const over: View = { id: "more", src: "s1", r: [200, 200, 40, 30] };
+    await scene(page, 3, { routes: { peek: { views: [over] } } }, [{ id: "tip", src: "s0", r: [0, 200, 100, 40], hit: { tip: "peek" } }]);
+    const o = (await stage(page).boundingBox())!;
+    const laid = () => page.locator(box("s1")).evaluateAll((els: HTMLElement[]) => els.filter((el) => el.style.display !== "none").length);
+    await page.mouse.move(o.x + 50, o.y + 220);
+    expect(await laid()).toBe(2);
+    await write(page, doc("s2", "s2 again"));
+    expect(await laid()).toBe(1);
+    await page.mouse.move(o.x + 52, o.y + 220);
+    expect(await laid()).toBe(2);
+  });
+
+  test("a cells surface that leaves: one draw, and the stage is closed over its place", async ({ page }) => {
+    await open(page);
+    await write(page, "\x1b[?1049h\x1b[H");
+    await send(page, { a: "q", v: "0.13" });
+    await send(page, { a: "doc", s: "scene" }, "<p id=own>the stage's own</p>");
+    await write(page, doc("s0", "s0") + doc("s1", "s1"));
+    await send(page, { a: "cells", s: "grid" });
+    await write(page, "\x1b[2;3H");
+    await send(page, { a: "place", s: "grid", c: "20", r: "5", C: "1" });
+    const views: View[] = [{ id: "a", cells: "grid", src: "s1" }, { id: "top", src: "s0", r: [60, 30, 40, 20], hit: { tap: "go" } }];
+    expect(await plan(page, 1, { views, routes: { go: { views: [] } } })).toBe("ok");
+    await frames(page);
+    const { w, h } = await cell(page);
+    expect(await over(page, 3 * w, 1.5 * h)).toBe("cells");
+    expect(await over(page, 80, 40)).toBe("stage");
+    await expect(page.locator(".hotty-motion-shield > *")).toHaveCount(1);
+    await expect(stage(page)).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    await hold(page);
+    await write(page, cmd({ a: "del", s: "grid" }));
+    expect(await draws(page, "s0")).toEqual([1]);
+    expect(await over(page, 3 * w, 1.5 * h)).toBe("stage");
+    await expect(page.locator(".hotty-motion-shield > *")).toHaveCount(0);
+    await expect(stage(page)).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    // Its view goes on with its source, where the cells were.
+    expect(await at(page, box("s1"))).toEqual([2 * w, h, 20 * w, 5 * h].map(Math.round));
+  });
+
+  // The draw must not wait for a frame: one asked for inside a frame is
+  // the next, and the paint between would show the change half made, a
+  // source at its new size in a box scaled for the old. These look at
+  // each paint.
+  test("at each paint: a new cell size, which xterm.js tells of in a frame, leaves every view where the plan has it", async ({ page }) => {
+    await live(page, [{ id: "top", src: "one", r: [60, 30, 40, 20] }]);
+    await frames(page);
+    await watch(page, ["one"]);
+    await frames(page);
+    await page.evaluate(() => ((window.hotty as unknown as { term: { options: { fontSize: number } } }).term.options.fontSize += 4));
+    await frames(page, 6);
+    // The stage's new size and its opening over the cells' new place come
+    // in one paint.
+    expect(await painted(page, (s) => s.root)).toHaveLength(2);
+    expect(await painted(page, (s) => [s.root, s.clip])).toHaveLength(2);
+    expect(await painted(page, (s) => s.boxes.one)).toEqual(["[60,30,40,20]"]);
+  });
+
+  test("at each paint: a new cell size from the page's own ResizeObserver, which fits the terminal there", async ({ page }) => {
+    await live(page, [{ id: "top", src: "one", r: [60, 30, 40, 20] }]);
+    await frames(page);
+    // The page's observer, as a page has one to fit its terminal: heard for
+    // the first time when it is made, and then when its element's size changes.
+    await page.evaluate(() => {
+      const term = (window.hotty as unknown as { term: { options: { fontSize: number }; cols: number; rows: number; resize: (c: number, r: number) => void } }).term;
+      const el = document.createElement("div");
+      Object.assign(el.style, { position: "fixed", left: "0", top: "0", width: "10px", height: "1px", visibility: "hidden", pointerEvents: "none" });
+      el.id = "fits";
+      document.body.append(el);
+      let first = true;
+      new ResizeObserver(() => {
+        if (first) return void (first = false);
+        term.options.fontSize += 4;
+        term.resize(term.cols, term.rows - 1);
+      }).observe(el);
+    });
+    await frames(page);
+    await watch(page, ["one"]);
+    await frames(page);
+    await page.evaluate(() => (document.getElementById("fits")!.style.width = "20px"));
+    await frames(page, 6);
+    // The stage's new size and its opening over the cells' new place come
+    // in one paint.
+    expect(await painted(page, (s) => s.root)).toHaveLength(2);
+    expect(await painted(page, (s) => [s.root, s.clip])).toHaveLength(2);
+    expect(await painted(page, (s) => s.boxes.one)).toEqual(["[60,30,40,20]"]);
+  });
+
+  test("at each paint: a document that comes in a write handled inside a frame is in its view's box, at the box's size", async ({ page }) => {
+    await rest(page, 3);
+    await watch(page, names(3));
+    await frames(page);
+    // At twice the size: its box is scaled anew, or it shows twice as large.
+    expect(await writeInFrame(page, doc("s0", "s0 again", 12, 6))).toBe(true);
+    await frames(page, 4);
+    await expect(text(page, "s0")).toHaveText("s0 again");
+    expect(await painted(page, (s) => s.boxes)).toEqual([JSON.stringify({ s0: [0, 0, 40, 30], s1: [50, 0, 40, 30], s2: [100, 0, 40, 30] })]);
+  });
+
+  test("at each paint: a cells surface that leaves in a write handled inside a frame: its view shows its source where the stage was open", async ({ page }) => {
+    await open(page);
+    await write(page, "\x1b[?1049h\x1b[H");
+    await send(page, { a: "q", v: "0.13" });
+    await send(page, { a: "doc", s: "scene" }, "<p id=own>the stage's own</p>");
+    await write(page, doc("s0", "s0") + doc("s1", "s1"));
+    await send(page, { a: "cells", s: "grid" });
+    await write(page, "\x1b[2;3H");
+    await send(page, { a: "place", s: "grid", c: "20", r: "5", C: "1" });
+    expect(await plan(page, 1, { views: [{ id: "a", cells: "grid", src: "s1" }, { id: "top", src: "s0", r: [60, 30, 40, 20] }] })).toBe("ok");
+    await frames(page);
+    const { w, h } = await cell(page);
+    await watch(page, ["s0", "s1"]);
+    await frames(page);
+    expect(await writeInFrame(page, cmd({ a: "del", s: "grid" }))).toBe(true);
+    await frames(page, 4);
+    const top = [60, 30, 40, 20];
+    expect(await painted(page, (s) => [s.open, s.boxes])).toEqual([
+      JSON.stringify([true, { s0: top, s1: null }]),
+      JSON.stringify([false, { s0: top, s1: [2 * w, h, 20 * w, 5 * h].map(Math.round) }]),
+    ]);
   });
 });
