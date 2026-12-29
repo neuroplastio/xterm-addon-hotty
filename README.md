@@ -237,6 +237,27 @@ runs programs for whoever connects.
   is done, the addon gives that focus back to the terminal, so text
   selection works as usual. A right click leaves focus where the browser
   put it, so the context menu's Copy copies the surface's selection.
+- **Keeping the keyboard** (`keep=1` on a placement, SPEC §5.2, §10.1; a
+  query answered in 0.13 lists `keep`). While a text field or an editing
+  host in such a surface has the focus, a finger's or a pen's press
+  elsewhere moves no focus, commits nothing and sends no `blur`: on the cells, on
+  another surface, on a stage, or in the surface itself on what takes no
+  focus. A button, a link, a `summary`, a checkbox, a radio button and an
+  element with only a `tabindex` do what a click on them does without the
+  focus; another text field, a `select` or a slider takes it as ever. The
+  press is otherwise what it is, a mouse report or a `click`. So a phone's
+  on-screen keyboard stays as it is, up or put away.
+  - The browser's default for the press's `mousedown` is what would move
+    the focus, and that is prevented: in a surface, and on the cells,
+    where xterm.js's own focusing of its textarea is held off for that
+    press too.
+  - A mouse's press takes the keyboard as without `keep`.
+  - A label is its control: a press on a checkbox's label ticks it. The
+    label's own click is prevented, which would focus the control, and
+    the control is clicked in its place.
+  - `a=blur` moves the browser's focus from the control straight to the
+    terminal's textarea, with no moment in which no field has it: a
+    phone's keyboard would close in such a moment.
 - **A text field's keys** (SPEC §10.2, §10.4) are the program's keymap.
   A key that types no text (not a character, or a character with `ctrl`
   or `super`) is offered first as pressed, named from the DOM's event by

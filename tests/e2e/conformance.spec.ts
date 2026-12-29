@@ -729,7 +729,7 @@ async function point(page: Page, s: string, at: string | [number, number]): Prom
 const primaryDisplay = process.platform === "linux" ? process.env.HOTTY_PRIMARY_DISPLAY : undefined;
 const reported = (browser: string) => new Set([
   "passthrough", "scroll", "steps", "drop", "view", "count", "menu", "hover", "undo", "commands",
-  "pressed", "mouse", "layout", "menu-key", "speaks-0.11", "feedback", "motion", "cells", "zones",
+  "pressed", "mouse", "layout", "menu-key", "speaks-0.11", "feedback", "motion", "cells", "zones", "keep",
   ...(browser === "chromium" ? ["touch"] : []),
   ...(primaryDisplay ? ["middle-paste"] : []),
 ]);

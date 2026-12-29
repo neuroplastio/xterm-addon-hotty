@@ -320,7 +320,7 @@ type TerminalMouseReport = {
 
 /** What `pressCells` replays of a mouse event: a surface's, or a finger's
  * as the mouse (SPEC §9.6). */
-type MouseLike = Keys & Pick<MouseEvent, "screenX" | "screenY" | "buttons" | "detail">;
+type MouseLike = Keys & Pick<MouseEvent, "screenX" | "screenY" | "buttons" | "detail"> & { pointerType?: string };
 
 export class HottyAddon implements ITerminalAddon {
   private term!: Terminal;
@@ -357,10 +357,56 @@ export class HottyAddon implements ITerminalAddon {
   private readonly cellsPressed = (e: MouseEvent) => {
     this.dropSelections();
     if (e.button === 0 && !e.altKey) for (const s of this.surfaces.values()) s.dropWait(true);
+    const by = this.cellBy;
+    this.cellBy = "mouse";
+    if (this.holder(by)) this.holdFocus(e);
   };
+  /** The kind of pointer whose press on the cells comes next
+   * (`pointerType`): that of the pointer last down, on the cells or in a
+   * surface. WebKit gives the cells the mousedown of a finger's tap on what
+   * a surface lets through, with no pointer of theirs before it. A press
+   * with no pointer before it at all is a mouse's. */
+  private cellBy = "mouse";
+  /** The terminal's own field takes no focus (`holdFocus`). */
+  private focusHeld = false;
+  /** The surface that keeps the keyboard through a press elsewhere by a
+   * pointer of the kind `by` (SPEC §10.1, `keep`), if one does now. A
+   * finger's and a pen's press are held off; a mouse's takes the keyboard
+   * as without `keep`. */
+  private holder(by: string | undefined): Surface | null {
+    if (by !== "touch" && by !== "pen") return null;
+    for (const s of this.surfaces.values()) if (s.holds()) return s;
+    return null;
+  }
+
+  /** A press on the cells while a surface keeps the keyboard: xterm.js
+   * focuses its textarea at every mousedown on its element, and the
+   * browser's default takes the focus from the frame. Neither happens for
+   * this press, which is otherwise what it is: xterm.js's own, reported or
+   * selecting. The textarea takes focus again once the event is through:
+   * past xterm.js's listener on the element, or stopped on its way. */
+  private holdFocus(e: MouseEvent) {
+    e.preventDefault();
+    const ta = this.term.textarea;
+    const view = ta?.ownerDocument.defaultView;
+    if (!ta || !view || this.focusHeld) return;
+    this.focusHeld = true;
+    Object.defineProperty(ta, "focus", { value: () => {}, configurable: true });
+    const free = () => {
+      if (!this.focusHeld) return;
+      this.focusHeld = false;
+      delete (ta as { focus?: unknown }).focus;
+      view.removeEventListener("mousedown", free);
+      clearTimeout(timer);
+    };
+    view.addEventListener("mousedown", free);
+    const timer = setTimeout(free, 0);
+  }
+
   /** A mouse gesture that started on the cells can cross into an iframe. */
   private cellHold: { pointer: number; buttons: number } | null = null;
   private readonly cellPointerDown = (e: PointerEvent) => {
+    this.cellBy = e.pointerType;
     if (e.pointerType === "touch" || e.button < 0 || !(e.buttons & buttonMask(e.button)) || this.motion?.contains(e.target)) return;
     this.cellHold = { pointer: e.pointerId, buttons: e.buttons };
     // Keep xterm's native mouse listeners in the parent document.
@@ -1178,7 +1224,7 @@ export class HottyAddon implements ITerminalAddon {
       scale: float(scale),
       scheme: this.scheme(),
       mod: this.keys.platform.mod,
-      features: v === "0.13" ? [...FEATURES, "motion", ...(this.paintsCells() ? ["cells"] : []), ...(this.pageScrolls ? [] : ["zones"])] : FEATURES,
+      features: v === "0.13" ? [...FEATURES, "motion", ...(this.paintsCells() ? ["cells"] : []), ...(this.pageScrolls ? [] : ["zones"]), "keep"] : FEATURES,
       limits: { resources: limit(this.store.quota), surfaces: limit(this.opts.maxSurfaces), message: MAX_COMMAND },
       net: this.policy,
       edit: editOf(this.keys.platform),
@@ -1224,13 +1270,16 @@ export class HottyAddon implements ITerminalAddon {
         for (const s of this.surfaces.values()) if (s.hasKeyboard()) return;
         this.term.focus();
       },
-      pressed: () => {
+      pressed: (by) => {
+        // A surface that keeps the keyboard through the press keeps it,
+        // and its field its own selection (SPEC §10.1, §11).
+        const held = this.holder(by);
         for (const s of this.surfaces.values()) {
           s.dropWait(true);
           s.clearSelection();
-          if (s.hasKeyboard()) s.blur();
+          if (!held && s.hasKeyboard()) s.blur();
         }
-        this.term.focus();
+        if (!held) this.term.focus();
       },
       cellsHeld: () => this.cellHold !== null,
       // As from a surface: the primary button is xterm.js's own press on
@@ -1450,6 +1499,9 @@ export class HottyAddon implements ITerminalAddon {
     // View (SPEC §9.5): its first goes out once drawn, if it differs from
     // what the program last heard.
     s.beginPlacement();
+    // `keep` is the placement's, as `z` is (SPEC §5.2): any value but 1 is
+    // as none.
+    s.setKeep(c.get("keep") === "1");
 
     const spot = at ?? this.cursorSpot();
     const p: Placement = { surface: s, kind: spot.kind, col: spot.col, row: spot.row, marker: spot.marker, disposables: [], motion };
@@ -1632,7 +1684,10 @@ export class HottyAddon implements ITerminalAddon {
       store: this.store,
       speaks013: () => this.version === "0.13",
       speaks012: () => this.version !== "0.11",
-      pointerKind: (kind) => this.pointerKind(kind),
+      pointerKind: (kind) => {
+        this.cellBy = kind;
+        this.pointerKind(kind);
+      },
       event: (surface, kind, target, detail, mark, follows) => {
         const finger = detail?.finger;
         this.sendEvent({ s: surface, e: kind, t: target, detail, finger: typeof finger === "number" ? finger : -1, marks: mark && [mark], follows });
@@ -1678,6 +1733,7 @@ export class HottyAddon implements ITerminalAddon {
         if (this.forwarding) this.focusAfter = true;
         else this.term.focus();
       },
+      held: () => this.holder("touch") !== null,
       clicked: (name, kept) => {
         for (const [n, s] of this.surfaces) {
           if (n === name) continue;
@@ -2310,7 +2366,7 @@ export class HottyAddon implements ITerminalAddon {
           // pointer's kind, told before the press.
           this.pointerKind("touch");
           const keys = { altKey: false, ctrlKey: begin.ctrlKey, metaKey: begin.metaKey, shiftKey: false, screenX: 0, screenY: 0, detail: 1 };
-          this.pressCells("down", { ...keys, buttons: 2 }, x, y, 2);
+          this.pressCells("down", { ...keys, buttons: 2, pointerType: "touch" }, x, y, 2);
           this.pressCells("up", { ...keys, buttons: 0 }, x, y, 2);
           return true;
         },
@@ -2319,6 +2375,7 @@ export class HottyAddon implements ITerminalAddon {
         tap: (x, y, e) => {
           if (this.tapLink(x, y, e)) return;
           const at = { clientX: x, clientY: y, button: 0, bubbles: true, cancelable: true, view: el.ownerDocument.defaultView };
+          this.cellBy = "touch";
           screen()?.dispatchEvent(new MouseEvent("mousedown", { ...at, buttons: 1 }));
           el.ownerDocument.dispatchEvent(new MouseEvent("mouseup", { ...at, buttons: 0 }));
         },
@@ -2524,7 +2581,7 @@ export class HottyAddon implements ITerminalAddon {
   private fingerMouse(kind: "down" | "move" | "up", x: number, y: number, keys: Keys) {
     const held = { altKey: keys.altKey, ctrlKey: keys.ctrlKey, metaKey: keys.metaKey, shiftKey: false };
     this.finger = kind === "up" ? null : { x, y, keys: held };
-    this.pressCells(kind, { ...held, screenX: 0, screenY: 0, buttons: kind === "up" ? 0 : 1, detail: kind === "move" ? 0 : 1 }, x, y);
+    this.pressCells(kind, { ...held, screenX: 0, screenY: 0, buttons: kind === "up" ? 0 : 1, detail: kind === "move" ? 0 : 1, pointerType: "touch" }, x, y);
   }
 
   /** A wheel, at a point in the page, replayed on the terminal's screen,
@@ -2580,7 +2637,9 @@ export class HottyAddon implements ITerminalAddon {
       view: el.ownerDocument.defaultView,
     };
     if (kind === "down") {
-      for (const s of this.surfaces.values()) if (s.hasKeyboard()) s.blur();
+      // Not from a surface that keeps it through the press (`cellsPressed`).
+      this.cellBy = e.pointerType ?? "mouse";
+      if (!this.holder(this.cellBy)) for (const s of this.surfaces.values()) if (s.hasKeyboard()) s.blur();
       el.querySelector(".xterm-screen")?.dispatchEvent(new MouseEvent("mousedown", init));
       return;
     }
@@ -2591,7 +2650,7 @@ export class HottyAddon implements ITerminalAddon {
    * Its DOM handler focuses the terminal and maps buttons above 2 to NONE.
    * The underlying encoder already supports the extended button codes. */
   private reportMouse(kind: "down" | "move" | "up", e: MouseEvent, x: number, y: number, button: number, giveKeyboard = false) {
-    if (giveKeyboard) for (const s of this.surfaces.values()) if (s.hasKeyboard()) s.blur();
+    if (giveKeyboard && !this.holder((e as PointerEvent).pointerType)) for (const s of this.surfaces.values()) if (s.hasKeyboard()) s.blur();
     if (this.term.modes.mouseTrackingMode === "none" || e.shiftKey ||
         (this.term.options.mouseEventsRequireAlt && !e.altKey) || button > 4) return;
     const core = (this.term as unknown as { _core?: {

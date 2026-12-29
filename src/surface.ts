@@ -154,6 +154,9 @@ export interface SurfaceHost {
    *  moves no focus in the browser (a tap's on what takes none), so a
    *  surface that has the keyboard hears of it here and gives it back. */
   clicked(name: string, kept?: boolean): void;
+  /** Whether a surface keeps the keyboard through a press elsewhere now
+   * (`Surface.holds`). */
+  held(): boolean;
   /** The host's half of the network policy (SPEC §7.2). */
   policy: Policy;
   /** The directory of the host's font (the `fonts` option), or "". */
@@ -644,6 +647,15 @@ export class Surface {
    * press is what drops the selections elsewhere (§11), as a mouse's
    * does when its button goes down. */
   private touchOwes = false;
+  /** Placed with `keep=1` (SPEC §5.2). */
+  private keep = false;
+  /** The control of the label a press that was held off went down on
+   * (`heldOff`), until its click. */
+  private labelled: HTMLElement | null = null;
+  /** The kind of pointer whose press is being taken (`pointerType`), and
+   * the last that went down, whose mousedown may follow. */
+  private pressBy = "mouse";
+  private downBy = "mouse";
   /** A finger that touched alone, from its start: what tells its lift a
    * tap (`tapOnDisabled`). */
   private lone: { id: number; x: number; y: number; time: number } | null = null;
@@ -1225,6 +1237,7 @@ export class Surface {
   endPlacement() {
     this.scrollDestinations.clear();
     this.placed = false;
+    this.keep = false;
     this.viewDirty = false;
     if (this.viewFrame) this.frame.ownerDocument.defaultView?.cancelAnimationFrame(this.viewFrame);
     this.viewFrame = 0;
@@ -1425,6 +1438,33 @@ export class Surface {
     this.box.style.zIndex = String(z);
   }
 
+  /** `keep=1` on the placement that has begun (SPEC §5.2): it ends with
+   * it (`endPlacement`). */
+  setKeep(on: boolean) {
+    this.keep = on;
+  }
+
+  /** Whether the surface keeps the keyboard through a press elsewhere
+   * (SPEC §10.1): it is placed with `keep=1`, and a control of its own that
+   * takes text has the focus, a text field or an editing host. A detached
+   * surface holds nothing. */
+  holds(): boolean {
+    if (!this.keep || this.detachedState || !this.keyboard || this.waiting !== null) return false;
+    const a = this.focusedControl();
+    return a !== null && (this.isTextField(a) || a.isContentEditable);
+  }
+
+  /** Whether the press at `e` is held off (SPEC §10.1, `keep`): a surface
+   * keeps the keyboard, the press is a finger's or a pen's, and it is on
+   * what takes no focus, or on what a click works without it. A mouse's
+   * press takes the keyboard as without `keep`: its default also starts a
+   * text selection, which a mouse would lose in every other surface. */
+  private heldOff(e: Event): boolean {
+    if ((this.pressBy !== "touch" && this.pressBy !== "pen") || !this.host.held()) return false;
+    const el = this.detachedState ? null : focusTargetAt(e, this.hyper);
+    return !el || actsUnfocused(el);
+  }
+
   private get shown(): boolean {
     return this.box.style.visibility === "visible";
   }
@@ -1603,8 +1643,13 @@ export class Surface {
     // A focus that waits had no control focused, so none commits: the
     // keyboard leaves with `blur`, and the page's focus stays.
     if (this.dropWait(true)) return;
+    // The browser's focus goes from the control straight to the terminal's
+    // own field, with no moment in which no field has it: a phone's
+    // on-screen keyboard closes in such a moment. The control commits as
+    // the focus leaves its frame (the window's `blur`).
+    if (this.keyboard && this.frameFocused()) this.host.focusTerminal();
     this.commit();
-    if (this.keyboard) this.giveBack();
+    if (this.keyboard || this.frameFocused()) this.giveBack();
   }
 
   /** The terminal has the page's focus, and not by a click: the focus that
@@ -1694,6 +1739,14 @@ export class Surface {
     // A press that focuses an element ends a prefix (SPEC §10.5), and one
     // that takes the keyboard from the surface does.
     this.prefix = false;
+    // A surface keeps the keyboard through this press (SPEC §10.1, `keep`):
+    // no focus moves, nothing commits and no `blur` is sent. What would
+    // move the focus is the browser's default for the mousedown, which is
+    // prevented there.
+    if (this.heldOff(e)) {
+      this.host.clicked(this.name);
+      return;
+    }
     const el = this.detachedState ? null : focusTargetAt(e, this.hyper);
     // A finger's tap makes its press once it has lifted, and the browser's
     // default for that press moves the focus into the frame. Where nothing
@@ -4014,6 +4067,7 @@ export class Surface {
       "pointerdown",
       (e) => {
         this.touchUp = e.pointerType === "touch" ? false : null;
+        this.pressBy = this.downBy = e.pointerType;
         if (e.isPrimary) this.touchOwes = false;
         // Older WebKit can label a side button as primary or middle.
         // Leave it to the platform before doing anything for that label.
@@ -4062,6 +4116,17 @@ export class Surface {
         this.touchUp = null;
         const owed = tap && this.touchOwes;
         this.touchOwes = false;
+        // Whose press it is: a tap's, or that of the pointer that went
+        // down before it. One with no pointer before it is a mouse's.
+        this.pressBy = tap ? "touch" : this.downBy;
+        this.downBy = "mouse";
+        // A surface keeps the keyboard through a finger's or a pen's press
+        // (SPEC §10.1, `keep`), whatever its button: the browser's default
+        // would give the focus to this frame, or take it from the field in
+        // it. A click comes all the same.
+        const off = this.heldOff(e);
+        this.labelled = off && e.button === 0 ? labelControlAt(e, this.hyper) : null;
+        if (off) e.preventDefault();
         if (this.mismatchedButton) {
           // The compatibility press can still focus or select as primary.
           // Leave genuine side-button events to the browser.
@@ -4091,6 +4156,20 @@ export class Surface {
       },
       true,
     );
+    // The click of a press that was held off on a label (SPEC §10.1,
+    // `keep`). A browser gives the label's control the focus with that
+    // click, or, the press's default prevented, does not work the control
+    // at all. So the label's own click does nothing, and the control is
+    // clicked after it, as the browser does it, which moves no focus.
+    d.addEventListener("click", (e) => {
+      const control = this.labelled;
+      this.labelled = null;
+      if (!control || !control.isConnected || labelControlAt(e, this.hyper) !== control) return;
+      e.preventDefault();
+      setTimeout(() => {
+        if (control.isConnected) control.click();
+      }, 0);
+    }, true);
     d.addEventListener("focusin", (e) => {
       // A focus of its own: what the user edits from here on, focus
       // leaving commits (SPEC §6.4).
@@ -5380,6 +5459,38 @@ function takesFocus(el: Element, hyper: (link: Element) => boolean): boolean {
   const ce = el.getAttribute("contenteditable");
   if (ce !== null && ce.toLowerCase() !== "false" && (el as HTMLElement).isContentEditable) return true;
   return el.hasAttribute("tabindex") && (el as HTMLElement).tabIndex >= 0;
+}
+
+/** Whether a click on `el`, which takes focus, does its work without it
+ * where a surface keeps the keyboard (SPEC §10.1, `keep`): a button, a
+ * link, a `summary`, a checkbox, a radio button, and an element that takes
+ * focus only by its `tabindex`. Any other control takes the focus as ever:
+ * a text field, a `select`, a slider, an editing host. */
+function actsUnfocused(el: Element): boolean {
+  switch (el.localName) {
+    case "button":
+    case "summary":
+    case "a":
+    case "area":
+      return true;
+    case "select":
+    case "textarea":
+      return false;
+    case "input":
+      return ["checkbox", "radio", "button", "submit", "reset", "image"].includes((el as HTMLInputElement).type);
+  }
+  return !(el as HTMLElement).isContentEditable;
+}
+
+/** The control of the label a press at `e` is on, where the press is not
+ * on the control itself or on anything else that takes focus. */
+function labelControlAt(e: Event, hyper: (link: Element) => boolean): HTMLElement | null {
+  for (const n of e.composedPath()) {
+    if (!isElement(n)) continue;
+    if (takesFocus(n, hyper)) return null;
+    if (n.localName === "label") return (n as HTMLLabelElement).control;
+  }
+  return null;
 }
 
 /** The element a press focuses: the nearest one, from its target outward,

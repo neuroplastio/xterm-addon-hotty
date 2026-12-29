@@ -26,9 +26,10 @@ export interface StageHost {
    * terminal takes the focus where no surface has the keyboard, and
    * nothing else changes. */
   touched(): void;
-  /** A press on the stage: the keyboard goes to the terminal, and what
-   * is selected in a surface is dropped. */
-  pressed(): void;
+  /** A press on the stage by a pointer of the kind `by` (a pointer
+   * event's `pointerType`): the keyboard goes to the terminal, and what is
+   * selected in a surface is dropped. */
+  pressed(by: string): void;
   /** Whether a mouse gesture that began on the cells is under way. */
   cellsHeld(): boolean;
   /** A press with Alt held on the stage, a move of its gesture or its
@@ -64,6 +65,8 @@ interface Drag {
   button: number;
   /** A finger began it. */
   touch: boolean;
+  /** The kind of pointer that began it (`pointerType`). */
+  by: string;
   /** Where it went down in the stage, for the view it carries. */
   origin: Point;
   /** Where its way counts from, on the glass (`glass`, `way`): where it
@@ -178,7 +181,7 @@ export class MotionStage {
    * (it waits for the program, or a move plays over the cells' picture):
    * its lift in place is a click still, and a press (`press`). Where it
    * went down, on the glass. */
-  private bare: { pointer: number; at: Point } | null = null;
+  private bare: { pointer: number; at: Point; by: string } | null = null;
   /** What has the camera, as the program was last told or takes it to be
    * (SPEC §9.12). */
   private phase: Phase = "rest";
@@ -1018,7 +1021,7 @@ export class MotionStage {
         /* the browser routes a pressed mouse here anyway */
       }
       // The program's press is a press now.
-      this.host.pressed();
+      this.host.pressed(e.pointerType);
       this.host.cells("down", e, e.button);
       return;
     }
@@ -1035,7 +1038,7 @@ export class MotionStage {
       // No gesture of the stage's. A click it is all the same, if it lifts
       // where it went down: not a secondary button's, which presses
       // nothing, and not a further finger's beside a gesture.
-      if (!this.passed && !this.drag && e.button === 0) this.bare = { pointer: e.pointerId, at: g };
+      if (!this.passed && !this.drag && e.button === 0) this.bare = { pointer: e.pointerId, at: g, by: e.pointerType };
       return;
     }
     // Another gesture begins: a tap that waited for the move is none.
@@ -1059,7 +1062,7 @@ export class MotionStage {
     this.pointers.set(e.pointerId, at);
     this.glasses.set(e.pointerId, g);
     const d: Drag = (this.drag = {
-      view, origin: at, from: g, samples: new Motion(g[0], g[1], e.timeStamp), button: e.button, touch: e.pointerType === "touch", sort: false, resizes: false, moved: caught,
+      view, origin: at, from: g, samples: new Motion(g[0], g[1], e.timeStamp), button: e.button, touch: e.pointerType === "touch", by: e.pointerType, sort: false, resizes: false, moved: caught,
       camera, offset: this.offsets.get(view?.scroll ?? "") ?? 0, distance: 0, progress: 0,
     });
     clearTimeout(this.hold);
@@ -1194,9 +1197,9 @@ export class MotionStage {
     const at = this.point(e);
     const g = this.glass(e);
     if (this.bare?.pointer === e.pointerId) {
-      const from = this.bare.at;
+      const { at: from, by } = this.bare;
       this.bare = null;
-      if (Math.hypot(...this.way(from, g)) < SLOP) this.host.pressed();
+      if (Math.hypot(...this.way(from, g)) < SLOP) this.host.pressed(by);
       return;
     }
     const d = this.drag;
@@ -1238,7 +1241,7 @@ export class MotionStage {
   private press(d: Drag) {
     if (d.pressed) return;
     d.pressed = true;
-    this.host.pressed();
+    this.host.pressed(d.by);
   }
 
   private lost(e: PointerEvent) {
