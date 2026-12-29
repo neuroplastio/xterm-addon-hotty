@@ -1198,11 +1198,29 @@ test.describe("what has the camera", () => {
   };
   /** Their phases, each run of the same one once. */
   const runs = (t: Told[]) => t.map(([p]) => p).filter((p, i, all) => p !== all[i - 1]);
-  /** The reports up to the first that says `phase`, which is the last. */
+  /** The reports up to the first that says `phase`, which is the last. An
+   * input's end that the browser does not wait for is read so: it answers
+   * a cancelled touch before the page has had it, and a look at once may
+   * come before the report. */
   const upTo = async (page: Page, phase: string) => {
     const all: Told[] = [];
     await expect.poll(async () => (all.push(...(await told(page))), all.some(([p]) => p === phase)), { timeout: 4000 }).toBe(true);
     expect(all.at(-1)![0]).toBe(phase);
+    return all;
+  };
+  /** As `upTo`, with every event `heard` gives. */
+  const heardUpTo = async (page: Page, phase: string) => {
+    const all: Awaited<ReturnType<typeof heard>> = { kinds: [], actions: [], camera: [] };
+    await expect
+      .poll(async () => {
+        const h = await heard(page);
+        all.kinds.push(...h.kinds);
+        all.actions.push(...h.actions);
+        all.camera.push(...h.camera);
+        return all.camera.some(([p]) => p === phase);
+      }, { timeout: 4000 })
+      .toBe(true);
+    expect(all.camera.at(-1)![0]).toBe(phase);
     return all;
   };
   const camera = (page: Page) => page.evaluate(() => window.hotty.addon.motionCamera!.map((n) => Math.round(n * 100) / 100));
@@ -1424,7 +1442,7 @@ test.describe("what has the camera", () => {
       await bare(page, 4);
       await hold(page);
       await stage(page).evaluate((root) => root.dispatchEvent(new PointerEvent("pointercancel", { pointerId: (window as unknown as { pid: number }).pid, bubbles: true })));
-      expect(await told(page)).toEqual([["rest", 4, [0, 0, 0.5], true]]);
+      expect(await upTo(page, "rest")).toEqual([["rest", 4, [0, 0, 0.5], true]]);
       await after(page);
     });
 
@@ -1436,9 +1454,8 @@ test.describe("what has the camera", () => {
         const pointerId = (window as unknown as { pid: number }).pid;
         for (const type of ["pointercancel", "lostpointercapture"]) root.dispatchEvent(new PointerEvent(type, { pointerId, bubbles: true }));
       });
-      const all = await told(page);
+      const all = await upTo(page, "rest");
       expect(all.filter(([p]) => p === "rest")).toEqual([["rest", 4, [40, 20, 0.5], true]]);
-      expect(all.at(-1)![0]).toBe("rest");
       await after(page);
     });
 
@@ -1458,7 +1475,7 @@ test.describe("what has the camera", () => {
       // Cut once, then a press and a lift as any other.
       await press(page);
       await stage(page).evaluate((root) => root.dispatchEvent(new PointerEvent("pointercancel", { pointerId: (window as unknown as { pid: number }).pid, bubbles: true })));
-      expect(await told(page)).toEqual([["held", 4, [0, 0, 0.5]], ["rest", 4, [0, 0, 0.5], true]]);
+      expect(await upTo(page, "rest")).toEqual([["held", 4, [0, 0, 0.5]], ["rest", 4, [0, 0, 0.5], true]]);
       await page.mouse.up();
       await press(page);
       await page.mouse.up();
@@ -1671,7 +1688,7 @@ test.describe("what has the camera", () => {
       await page.waitForTimeout(200);
       await told(page);
       await h.cancel();
-      expect(await told(page)).toEqual([["rest", 4, PINCHED, true]]);
+      expect(await upTo(page, "rest")).toEqual([["rest", 4, PINCHED, true]]);
       await quiet(page);
     });
 
@@ -1712,7 +1729,7 @@ test.describe("what has the camera", () => {
       await page.waitForTimeout(200);
       expect(runs(await told(page))).toEqual(["held"]);
       await h.cancel();
-      expect(await told(page)).toEqual([["rest", 4, PINCHED, true]]);
+      expect(await upTo(page, "rest")).toEqual([["rest", 4, PINCHED, true]]);
       await quiet(page);
     });
 
@@ -1725,7 +1742,8 @@ test.describe("what has the camera", () => {
       await told(page);
       await cancelled(page, 1);
       await cancelled(page, 0);
-      expect(await told(page)).toEqual([["rest", 4, PINCHED, true]]);
+      expect(await upTo(page, "rest")).toEqual([["rest", 4, PINCHED, true]]);
+      await quiet(page);
       await h.lift(0, 1);
       await quiet(page);
     });
@@ -1832,9 +1850,11 @@ test.describe("what has the camera", () => {
         await page.waitForTimeout(300);
         await heard(page);
         await h.cancel();
-        const end = await heard(page);
+        const end = await heardUpTo(page, "rest");
         expect(end.kinds).toEqual(["camera"]);
         expect(end.camera).toEqual([["rest", 4, IN, true]]);
+        await page.waitForTimeout(250);
+        expect((await heard(page)).kinds).toEqual([]);
       });
     });
 
