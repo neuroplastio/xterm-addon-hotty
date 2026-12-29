@@ -1220,6 +1220,10 @@ export class HottyAddon implements ITerminalAddon {
         const s = this.motion?.name;
         if (s) this.sendEvent({ s, e, t, detail, finger: -1 });
       },
+      touched: () => {
+        for (const s of this.surfaces.values()) if (s.hasKeyboard()) return;
+        this.term.focus();
+      },
       pressed: () => {
         for (const s of this.surfaces.values()) {
           s.dropWait(true);

@@ -22,7 +22,12 @@ export interface StageHost {
   snapshot(): HTMLElement | null;
   /** An event of the stage's surface. */
   emit(kind: "motion" | "camera", action: string, detail: Body): void;
-  /** A press on the stage: the keyboard goes to the terminal. */
+  /** A pointer went down on the stage, which may yet be a pan: the
+   * terminal takes the focus where no surface has the keyboard, and
+   * nothing else changes. */
+  touched(): void;
+  /** A press on the stage: the keyboard goes to the terminal, and what
+   * is selected in a surface is dropped. */
   pressed(): void;
   /** Whether a mouse gesture that began on the cells is under way. */
   cellsHeld(): boolean;
@@ -82,6 +87,8 @@ interface Drag {
   distance: number;
   progress: number;
   offset: number;
+  /** It turned out to press, and the host was told (`press`). */
+  pressed?: boolean;
 }
 
 /** What has a stage's camera (SPEC §9.12). */
@@ -167,6 +174,11 @@ export class MotionStage {
   private pointers = new Map<number, Point>();
   /** The same pointers on the glass (`glass`). */
   private glasses = new Map<number, Point>();
+  /** A primary button that went down where the stage takes no gesture
+   * (it waits for the program, or a move plays over the cells' picture):
+   * its lift in place is a click still, and a press (`press`). Where it
+   * went down, on the glass. */
+  private bare: { pointer: number; at: Point } | null = null;
   /** What has the camera, as the program was last told or takes it to be
    * (SPEC §9.12). */
   private phase: Phase = "rest";
@@ -987,7 +999,11 @@ export class MotionStage {
   private down(e: PointerEvent) {
     // The browser makes no mouse events of it, which would focus the page.
     e.preventDefault();
-    this.host.pressed();
+    // It may be a pan or a pinch, which press nothing (SPEC §9.1): the
+    // keyboard and what is selected stay until it turns out to press
+    // (`press`).
+    this.host.touched();
+    this.bare = null;
     // A mouse's or a pen's press with Alt held is the program's (SPEC
     // §9.2), never the stage's: a press on the cells beneath, with every
     // move and the release, wherever the pointer goes. The press decides,
@@ -1001,6 +1017,8 @@ export class MotionStage {
       } catch {
         /* the browser routes a pressed mouse here anyway */
       }
+      // The program's press is a press now.
+      this.host.pressed();
       this.host.cells("down", e, e.button);
       return;
     }
@@ -1011,10 +1029,15 @@ export class MotionStage {
     if (e.pointerType === "touch" && e.isPrimary && this.drag?.touch) this.rollback();
     // The plan a move that plays ends in is the one this press is for.
     const camera = (this.coming ?? this.plan)?.camera;
-    if (this.passed || !this.takes() || this.pointers.size >= 2 || (e.button !== 0 && !(e.button === 1 && camera))) return;
     const at = this.point(e);
-    if (this.frame && this.onCells(at)) return;
     const g = this.glass(e);
+    if (this.passed || !this.takes() || this.pointers.size >= 2 || (e.button !== 0 && !(e.button === 1 && camera)) || (this.frame && this.onCells(at))) {
+      // No gesture of the stage's. A click it is all the same, if it lifts
+      // where it went down: not a secondary button's, which presses
+      // nothing, and not a further finger's beside a gesture.
+      if (!this.passed && !this.drag && e.button === 0) this.bare = { pointer: e.pointerId, at: g };
+      return;
+    }
     // Another gesture begins: a tap that waited for the move is none.
     this.tapped = null;
     // A second finger ends the move now, and the two pinch from where it
@@ -1049,6 +1072,8 @@ export class MotionStage {
     } else if (view?.hit?.reorder && !d.camera) {
       this.hold = window.setTimeout(() => {
         d.sort = true;
+        // The long press the stage takes is the press.
+        if (this.drag === d) this.press(d);
         // Under a move that plays it is drawn as carried when that is over.
         if (!this.frame) this.lift(d, 0, 0);
       }, HOLD_MS);
@@ -1118,8 +1143,11 @@ export class MotionStage {
     const hit = d.view?.hit;
     if (!hit) return;
     if (!d.dir && hit.reorder && e.pointerType === "mouse" && Math.abs(dy) > Math.abs(dx)) d.sort = true;
-    // The view it carries is where the pointer is in the stage.
-    if (d.sort) return this.lift(d, at[0] - d.origin[0], at[1] - d.origin[1]);
+    if (d.sort) {
+      this.press(d);
+      // The view it carries is where the pointer is in the stage.
+      return this.lift(d, at[0] - d.origin[0], at[1] - d.origin[1]);
+    }
     d.dir ??= Math.abs(dx) > Math.abs(dy) ? (dx < 0 ? "left" : "right") : dy < 0 ? "up" : "down";
     const vertical = d.dir === "up" || d.dir === "down";
     const by = vertical ? dy : dx;
@@ -1130,6 +1158,8 @@ export class MotionStage {
     if (to) {
       d.distance = Math.max(0, d.resizes ? Math.abs(by) : d.dir === "up" || d.dir === "left" ? -by : by);
       d.progress = clamp(d.distance / Math.max(1, to.distance));
+      // A scrub is a drag of the stage's: it presses as it begins.
+      this.press(d);
       this.scrub(to, d.progress);
     } else if (vertical && d.view?.scroll) this.scroll(d.view.scroll, d.offset - dy);
   }
@@ -1161,12 +1191,21 @@ export class MotionStage {
 
   private up(e: PointerEvent) {
     if (this.passed?.pointer === e.pointerId) return this.passedUp(e);
-    const d = this.drag;
-    if (!d || !this.pointers.has(e.pointerId)) return;
     const at = this.point(e);
     const g = this.glass(e);
+    if (this.bare?.pointer === e.pointerId) {
+      const from = this.bare.at;
+      this.bare = null;
+      if (Math.hypot(...this.way(from, g)) < SLOP) this.host.pressed();
+      return;
+    }
+    const d = this.drag;
+    if (!d || !this.pointers.has(e.pointerId)) return;
     const hit = d.view?.hit;
     const travel = this.way(d.from, g);
+    // Lifted where it went down: a tap, or a click. It presses now, before
+    // what it activates is told, so the program hears the `blur` first.
+    if (!d.moved && !d.sort && d.button === 0) this.press(d);
     if (!this.ready()) {
       // Let go while the move still plays, having moved nowhere: a tap, for
       // when the move has landed. The last one, if there are several.
@@ -1192,7 +1231,18 @@ export class MotionStage {
     this.glide(velocity);
   }
 
+  /** The input that began `d` turned out to press (SPEC §9.1): a tap or a
+   * click, a scrub or a reorder as it begins, a long press the stage takes.
+   * A pan, a pinch, a coast and a wheel press nothing, and neither does an
+   * input that is cut. Once for an input. */
+  private press(d: Drag) {
+    if (d.pressed) return;
+    d.pressed = true;
+    this.host.pressed();
+  }
+
   private lost(e: PointerEvent) {
+    if (this.bare?.pointer === e.pointerId) this.bare = null;
     if (this.passed?.pointer === e.pointerId) return this.passedUp();
     if (this.pointers.has(e.pointerId)) this.rollback();
   }
