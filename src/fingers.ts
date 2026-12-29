@@ -10,7 +10,7 @@
 //
 // The cells keep `Touch` (touch.ts), one finger at a time.
 
-import { DRAG_SLOP, reducedMotion, type TouchBegin } from "./touch.ts";
+import { DRAG_SLOP, glassOffset, reducedMotion, type TouchBegin } from "./touch.ts";
 
 /** WebKit can report the same pen as both a pointer and a stylus touch.
  * Leave it to the pen pointer, which carries pressure. Keep real fingers
@@ -81,7 +81,8 @@ interface Finger {
   alone: boolean;
   mode: Mode;
   begin: TouchBegin;
-  /** In the page, for pans. */
+  /** On the glass (`glassOffset`), for the slop and for pans: where it
+   * touched, and where it was at its last step. */
   x0: number;
   y0: number;
   x: number;
@@ -93,6 +94,9 @@ interface Finger {
   /** `at` and `g0` in the page, as they were then. */
   pg: Point;
   pg0: Point;
+  /** And on the glass, for a gesture's slop on the screen. */
+  gl: Point;
+  gl0: Point;
   t: number;
   t0: number;
   vx: number;
@@ -245,7 +249,8 @@ export class Fingers {
     for (const t of fingerContacts(e.changedTouches)) {
       if (this.fingers.has(t.identifier)) continue;
       this.relay(t.target);
-      const [x, y] = this.host.toPage(t.clientX, t.clientY);
+      const [px, py] = this.host.toPage(t.clientX, t.clientY);
+      const [x, y] = this.glass(px, py);
       const at = { x: t.clientX, y: t.clientY };
       const begin: TouchBegin = {
         target: t.target,
@@ -258,7 +263,7 @@ export class Fingers {
         metaKey: e.metaKey,
       };
       const others = [...this.fingers.values()];
-      const f: Finger = { id: t.identifier, slot: this.slot(), alone: !others.length, mode: "wait", begin, x0: x, y0: y, x, y, at, g0: at, pg: { x, y }, pg0: { x, y }, t: e.timeStamp, t0: e.timeStamp, vx: 0, vy: 0 };
+      const f: Finger = { id: t.identifier, slot: this.slot(), alone: !others.length, mode: "wait", begin, x0: x, y0: y, x, y, at, g0: at, pg: { x: px, y: py }, pg0: { x: px, y: py }, gl: { x, y }, gl0: { x, y }, t: e.timeStamp, t0: e.timeStamp, vx: 0, vy: 0 };
       this.fingers.set(f.id, f);
       if (this.spent) {
         f.mode = "idle";
@@ -276,11 +281,12 @@ export class Fingers {
         continue;
       }
       const first = others[0]!;
-      const on = !g && others.length === 1 && first.mode !== "taken" ? this.host.gestureFor(first.begin, begin, { x: first.x0, y: first.y0 }, { x, y }) : null;
+      const on = !g && others.length === 1 && first.mode !== "taken" ? this.host.gestureFor(first.begin, begin, this.page(first.x0, first.y0), { x: px, y: py }) : null;
       if (on) {
         // The first goes on as it was until the gesture starts.
         first.g0 = first.at;
         first.pg0 = first.pg;
+        first.gl0 = first.gl;
         this.gesture = { el: on.el, ids: [first.id, f.id], pending: true, screen: on.screen };
         continue;
       }
@@ -303,11 +309,26 @@ export class Fingers {
     return (this.gesture?.ids ?? []).map((id) => this.fingers.get(id)!.pg);
   }
 
-  /** `t`, which `f` follows, as it is now: in the document and the page. */
+  /** `t`, which `f` follows, as it is now: in the document, in the page
+   * and on the glass. */
   private follow(f: Finger, t: globalThis.Touch) {
     f.at = { x: t.clientX, y: t.clientY };
     const [x, y] = this.host.toPage(t.clientX, t.clientY);
     f.pg = { x, y };
+    const [gx, gy] = this.glass(x, y);
+    f.gl = { x: gx, y: gy };
+  }
+
+  /** A point of the page on the glass (`glassOffset`). */
+  private glass(x: number, y: number): [number, number] {
+    const [ox, oy] = glassOffset(this.win);
+    return [x - ox, y - oy];
+  }
+
+  /** The point of the page that is at a place on the glass now. */
+  private page(x: number, y: number): Point {
+    const [ox, oy] = glassOffset(this.win);
+    return { x: x + ox, y: y + oy };
   }
 
   private move(e: TouchEvent) {
@@ -325,8 +346,8 @@ export class Fingers {
           continue;
         }
         // On the screen, a finger that stays put while the document moves
-        // under it has not moved.
-        const [p, p0] = g.screen ? [f.pg, f.pg0] : [f.at, f.g0];
+        // under it has not moved, nor one that the page moves under.
+        const [p, p0] = g.screen ? [f.gl, f.gl0] : [f.at, f.g0];
         if (Math.hypot(p.x - p0.x, p.y - p0.y) >= DRAG_SLOP) {
           // It takes over: a drag ends cut, a pan stops with no momentum.
           for (const id of g.ids) {
@@ -355,7 +376,7 @@ export class Fingers {
           this.pan(f, t, e);
           break;
         case "wait": {
-          const [x, y] = this.host.toPage(t.clientX, t.clientY);
+          const { x, y } = f.gl;
           if (Math.hypot(x - f.x0, y - f.y0) < DRAG_SLOP) break;
           // A first finger is decided as one while no other drags: it may
           // pan, and then every other finger is the host's, as the pan is.
@@ -388,8 +409,11 @@ export class Fingers {
   private pan(f: Finger, t: globalThis.Touch, e: TouchEvent) {
     if (e.cancelable) e.preventDefault();
     // In the page: a surface moves as the terminal scrolls, and the finger,
-    // in its own coordinates, with it.
-    const [x, y] = this.host.toPage(t.clientX, t.clientY);
+    // in its own coordinates, with it. And of the page, on the glass: the
+    // page's coordinates move under a finger that stands still when the
+    // visual viewport does. The scroll goes to where the finger is in the
+    // page.
+    const { x, y } = f.gl;
     const dx = x - f.x;
     const dy = y - f.y;
     const dt = Math.max(1, e.timeStamp - f.t);
@@ -398,7 +422,7 @@ export class Fingers {
     f.x = x;
     f.y = y;
     f.t = e.timeStamp;
-    this.host.scroll(-dx, -dy, x, y);
+    this.host.scroll(-dx, -dy, f.pg.x, f.pg.y);
   }
 
   private end(e: TouchEvent) {
@@ -433,7 +457,10 @@ export class Fingers {
           this.host.dragEnd(f.slot, f.at, e);
           break;
         case "pan":
-          if (e.timeStamp - f.t < REST_MS && !reducedMotion(this.win)) this.startFling(-f.vx, -f.vy, f.x, f.y);
+          if (e.timeStamp - f.t < REST_MS && !reducedMotion(this.win)) {
+            const at = this.page(f.x, f.y);
+            this.startFling(-f.vx, -f.vy, at.x, at.y);
+          }
           break;
         case "wait":
           if (!f.alone || this.fingers.size) {

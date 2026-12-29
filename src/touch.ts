@@ -125,6 +125,22 @@ export interface CellGesture {
   joins(x: number, y: number): boolean;
 }
 
+/** How far the page's visual viewport lies from its layout viewport, in
+ * CSS pixels: nothing where the browser has none. A point of the page less
+ * this is its place on the glass.
+ *
+ * A finger's client coordinates are the layout viewport's. They change
+ * under a finger that stands still when the visual viewport moves in the
+ * page: a phone's keyboard that goes, a zoomed page that pans. So how far
+ * a finger went (the slop, a pan's step, its speed, a swipe) is measured
+ * on the glass, and where it is (a hit test, the point a scroll goes to)
+ * in the page. Not by `screenX` and `screenY`, whose unit differs from a
+ * CSS pixel by browser and zoom. */
+export function glassOffset(win: Window): [number, number] {
+  const v = win.visualViewport;
+  return v ? [v.offsetLeft, v.offsetTop] : [0, 0];
+}
+
 /** The modifier keys of an event as bits (SPEC §9): none is absent. */
 export function modBits(e: { shiftKey: boolean; altKey: boolean; ctrlKey: boolean; metaKey: boolean }): number | undefined {
   const m = (e.shiftKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.ctrlKey ? 4 : 0) | (e.metaKey ? 8 : 0);
@@ -182,6 +198,7 @@ export interface TouchBegin {
 export class Touch {
   private touch: {
     id: number;
+    /** Where it touched and where it is, on the glass (`glassOffset`). */
     x0: number;
     y0: number;
     x: number;
@@ -310,6 +327,19 @@ export class Touch {
     return { x, y };
   }
 
+  /** A touch's place on the glass (`glassOffset`). */
+  private glass(t: { clientX: number; clientY: number }): [number, number] {
+    const [x, y] = this.host.toPage(t.clientX, t.clientY);
+    const [ox, oy] = glassOffset(this.win);
+    return [x - ox, y - oy];
+  }
+
+  /** The point of the page that is at a place on the glass now. */
+  private page(x: number, y: number): [number, number] {
+    const [ox, oy] = glassOffset(this.win);
+    return [x + ox, y + oy];
+  }
+
   /** Whether a finger this Touch follows is down. */
   get touching(): boolean {
     return this.touch !== null;
@@ -355,7 +385,7 @@ export class Touch {
       const first = Array.from(e.touches).find((t) => t.identifier === s.id);
       if (second && first) {
         const b = this.at(second);
-        const g = this.host.gestureFor([s.x0, s.y0], [b.x, b.y], e);
+        const g = this.host.gestureFor(this.page(s.x0, s.y0), [b.x, b.y], e);
         if (g) {
           // The first goes on as it was until the gesture starts.
           const at = new Map([[s.id, this.at(first)], [second.identifier, b]]);
@@ -371,7 +401,7 @@ export class Touch {
       this.drop();
       return;
     }
-    const [x, y] = this.host.toPage(t.clientX, t.clientY);
+    const [x, y] = this.glass(t);
     const begin: TouchBegin = {
       target: t.target ?? e.target,
       x: t.clientX,
@@ -389,7 +419,7 @@ export class Touch {
     // it: it has rested.
     this.win.setTimeout(() => {
       if (this.touch !== s1 || s1.dragging || s1.held || s1.caught || this.gest) return;
-      if (this.host.longPress!(s1.x0, s1.y0, s1.begin)) s1.taken = this.pressed = true;
+      if (this.host.longPress!(...this.page(s1.x0, s1.y0), s1.begin)) s1.taken = this.pressed = true;
     }, LONG_PRESS_MS);
   }
 
@@ -398,11 +428,15 @@ export class Touch {
     const g = this.gest!;
     if (e.cancelable) e.preventDefault();
     let moved = false;
+    // Where the first finger is on the glass, as its swipe counts.
+    let own: [number, number] | undefined;
     for (const t of Array.from(e.changedTouches)) {
       if (!g.at.has(t.identifier)) continue;
-      const p = this.at(t);
-      g.at.set(t.identifier, p);
-      if (g.pending && t.identifier === this.touch?.id) this.touch.motion.add(p.x, p.y, e.timeStamp);
+      g.at.set(t.identifier, this.at(t));
+      if (g.pending && t.identifier === this.touch?.id) {
+        own = this.glass(t);
+        this.touch.motion.add(own[0], own[1], e.timeStamp);
+      }
       moved = true;
     }
     if (g.pending) {
@@ -413,10 +447,9 @@ export class Touch {
       });
       if (!crossed) {
         // A swipe under way follows its finger until the gesture starts.
-        const p = s && g.at.get(s.id);
-        if (s?.swipe && s.dragging && p) {
-          [s.x, s.y] = [p.x, p.y];
-          s.swipe("update", p.x - s.x0, p.y - s.y0);
+        if (s?.swipe && s.dragging && own) {
+          [s.x, s.y] = own;
+          s.swipe("update", s.x - s.x0, s.y - s.y0);
         }
         return;
       }
@@ -456,8 +489,10 @@ export class Touch {
     // In the page, not in the listened-to document: a surface moves as the
     // terminal scrolls, and the finger, in its own coordinates, with it.
     // Measured there, each step of the scroll would read as the finger
-    // moving back, and scroll again.
-    const [x, y] = this.host.toPage(t.clientX, t.clientY);
+    // moving back, and scroll again. And of the page, on the glass: the
+    // page's own coordinates move under a finger that stands still when
+    // the visual viewport does (`glassOffset`).
+    const [x, y] = this.glass(t);
     s.motion.add(x, y, e.timeStamp);
     if (!s.dragging && Math.hypot(x - s.x0, y - s.y0) < DRAG_SLOP) return;
     if (!s.dragging && this.host.claim) {
@@ -489,7 +524,7 @@ export class Touch {
     s.x = x;
     s.y = y;
     s.t = e.timeStamp;
-    this.host.scroll(-dx, -dy, x, y);
+    this.host.scroll(-dx, -dy, ...this.page(x, y));
   }
 
   private end(e: TouchEvent) {
@@ -538,7 +573,7 @@ export class Touch {
     }
     if (s.swipe) {
       e.preventDefault();
-      const [x, y] = this.host.toPage(t.clientX, t.clientY);
+      const [x, y] = this.glass(t);
       s.motion.add(x, y, e.timeStamp);
       s.swipe("end", x - s.x0, y - s.y0, s.motion.velocity(e.timeStamp));
       return;
@@ -549,14 +584,14 @@ export class Touch {
       return;
     }
     if (s.dragging) {
-      if (e.timeStamp - s.t < REST_MS && !reducedMotion(this.win)) this.startFling(-s.vx, -s.vy, s.x, s.y);
+      if (e.timeStamp - s.t < REST_MS && !reducedMotion(this.win)) this.startFling(-s.vx, -s.vy, ...this.page(s.x, s.y));
       return;
     }
     if (this.host.tap && e.timeStamp - s.t0 < LONG_PRESS_MS) {
       // The tap is the click: not the browser's own mouse events as well.
       // One that stopped a fling did that and nothing else.
       e.preventDefault();
-      if (!s.caught) this.host.tap(s.x, s.y, e);
+      if (!s.caught) this.host.tap(...this.page(s.x, s.y), e);
     }
   }
 
