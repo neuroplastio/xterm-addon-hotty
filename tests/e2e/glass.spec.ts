@@ -11,6 +11,7 @@
 // glass is sent at that place plus the offset, as a browser gives it.
 
 import { expect, test, type Page } from "@playwright/test";
+import { float, Writer, type Body } from "../../src/msgpack.ts";
 import { open, send, surface, take, write } from "./helpers.ts";
 
 test.use({ hasTouch: true });
@@ -217,5 +218,133 @@ test.describe("on the cells", () => {
     // Within the slop: nothing, where the viewport's move alone would have
     // been a drag of 120 pixels.
     expect((await raw()).replace(/\x1b\[<0;\d+;\d+[Mm]/g, "")).toBe("");
+  });
+});
+
+// A stage measures the same way: how far a pointer went on the glass, and
+// what it is over in the stage. A page that keeps its terminal on the glass
+// moves the stage with the viewport, and only the picture in between reads
+// off; one that does not lets the stage slide under the finger.
+test.describe("on a stage", () => {
+  const R = [0, 0, 180, 150].map(float);
+  /** A camera over one view that takes a tap. */
+  const CAMERA = { camera: [0, 0, float(1)], views: [{ id: "a", src: "one", r: [100, 100, 100, 100], world: true, hit: { tap: "in" } }] };
+  /** A view that is swiped away upward. */
+  const SWIPE = { views: [{ id: "a", src: "one", r: R, hit: { up: "go" } }], routes: { go: { views: [] } } };
+
+  /** A stage of 60 by 16 cells with `body` as its plan, and the keyboard
+   * up: `follows`, the page has its terminal on the glass. `finger(id, x,
+   * y, off)` is a finger at a place of the stage as it lay on the glass at
+   * the start, sent where the layout viewport has it with the offset `off`. */
+  async function staged(page: Page, body: Record<string, unknown>, follows: boolean) {
+    await open(page);
+    await write(page, "\x1b[?1049h\x1b[H");
+    await send(page, { a: "q", v: "0.11,0.12,0.13" });
+    await send(page, { a: "doc", s: "scene" }, "<p>the stage's own</p>");
+    await send(page, { a: "doc", s: "one", source: "scene", c: "20", r: "10" }, `<body style="margin:0"><p>one</p>`);
+    await write(page, "\x1b[H");
+    await send(page, { a: "place", s: "scene", c: "60", r: "16", C: "1", motion: "1", n: "1" }, new Writer().body({ rev: 1, ...body } as Body));
+    expect((await take(page)).msgs.filter((m) => m.get("n") === "1").map((m) => m.get("a"))).toEqual(["ok"]);
+    await viewport(page, OFF, follows ? OFF : 0);
+    const o = (await page.locator(".hotty-motion").boundingBox())!;
+    // The stage's corner on the glass.
+    const top = o.y - OFF;
+    // A height of the stage that is still in it once it has slid.
+    const low = 2 * Math.floor((o.height - 20) / 2);
+    expect(low).toBeGreaterThan(OFF + 60);
+    const cdp = await page.context().newCDPSession(page);
+    const down = new Map<number, { x: number; y: number }>();
+    const sendAll = (type: "touchStart" | "touchMove") => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: [...down].map(([id, p]) => ({ id, ...p })) });
+    return {
+      low,
+      finger: async (type: "touchStart" | "touchMove", points: [number, number][], off = 0) => {
+        points.forEach(([x, y], id) => down.set(id, { x: o.x + x, y: top + y + off }));
+        await sendAll(type);
+      },
+      lift: () => cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }),
+      camera: async () => ((await page.evaluate(() => window.hotty.addon.motionCamera)) ?? []).map((v) => Math.round(v * 100) / 100),
+      told: async () => (await take(page)).msgs.filter((m) => m.get("e") === "motion").map((m) => m.get("t")),
+    };
+  }
+
+  test("a tap while the keyboard goes is a tap, in the picture before the page has followed too", async ({ page }) => {
+    const { finger, lift, camera, told } = await staged(page, CAMERA, true);
+    await finger("touchStart", [[150, 150]], OFF);
+    // The offset is gone and the page has not moved its layout yet: the
+    // finger reads 120 pixels off in the stage.
+    await viewport(page, 0, OFF);
+    await finger("touchMove", [[150, 151]]);
+    await viewport(page, 0);
+    await finger("touchMove", [[150, 150]]);
+    await lift();
+    await expect.poll(async () => (await page.evaluate(() => window.hotty.sent.join(""))).includes("e=motion")).toBe(true);
+    expect(await told()).toEqual(["in"]);
+    expect(await camera()).toEqual([0, 0, 1]);
+  });
+
+  test("a pan goes by the finger's way where the page lets the stage slide under it", async ({ page }) => {
+    const { finger, lift, camera, low } = await staged(page, CAMERA, false);
+    await finger("touchStart", [[300, low]], OFF);
+    await viewport(page, 0, 0);
+    for (const dx of [10, 20, 30]) await finger("touchMove", [[300 - dx, low]]);
+    await page.waitForTimeout(250);
+    await lift();
+    await page.waitForTimeout(200);
+    expect(await camera()).toEqual([-30, 0, 1]);
+  });
+
+  test("a finger that stands still while the stage slides under it scrubs nothing and is a tap", async ({ page }) => {
+    const { finger, lift } = await staged(page, { ...SWIPE, views: [{ ...SWIPE.views[0], hit: { up: "go", tap: "go" } }] }, false);
+    await finger("touchStart", [[60, 140]], OFF);
+    await viewport(page, 0, 0);
+    await finger("touchMove", [[60, 141]]);
+    await lift();
+    await expect.poll(async () => (await page.evaluate(() => window.hotty.sent.join(""))).includes("e=motion")).toBe(true);
+    const got = (await take(page)).msgs.filter((m) => m.get("e") === "motion").map((m) => [m.get("t"), ((m.body as { travel: { value: number }[] }).travel ?? []).map((f) => Math.round(f.value))]);
+    // A tap, which went nowhere: not a swipe upward of 120 pixels.
+    expect(got).toEqual([["go", [0, 0]]]);
+  });
+
+  // The browser gives a finger's moves with its pictures: the camera is
+  // asked for until it is there.
+  test("a pinch while the stage slides under it: the camera goes by the middle's way, and zooms about where the middle is", async ({ page }) => {
+    const { finger, camera, low: y } = await staged(page, CAMERA, false);
+    await finger("touchStart", [[150, y]], OFF);
+    await finger("touchStart", [[150, y], [350, y]], OFF);
+    for (const d of [10, 20, 30, 40, 50]) await finger("touchMove", [[150 + d, y], [350 - d, y]], OFF);
+    // Half as far apart, about (250, y).
+    await expect.poll(camera).toEqual([125, y / 2, 0.5]);
+    // The viewport moves and the fingers stand: nothing moves.
+    await viewport(page, 0, 0);
+    await finger("touchMove", [[200, y], [300, y]]);
+    await page.waitForTimeout(150);
+    expect(await camera()).toEqual([125, y / 2, 0.5]);
+    // Both go 20 to the right: so does the camera.
+    await finger("touchMove", [[210, y], [310, y]]);
+    await finger("touchMove", [[220, y], [320, y]]);
+    await expect.poll(camera).toEqual([145, y / 2, 0.5]);
+    // And together, to a quarter: about the middle where it is in the stage
+    // now, 120 pixels higher than the fingers found it.
+    await finger("touchMove", [[232, y], [308, y]]);
+    await finger("touchMove", [[245, y], [295, y]]);
+    const at = y - OFF;
+    await expect.poll(camera).toEqual([207.5, at + (y / 2 - at) / 2, 0.25]);
+  });
+
+  test("the speed a pan is let go with has nothing of the viewport's move in it", async ({ page }) => {
+    const { finger, lift, camera, low } = await staged(page, CAMERA, false);
+    await finger("touchStart", [[300, low]], OFF);
+    for (const dx of [10, 12, 14, 16]) {
+      await finger("touchMove", [[300 - dx, low]], OFF);
+      await page.waitForTimeout(30);
+    }
+    await viewport(page, 0, 0);
+    await finger("touchMove", [[300 - 18, low]]);
+    await lift();
+    await page.waitForTimeout(1200);
+    const [x, y] = await camera();
+    expect(Math.abs(y!)).toBeLessThan(40);
+    expect(x).toBeLessThanOrEqual(-18);
+    expect(x).toBeGreaterThan(-18 - 150);
   });
 });

@@ -9,6 +9,7 @@ import type { Op } from "./delta.ts";
 import { float, type Body } from "./msgpack.ts";
 import { type Camera, FAR, overlap, type Plan, type Point, type Pose, type Rect, type Route, uncovered, type View, ZOOM_MAX, ZOOM_MIN } from "./plan.ts";
 import type { Surface } from "./surface.ts";
+import { glassOffset } from "./touch.ts";
 
 export interface StageHost {
   /** The screen's layer, which the stage sits in. */
@@ -58,7 +59,15 @@ interface Drag {
   button: number;
   /** A finger began it. */
   touch: boolean;
+  /** Where it went down in the stage, for the view it carries. */
   origin: Point;
+  /** Where its way counts from, on the glass (`glass`, `way`): where it
+   * went down, the middle of two fingers when the second came, or where a
+   * move that played was landed. A pinch's camera counts on from its last
+   * step. */
+  from: Point;
+  /** The zoom a pinch began at. */
+  zoom0?: number;
   samples: Motion;
   moved: boolean;
   sort: boolean;
@@ -156,6 +165,8 @@ export class MotionStage {
    * browser tells no place of. */
   private passed: { pointer: number; button: number; last: PointerEvent } | null = null;
   private pointers = new Map<number, Point>();
+  /** The same pointers on the glass (`glass`). */
+  private glasses = new Map<number, Point>();
   /** What has the camera, as the program was last told or takes it to be
    * (SPEC §9.12). */
   private phase: Phase = "rest";
@@ -733,6 +744,7 @@ export class MotionStage {
     this.drag = null;
     const pointers = [...this.pointers.keys()];
     this.pointers.clear();
+    this.glasses.clear();
     // A pointer that still holds the camera keeps its capture, so that its
     // lift is heard wherever it is.
     for (const id of pointers) if (!this.holding.has(id) && this.root.hasPointerCapture(id)) this.root.releasePointerCapture(id);
@@ -938,9 +950,38 @@ export class MotionStage {
     return [((e.clientX - r.left) * this.size[0]) / (r.width || 1), ((e.clientY - r.top) * this.size[1]) / (r.height || 1)];
   }
 
+  /** Where a pointer is on the glass, in CSS pixels: the event's own
+   * point less the visual viewport's offset (`glassOffset`), and nothing
+   * of where the stage lies. How far a pointer went is measured between
+   * two of these (`way`): its slop, a pan's step, a scrub's and a swipe's
+   * distance, its speed. `point` is where it is in the stage, for what it
+   * is over. The two differ when the page moves under a pointer that
+   * stands still, with the visual viewport or by its own layout: its place
+   * changes, and it went nowhere. */
+  private glass(e: MouseEvent): Point {
+    const [ox, oy] = glassOffset(window);
+    return [e.clientX - ox, e.clientY - oy];
+  }
+
+  /** The way between two points of the glass, or a speed on it, in the
+   * stage's pixels: by the stage's scale, as it is now. */
+  private way(from: Point, to: Point): Point {
+    const r = this.root.getBoundingClientRect();
+    return [((to[0] - from[0]) * this.size[0]) / (r.width || 1), ((to[1] - from[1]) * this.size[1]) / (r.height || 1)];
+  }
+
+  /** The middle of two fingers in the stage, and how far apart they are:
+   * that on the glass, as every distance. */
   private fingers(): [Point, number] {
     const [[x, y], [a, b]] = [...this.pointers.values()] as [Point, Point];
-    return [[(x + a) / 2, (y + b) / 2], Math.max(1, Math.hypot(x - a, y - b))];
+    const [p, q] = [...this.glasses.values()] as [Point, Point];
+    return [[(x + a) / 2, (y + b) / 2], Math.max(1, Math.hypot(...this.way(p, q)))];
+  }
+
+  /** The middle of two fingers on the glass. */
+  private amid(): Point {
+    const [[x, y], [a, b]] = [...this.glasses.values()] as [Point, Point];
+    return [(x + a) / 2, (y + b) / 2];
   }
 
   private down(e: PointerEvent) {
@@ -973,6 +1014,7 @@ export class MotionStage {
     if (this.passed || !this.takes() || this.pointers.size >= 2 || (e.button !== 0 && !(e.button === 1 && camera))) return;
     const at = this.point(e);
     if (this.frame && this.onCells(at)) return;
+    const g = this.glass(e);
     // Another gesture begins: a tap that waited for the move is none.
     this.tapped = null;
     // A second finger ends the move now, and the two pinch from where it
@@ -992,14 +1034,17 @@ export class MotionStage {
     const view = this.pick(at);
     this.root.setPointerCapture(e.pointerId);
     this.pointers.set(e.pointerId, at);
+    this.glasses.set(e.pointerId, g);
     const d: Drag = (this.drag = {
-      view, origin: at, samples: new Motion(at[0], at[1], e.timeStamp), button: e.button, touch: e.pointerType === "touch", sort: false, resizes: false, moved: caught,
+      view, origin: at, from: g, samples: new Motion(g[0], g[1], e.timeStamp), button: e.button, touch: e.pointerType === "touch", sort: false, resizes: false, moved: caught,
       camera, offset: this.offsets.get(view?.scroll ?? "") ?? 0, distance: 0, progress: 0,
     });
     clearTimeout(this.hold);
     if (this.pointers.size === 2) {
       this.idle();
       [d.origin, d.pinch] = this.fingers();
+      d.from = this.amid();
+      d.zoom0 = camera?.[2];
       d.moved = true;
     } else if (view?.hit?.reorder && !d.camera) {
       this.hold = window.setTimeout(() => {
@@ -1048,10 +1093,13 @@ export class MotionStage {
       return;
     }
     if (!this.takes() || !this.pointers.has(e.pointerId)) return;
+    const g = this.glass(e);
     this.pointers.set(e.pointerId, at);
+    this.glasses.set(e.pointerId, g);
     if (d.pinch !== undefined) return this.pinched(d, d.pinch);
-    let [dx, dy] = [at[0] - d.origin[0], at[1] - d.origin[1]];
-    d.samples.add(at[0], at[1], e.timeStamp);
+    // How far it went, on the glass.
+    let [dx, dy] = this.way(d.from, g);
+    d.samples.add(g[0], g[1], e.timeStamp);
     if (!d.moved && !d.sort && Math.hypot(dx, dy) < SLOP) return;
     if (this.frame) {
       // The gesture is under way: the move it began under is over, where it
@@ -1060,7 +1108,7 @@ export class MotionStage {
       // its threshold does.
       this.land();
       if (d.camera) {
-        d.origin = at;
+        d.from = g;
         dx = dy = 0;
       }
     }
@@ -1070,7 +1118,8 @@ export class MotionStage {
     const hit = d.view?.hit;
     if (!hit) return;
     if (!d.dir && hit.reorder && e.pointerType === "mouse" && Math.abs(dy) > Math.abs(dx)) d.sort = true;
-    if (d.sort) return this.lift(d, dx, dy);
+    // The view it carries is where the pointer is in the stage.
+    if (d.sort) return this.lift(d, at[0] - d.origin[0], at[1] - d.origin[1]);
     d.dir ??= Math.abs(dx) > Math.abs(dy) ? (dx < 0 ? "left" : "right") : dy < 0 ? "up" : "down";
     const vertical = d.dir === "up" || d.dir === "down";
     const by = vertical ? dy : dx;
@@ -1087,7 +1136,21 @@ export class MotionStage {
 
   private pinched(d: Drag, span0: number) {
     const [middle, span] = this.fingers();
-    if (d.camera) return this.zoom(d.camera, d.origin, middle, span / span0);
+    if (d.camera) {
+      // By steps, so that no move counts twice: the camera goes by the
+      // middle's way on the glass since the last step, and then zooms, by
+      // what the fingers' spread has changed, about where the middle is in
+      // the stage now. A viewport that moves under fingers that stand still
+      // changes that place and nothing else, and so moves nothing.
+      const g = this.amid();
+      const [mx, my] = this.way(d.from, g);
+      const [x, y, k] = d.camera;
+      const to = clamp((d.zoom0 ?? k) * (span / span0), ZOOM_MIN, ZOOM_MAX);
+      this.zoom([x + mx, y + my, k], middle, middle, to / k);
+      d.from = g;
+      d.camera = this.plan!.camera!.slice() as Camera;
+      return;
+    }
     const to = this.route(this.plan!.reveal);
     if (!to) return;
     d.action = this.plan!.reveal;
@@ -1101,8 +1164,9 @@ export class MotionStage {
     const d = this.drag;
     if (!d || !this.pointers.has(e.pointerId)) return;
     const at = this.point(e);
+    const g = this.glass(e);
     const hit = d.view?.hit;
-    const travel: Point = [at[0] - d.origin[0], at[1] - d.origin[1]];
+    const travel = this.way(d.from, g);
     if (!this.ready()) {
       // Let go while the move still plays, having moved nowhere: a tap, for
       // when the move has landed. The last one, if there are several.
@@ -1122,7 +1186,7 @@ export class MotionStage {
       }
     }
     const coasts = d.camera && d.moved && d.pinch === undefined;
-    const velocity = d.samples.velocity(e.timeStamp);
+    const velocity = this.way([0, 0], d.samples.velocity(e.timeStamp));
     if (!coasts) return this.rollback();
     this.clearGesture();
     this.glide(velocity);
