@@ -5,8 +5,9 @@ import { execFileSync } from "node:child_process";
 import { expect, test, type CDPSession, type Page } from "@playwright/test";
 import { readVectors } from "../hotty.ts";
 import { Float, Writer, type Body } from "../../src/msgpack.ts";
+import { LONG_PRESS_MS } from "../../src/touch.ts";
 import { mistyped, show, type Type } from "../msgpack.ts";
-import { cmd, collapseMoves, holdRests, letRest, mouseReports, open, screenCell, screenPoint, take, write, type Msg, type Report } from "./helpers.ts";
+import { cmd, collapseMoves, holdRests, letRest, mouseReports, open, read, screenCell, screenPoint, take, write, type Msg, type Report } from "./helpers.ts";
 
 type Expected = Record<string, unknown>;
 type Step = {
@@ -461,6 +462,74 @@ class Mouse {
 /** How long a "hold" step keeps the finger still: past a long press (the
  * addon's 500 ms, and the platform's). */
 const LONG_PRESS_WAIT = 800;
+/** How long after a finger went down a long press has not come yet, by
+ * the page's own timers (`armHold`). */
+const BEFORE_LONG_PRESS = 450;
+
+/**
+ * Before a finger goes down to be held (a `down` step with a `hold` after
+ * it): the page itself keeps what was sent before the long press, and says
+ * when the hold is over, by timers of its own. The host's timer for the
+ * long press is set while the touch's first event is handled. The first of
+ * these is set before that, from the window, where the event begins, and
+ * the second after it, in a task of its own: so in the page's one queue of
+ * timers the host's fires after the first and before the second, however
+ * late they all are. The runner's own clock says neither. On a busy
+ * machine its `down` step alone can last the long press's time, and what
+ * the long press sends then falls to that step, or is cleared away as the
+ * `hold` step begins.
+ */
+async function armHold(page: Page) {
+  await page.evaluate(([before, wait]) => {
+    const h = window.hotty as unknown as { sent: string[]; held?: { seen: boolean; before: Promise<string>; done: Promise<void> } };
+    const wins = [window, ...Array.from(document.querySelectorAll("iframe"), (f) => f.contentWindow).filter((w) => w !== null)];
+    let early!: (raw: string) => void;
+    let end!: () => void;
+    const held = { seen: false as boolean, before: new Promise<string>((r) => (early = r)), done: new Promise<void>((r) => (end = r)) };
+    h.held = held;
+    const down = () => {
+      for (const w of wins) w.removeEventListener("touchstart", down, true);
+      held.seen = true;
+      setTimeout(() => early(h.sent.splice(0).join("")), before);
+      setTimeout(() => setTimeout(end, wait), 0);
+    };
+    for (const w of wins) w.addEventListener("touchstart", down, true);
+  }, [BEFORE_LONG_PRESS, LONG_PRESS_WAIT]);
+}
+
+/** What the page notes of a touch: when its first finger went down, and how
+ * long after that its next event reached the page. */
+type Touched = { at: number; next: number | null };
+
+/** Has the page note that (`Touched`), in every window there is now: where
+ * a touch's events begin, before the host hears them. */
+async function watchTouch(page: Page) {
+  await page.evaluate(() => {
+    const h = window.hotty as unknown as { touched?: { at: number; next: number | null }; watched?: WeakSet<Window> };
+    const watched = (h.watched ??= new WeakSet());
+    const note = (e: TouchEvent) => {
+      if (e.type === "touchstart" && e.touches.length === e.changedTouches.length) h.touched = { at: performance.now(), next: null };
+      else if (h.touched && h.touched.next === null) h.touched.next = performance.now() - h.touched.at;
+    };
+    for (const w of [window, ...Array.from(document.querySelectorAll("iframe"), (f) => f.contentWindow)]) {
+      if (!w || watched.has(w)) continue;
+      watched.add(w);
+      for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) w.addEventListener(type, note as unknown as EventListener, true);
+    }
+  });
+}
+
+/** How long after a finger went down the touch's next event reached the
+ * page, or how long ago it went down when none has, in milliseconds. */
+const sinceTouch = (page: Page) =>
+  page.evaluate(() => {
+    const t = (window.hotty as unknown as { touched?: { at: number; next: number | null } }).touched;
+    return t ? Math.round(t.next ?? performance.now() - t.at) : 0;
+  });
+
+/** A vector's step failed where the runner was too late for what the vector
+ * says: it runs again. */
+class Late extends Error {}
 
 class Finger {
   /** The fingers down, by the vector's label: where each is. */
@@ -487,6 +556,7 @@ class Finger {
     };
     if (step.touch === "down") {
       this.down.set(label, await at());
+      await watchTouch(this.page);
       await send("touchStart", points());
     } else if (step.touch === "move") {
       this.down.set(label, await at());
@@ -494,12 +564,26 @@ class Finger {
     } else if (step.touch === "hold") {
       // The finger stays where it is, for the long-press time and a good
       // margin over it: the browser's own gesture, not one told to the host.
-      await this.page.waitForTimeout(LONG_PRESS_WAIT);
+      // Counted by the page from when the touch reached it (`armHold`).
+      // A hold with no `down` step before it is counted from here.
+      await this.page.evaluate((ms) => {
+        const h = window.hotty as unknown as { held?: { done: Promise<void> } };
+        const done = h.held?.done ?? new Promise<void>((r) => setTimeout(r, ms));
+        h.held = undefined;
+        return done;
+      }, LONG_PRESS_WAIT);
     } else {
       const lifted = points(label);
       this.down.delete(label);
       await send("touchEnd", lifted);
     }
+  }
+
+  /** The fingers still down are taken off: the vector is over, or begins
+   * again. */
+  async lift() {
+    if (this.down.size) await this.cdp?.send("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] });
+    this.down.clear();
   }
 }
 
@@ -675,7 +759,19 @@ test.describe("touch", () => {
 });
 
 function define(vector: { name: string; requires?: string | string[]; steps: Step[] }) {
+  // A vector the runner was too late for (`Late`) is run again, from a new
+  // page: twice at most, and the third time it fails as it is.
   test(vector.name, async ({ page, browserName }) => {
+    for (let n = 1; ; n++) {
+      try {
+        return await run({ page, browserName });
+      } catch (e) {
+        if (!(e instanceof Late) || n === 3) throw e;
+        console.log(`run again (${n}): ${e.message.split("\n")[0]}`);
+      }
+    }
+  });
+  const run = async ({ page, browserName }: { page: Page; browserName: string }) => {
     const requires = needs(vector);
     const has = reported(browserName);
     const missing = requires.filter((r) => !has.has(r));
@@ -704,15 +800,36 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
         });
       } else if (step.touch) {
         if (step.moving === false) await page.waitForTimeout(HELD_STILL_MS);
-        await take(page);
-        await terminalWheels(page);
-        await finger.step(step);
-        await frames(page, 2);
-        const { msgs, raw } = await take(page);
-        cell = await cellOf(page, step.s ?? "");
-        checkEvents(where, msgs, step.events, cell, ms);
-        if (step.terminal !== undefined) expect((await terminalWheels(page)) > 0, `${where}: the terminal got the touch`).toBe(step.terminal);
-        if (step.mouse !== undefined) expect(collapseMoves(mouseReports(raw)), `${where}: the mouse reported (${JSON.stringify(raw)})`).toEqual(collapseMoves(step.mouse as Report[]));
+        // A finger that goes down to be held: its step ends where the page
+        // says the long press has not come yet, and the hold's begins there,
+        // with nothing cleared away between the two.
+        const held = step.touch === "down" && vector.steps[i + 1]?.touch === "hold";
+        if (!(step.touch === "hold" && vector.steps[i - 1]?.touch === "down")) {
+          await take(page);
+          await terminalWheels(page);
+        }
+        // A finger that went down and is not held is to move or lift
+        // before the long press. A step that fails where the page says its
+        // event came after that time, or that the finger has been down that
+        // long, failed by the runner's lateness: on a busy machine the steps
+        // of one tap can take it. The page's clock says so, not the runner's.
+        const quick = step.touch === "down" ? !held : step.touch !== "hold" && vector.steps[i - 1]?.touch === "down";
+        try {
+          if (held) await armHold(page);
+          await finger.step(step);
+          if (held) await expect.poll(() => page.evaluate(() => (window.hotty as unknown as { held?: { seen: boolean } }).held?.seen), { message: `${where}: the touch reached the page` }).toBe(true);
+          await frames(page, 2);
+          const { msgs, raw } = held ? await read(await page.evaluate(() => (window.hotty as unknown as { held: { before: Promise<string> } }).held.before)) : await take(page);
+          cell = await cellOf(page, step.s ?? "");
+          checkEvents(where, msgs, step.events, cell, ms);
+          if (step.terminal !== undefined) expect((await terminalWheels(page)) > 0, `${where}: the terminal got the touch`).toBe(step.terminal);
+          if (step.mouse !== undefined) expect(collapseMoves(mouseReports(raw)), `${where}: the mouse reported (${JSON.stringify(raw)})`).toEqual(collapseMoves(step.mouse as Report[]));
+        } catch (e) {
+          const late = quick ? await sinceTouch(page) : 0;
+          if (late < LONG_PRESS_MS) throw e;
+          await finger.lift();
+          throw new Late(`${where}: ${late} ms from the finger's touch to this step's, past a long press (${LONG_PRESS_MS} ms), which the vector does not hold for: ${(e as Error).message}`);
+        }
       } else if (step.pointer) {
         if (step.moving === false) await page.waitForTimeout(HELD_STILL_MS);
         await take(page);
@@ -839,5 +956,5 @@ function define(vector: { name: string; requires?: string | string[]; steps: Ste
         for (const [k, v] of Object.entries(step.expect!)) expect((got as Record<string, unknown>)[k], `${where}: #${id} ${k}`).toEqual(v);
       }
     }
-  });
+  };
 }

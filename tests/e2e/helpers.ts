@@ -64,7 +64,12 @@ export interface Msg {
  * where one is not.
  */
 export async function take(page: Page): Promise<{ msgs: Msg[]; raw: string }> {
-  const raw = await page.evaluate(() => window.hotty.sent.splice(0).join(""));
+  return read(await page.evaluate(() => window.hotty.sent.splice(0).join("")));
+}
+
+/** What `take` gives, of text the terminal sent that a test took from the
+ * page itself: one that needs to know when each thing was sent. */
+export async function read(raw: string): Promise<{ msgs: Msg[]; raw: string }> {
   // A host never compresses what it sends (SPEC §3.3).
   for (const [, ctl] of raw.matchAll(/\x1b\]7279;([^;\x07\x1b]*)/g)) {
     if (Control.parse(ctl!).get("o") !== undefined) throw new Error(`the host compressed: ${ctl}`);

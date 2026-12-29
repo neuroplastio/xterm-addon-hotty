@@ -5,7 +5,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { float, Writer, type Body } from "../../src/msgpack.ts";
 import type { Float } from "../../src/msgpack.ts";
-import { cell, cmd, delta, mouseReports, open, send, surface, take, write } from "./helpers.ts";
+import { cell, cmd, delta, mouseReports, open, read, send, surface, take, write } from "./helpers.ts";
 
 const stage = (page: Page) => page.locator(".hotty-motion");
 const copies = (page: Page, s: string) => page.locator(`.hotty-motion > .hotty-surface[data-surface="${s}"]`);
@@ -30,6 +30,30 @@ const moves = async (page: Page, kind = "motion") =>
   (await take(page)).msgs.filter((m) => m.get("e") === kind).map((m) => ({ t: m.get("t"), s: m.get("s"), ...(m.body as object) }) as Record<string, unknown>);
 
 const values = (v: unknown) => (v as Float[]).map((f) => Math.round(f.value * 100) / 100);
+
+/** How long a stage lets pass between two reports of a camera that moves
+ * (SPEC §9.12: about 120 ms). */
+const CAMERA_MS = 120;
+
+/** Starts noting when the terminal sends each thing, on the page's clock.
+ * What it gives says when each event of a kind was sent since, in order. */
+async function sendTimes(page: Page): Promise<(kind: string) => Promise<number[]>> {
+  await page.evaluate(() => {
+    const h = window.hotty as unknown as { sent: string[]; log: [number, string][] };
+    const log: [number, string][] = (h.log = []);
+    const push = h.sent.push;
+    h.sent.push = function (this: string[], ...data: string[]) {
+      for (const d of data) log.push([performance.now(), d]);
+      return push.apply(this, data);
+    };
+  });
+  return async (kind) => {
+    const log = await page.evaluate(() => (window.hotty as unknown as { log: [number, string][] }).log.splice(0));
+    const when: number[] = [];
+    for (const [at, data] of log) for (const m of (await read(data)).msgs) if (m.get("e") === kind) when.push(at);
+    return when;
+  };
+}
 
 /** The program on the alternate screen, with a document for the stage and
  * two sources of 20 by 10 cells. */
@@ -283,13 +307,23 @@ test("a camera pans and zooms by hand, and is told a few times, not a frame each
   await start(page);
   await plan(page, 4, { camera: [0, 0, float(0.5)], views: [{ id: "a", src: "one", r: [100, 100, 100, 100], world: true, hit: { tap: "in" } }] });
   expect(await at(page, box("one"))).toEqual([50, 50, 50, 50]);
+  const times = await sendTimes(page);
   await grab(page, 300, 200, 40, 20);
   await page.waitForTimeout(200);
   await page.mouse.up();
   await page.waitForTimeout(200);
+  const when = await times("camera");
   const told = await moves(page, "camera");
   expect(told.length).toBeGreaterThan(0);
-  expect(told.length).toBeLessThan(5);
+  expect(when.length).toBe(told.length);
+  // A few times, not a frame each: a change of phase is told at once, and
+  // a report that changes none comes the stage's interval after the one
+  // before it, whatever the pan's five moves took on this machine (a
+  // timer's millisecond aside). So the time the pan took bounds them.
+  const gaps = told.map((m, i) => (i && m.phase === told[i - 1]!.phase ? Math.round(when[i]! - when[i - 1]!) : null));
+  for (const gap of gaps) if (gap !== null) expect(gap, `the reports' intervals: ${gaps.join(" ")}`).toBeGreaterThanOrEqual(CAMERA_MS - 1);
+  const changes = gaps.filter((gap) => gap === null).length;
+  expect(told.length).toBeLessThanOrEqual(changes + Math.floor((when.at(-1)! - when[0]!) / (CAMERA_MS - 1)));
   expect(told.at(-1)).toMatchObject({ s: "scene", t: undefined, rev: 4 });
   expect(values(told.at(-1)!.camera)).toEqual([40, 20, 0.5]);
   expect((await page.evaluate(() => window.hotty.addon.motionCamera))!.map((n) => Math.round(n * 100) / 100)).toEqual([40, 20, 0.5]);
