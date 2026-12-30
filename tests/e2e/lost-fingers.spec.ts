@@ -154,8 +154,13 @@ const pinched = async (page: Page, h: Hand, at: At) => {
   await page.waitForTimeout(100);
   return (await events(page)).filter((e) => e.startsWith("camera"));
 };
-const PINCHED = ["camera scene held 0,0,0.5", "camera scene held -108,-72,0.86", "camera scene rest -108,-72,0.86"];
-const ends = (all: string[]) => [all[0], ...all.slice(-2)];
+const PINCHED = ["camera scene held 0,0,0.5", "camera scene rest -108,-72,0.86"];
+/** How a pinch's reports begin and end. Those between say where the held
+ * camera was as each of the stage's intervals ended: which of the pinch's
+ * moves that was is the runner's time, and the lift tells the rest in place
+ * of a report that waits. With one between that is not of the held camera,
+ * all of them. */
+const ends = (all: string[]) => (all.slice(1, -1).every((e) => e.startsWith("camera scene held ")) ? [all[0], all.at(-1)] : all);
 /** The frames that wait, hidden, for their fingers. */
 const left = (page: Page) => page.locator(".hotty-left");
 
