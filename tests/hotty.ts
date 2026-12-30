@@ -20,7 +20,7 @@ export const HOTTY_DIR = ((): string => {
 
 /** The hotty commit whose vectors the addon passes: 0.13 with `cut` in a
  * stage's camera report (SPEC §9.12). publish.yml checks out the same. */
-export const HOTTY_REF = "6d47a1737d6b90d64ce01b085e341d5d18d97fa4";
+export const HOTTY_REF = "bc9b85fd858bf0159efc125bc3dd7a794aa6699c";
 
 /**
  * conformance/vectors.json, each number of the type its README gives it: a
