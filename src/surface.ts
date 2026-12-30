@@ -885,7 +885,10 @@ export class Surface {
     this.sync();
     // A new document starts at the top left (SPEC §5.3). The root and the
     // body stay from one document to the next, and so would their offsets;
-    // the previous document's are zero unless it scrolled.
+    // the previous document's are zero unless it scrolled. A frame out
+    // of layout scrolls nowhere, and comes back to where it stood: its
+    // root is put at the top left when it is laid out (`layOut`).
+    this.rootKept = this.box.style.display === "none" ? { left: 0, top: 0 } : null;
     if (scrolled) {
       this.doc.documentElement.scrollTo(0, 0);
       this.doc.body.scrollTo(0, 0);
@@ -1280,7 +1283,42 @@ export class Surface {
   private layoutForScroll() {
     if (this.box.style.display !== "none") return;
     this.offscreenLayout = true;
-    Object.assign(this.box.style, { display: "block", visibility: "hidden" });
+    this.box.style.visibility = "hidden";
+    this.layOut();
+  }
+
+  /** Where the root stood when its frame was last taken out of layout, if
+   * it was scrolled. */
+  private rootKept: { left: number; top: number } | null = null;
+
+  /**
+   * Takes the frame out of layout: the browser skips its style, layout and
+   * paint. The document stays as it is (SPEC §5.4), and so must its
+   * offsets. Chromium keeps a box's, but drops the root's once the
+   * document has grown while its frame had no layout, so the root's are
+   * noted here, where they can still be read, and put back by `layOut`.
+   */
+  private layOff() {
+    // A note still held is of a frame laid out only to be measured
+    // (`contentRows`), which may have lost them already.
+    if (this.box.style.display !== "none" && !this.rootKept) {
+      const root = this.doc.scrollingElement;
+      this.rootKept = root && (root.scrollLeft || root.scrollTop) ? { left: root.scrollLeft, top: root.scrollTop } : null;
+    }
+    this.box.style.display = "none";
+  }
+
+  /** Lays the frame out again, its root where it stood, as far as the
+   * document now reaches: before anything scrolls it, and before a frame
+   * of it is drawn. */
+  private layOut() {
+    this.box.style.display = "block";
+    const kept = this.rootKept;
+    this.rootKept = null;
+    const root = this.doc.scrollingElement;
+    if (kept && root && (root.scrollLeft !== kept.left || root.scrollTop !== kept.top)) {
+      root.scrollTo({ ...kept, behavior: "instant" });
+    }
   }
 
   /**
@@ -1486,7 +1524,7 @@ export class Surface {
     this.box.style.left = `${x}px`;
     this.box.style.top = `${y}px`;
     this.box.style.visibility = "visible";
-    this.box.style.display = "block";
+    this.layOut();
     if (this.fitDirty) this.refit(); // what changed while out of view
     if (this.viewDirty) this.requestView();
   }
@@ -1497,7 +1535,7 @@ export class Surface {
     this.cancelDrag();
     this.dropAlt();
     this.box.style.visibility = "hidden";
-    if (!this.offscreenLayout) this.box.style.display = "none";
+    if (!this.offscreenLayout) this.layOff();
   }
 
   /** No placement (hidden, or not placed yet): the document stays, and the
@@ -1505,7 +1543,7 @@ export class Surface {
   park() {
     this.offscreenLayout = false;
     this.box.style.visibility = "hidden";
-    this.box.style.display = "none";
+    this.layOff();
   }
 
   /** Destroyed: it says nothing more. */
