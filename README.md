@@ -946,7 +946,20 @@ img-src 'self' data: blob:; font-src 'self' data: blob:; media-src 'self' data: 
     Where the surface takes none, its events are replayed on the
     terminal's element, where the addon's touch on the cells takes them:
     a drag scrolls, a tap is a click for the program. The surface hears
-    nothing of it.
+    nothing of it. Where a window below takes the pointer there, they are
+    made again in that window instead, and the touch is its own.
+  - A finger after a mouse or a pen: a window stays let through while
+    that pointer rests, its content too, and the browser has hit-tested
+    the finger before the addon hears of it. So a touch that lands on the
+    cells, or in a window below, where a window that is let through takes
+    the pointer is made again in that window, whole, to its last finger's
+    lift. Every window then takes the pointer again, until the mouse's
+    next move.
+  - A touch made again in a window is the addon's, not the browser's. It
+    pans by the surface's own scroll, also where the browser would pan
+    natively: a page that scrolls (`scroll: "page"`) and a box that snaps.
+    Its tap focuses a field within the finger's lift, by the addon's own
+    call. That a phone opens its keyboard on that focus is not shown.
 - **Not here yet:**
   - §9's text in xterm's buffer (search, serialize, and a selection across a
     surface);

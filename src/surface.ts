@@ -216,6 +216,14 @@ export interface SurfaceHost {
    *  pointer at that point in the page (SPEC §9.3): the topmost below it
    *  that takes the pointer there, or null, the cells. */
   touchBelow(pageX: number, pageY: number, above: Surface): Surface | null;
+  /** The window a touch that landed in `below` is for instead, at that
+   *  point in the page: the topmost above it that takes the pointer there,
+   *  and was only passed because a mouse or a pen had been let through it
+   *  (`touchHanded`). Null where the touch is `below`'s to decide. */
+  touchAbove(pageX: number, pageY: number, below: Surface): Surface | null;
+  /** A touch handed to a window above is over: every window takes the
+   *  pointer again. */
+  touchHanded(): void;
   /** A wheel at a point of the page that no element here takes: whether a
    *  zone of the cells beneath takes it (SPEC §9.13). */
   zoneWheel(e: WheelEvent, pageX: number, pageY: number, surfaceTakes: () => boolean): boolean;
@@ -668,6 +676,9 @@ export class Surface {
   /** Where that touch goes: the window below that takes the pointer where
    * it began, or null, the cells (SPEC §9.3). */
   private throughTo: Surface | null = null;
+  /** That touch is a window's above this one, which the finger went
+   * through because a mouse or a pen was let through it (`touchAbove`). */
+  private throughUp = false;
   /** A touch a window above passes through to this one (`touchFrom`),
    * from its first finger's touch to the last one's lift. */
   private relayed: Relayed | null = null;
@@ -1796,15 +1807,25 @@ export class Surface {
     if (this.settling) return;
     this.settling = setTimeout(() => {
       this.settling = null;
-      const el = this.pressed;
+      this.focusPressed();
       this.pressed = null;
       this.pressNothing = false;
-      if (el && !this.keyboard && !this.detachedState && el.isConnected && this.doc.activeElement !== el) {
-        this.frame.focus({ preventScroll: true });
-        el.focus({ preventScroll: true });
-      }
       if (!this.keyboard && this.frameFocused()) this.giveBack();
     }, 0);
+  }
+
+  /** The element a press is to focus (`pressAt`) has the focus. After the
+   * browser's own press, where the surface does not have the keyboard: the
+   * browser has moved the focus where it moves one. For a `made` press
+   * (`tapFrom`) the focus moves as the browser moves it: from another
+   * element of the surface too. */
+  private focusPressed(made = false) {
+    const el = this.pressed;
+    if (!el || this.detachedState || !el.isConnected || this.doc.activeElement === el) return;
+    if (this.keyboard && !made) return;
+    // Focusing the frame while focus is in it would blur its window.
+    if (!(made && this.frameFocused())) this.frame.focus({ preventScroll: true });
+    el.focus({ preventScroll: true });
   }
 
   /** An element got focus: the surface takes the keyboard if the element is
@@ -3322,6 +3343,11 @@ export class Surface {
     if (this.box.style.pointerEvents !== v) this.box.style.pointerEvents = v;
   }
 
+  /** Whether the window lets the pointer through now. */
+  get letsThrough(): boolean {
+    return this.box.style.pointerEvents === "none";
+  }
+
   /** Where the window is in the stack: its z, then its place in the layer. */
   get stackZ(): number {
     return Number(this.box.style.zIndex) || 0;
@@ -3360,6 +3386,10 @@ export class Surface {
    * click, focus or long press. Where it began decides, to its last
    * finger's lift. Registered before the surface's own touch listeners,
    * which it stops.
+   *
+   * So does a touch that landed here only because a window above was let
+   * through for a mouse or a pen, where that window takes the pointer: it
+   * goes up to that window, the same way (`touchAbove`).
    */
   private passTouches(d: Document) {
     for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
@@ -3385,11 +3415,17 @@ export class Surface {
         }
         if (type === "touchstart" && !this.throughTouch) {
           const t = touches.length === 1 ? touches[0] : undefined;
-          this.throughTouch = !!t && !this.takesAt(t.target);
-          if (t && this.throughTouch) {
-            const r = this.frame.getBoundingClientRect();
-            this.throughTo = this.host.touchBelow(r.left + t.clientX, r.top + t.clientY, this);
-          }
+          const r = this.frame.getBoundingClientRect();
+          const above = t && e.isTrusted ? this.host.touchAbove(r.left + t.clientX, r.top + t.clientY, this) : null;
+          this.throughUp = !!above;
+          this.throughTouch = !!t && (!!above || !this.takesAt(t.target));
+          if (t && this.throughTouch) this.throughTo = above ?? this.host.touchBelow(r.left + t.clientX, r.top + t.clientY, this);
+          // A browser may send a touch into this frame though its window is
+          // let through, and the mouse events of its tap by the box, to
+          // what is below (WebKit as Playwright drives it). The touch is
+          // the surface's own: its window takes the pointer again before
+          // they come.
+          if (!this.throughTouch && e.isTrusted && this.letsThrough) this.host.touchHanded();
         }
         if (!this.throughTouch) return;
         e.stopImmediatePropagation();
@@ -3399,6 +3435,8 @@ export class Surface {
         if ((type === "touchend" || type === "touchcancel") && touches.length === 0) {
           this.throughTouch = false;
           this.throughTo = null;
+          if (this.throughUp) this.host.touchHanded();
+          this.throughUp = false;
         }
       }, { capture: true, passive: false });
     }
@@ -3413,13 +3451,18 @@ export class Surface {
     }
     this.throughTouch = false;
     this.throughTo = null;
+    if (this.throughUp) this.host.touchHanded();
+    this.throughUp = false;
   }
 
   /**
    * A touch's event from a window above this one, which takes no pointer
    * where the touch began, while this is the topmost below it that does
-   * (SPEC §9.3). The browser sends the whole touch to the frame it landed
-   * in, so it is made again here, at the same points of the page: the
+   * (SPEC §9.3); or from a window below, or from the cells (`from` null:
+   * its points are the page's), where the finger landed because a mouse or
+   * a pen had been let through this one (`touchAbove`). The browser sends
+   * the whole touch to where it landed, so it is made again here, at the
+   * same points of the page: the
    * touch event, on the element under the finger where it touched, with
    * the pointer event that comes before it, and after a lift the surface
    * did not cancel, the mouse events and the click a tap ends with
@@ -3428,10 +3471,10 @@ export class Surface {
    * drag and a gesture. It pans by its own scroll alone, never the
    * browser's.
    */
-  touchFrom(e: TouchEvent, from: HTMLIFrameElement) {
+  touchFrom(e: TouchEvent, from: HTMLIFrameElement | null) {
     const win = this.frame.contentWindow as (Window & typeof globalThis) | null;
     if (!win || !this.frame.isConnected) return;
-    const a = from.getBoundingClientRect();
+    const a = from ? from.getBoundingClientRect() : { left: 0, top: 0 };
     const b = this.frame.getBoundingClientRect();
     const r = (this.relayed ??= { targets: new Map(), first: -1, x: 0, y: 0, time: 0, far: false, many: false, cancelled: false, down: [] });
     const at = (t: Touch): RelayedTouch => {
@@ -3517,7 +3560,16 @@ export class Surface {
   /** The mouse events and the click the browser makes of a tap, for one it
    * made none of (`touchFrom`), on what is under the finger where it
    * lifted: the surface's press, focus and click follow from them as from
-   * the browser's. */
+   * the browser's.
+   *
+   * The browser's own mousedown moves the focus as its default, before the
+   * mouseup. One made here has no default, so the element the press is to
+   * focus (`pressAt`) gets the focus here, at that place in the order and
+   * within the lift itself: `settle` would give it only a task later,
+   * outside the finger's gesture, where a phone opens no keyboard for it,
+   * and not at all from another field of the surface.
+   * A press held off (`keep`) or on what takes no focus set no such
+   * element, and moves none. */
   private tapFrom(win: Window & typeof globalThis, t: RelayedTouch, keys: EventModifierInit) {
     const el = this.doc.elementFromPoint(t.clientX, t.clientY);
     if (!el || !this.takesAt(el)) return;
@@ -3527,7 +3579,9 @@ export class Surface {
     const count = again ? last.count + 1 : 1;
     this.relayedTap = { x: t.clientX, y: t.clientY, time: now, count };
     const at = { bubbles: true, cancelable: true, composed: true, ...keys, detail: count, button: 0, clientX: t.clientX, clientY: t.clientY, screenX: t.screenX, screenY: t.screenY };
-    el.dispatchEvent(new win.MouseEvent("mousedown", { ...at, buttons: 1 }));
+    const down = new win.MouseEvent("mousedown", { ...at, buttons: 1 });
+    el.dispatchEvent(down);
+    if (!down.defaultPrevented) this.focusPressed(true);
     el.dispatchEvent(new win.MouseEvent("mouseup", at));
     el.dispatchEvent(new win.PointerEvent("click", { ...at, pointerId: RELAYED_POINTER + t.identifier, pointerType: "touch", isPrimary: true }));
   }

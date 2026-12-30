@@ -670,6 +670,8 @@ export class HottyAddon implements ITerminalAddon {
     this.cellTouch?.dispose();
     this.cellTouch = null;
     this.reset();
+    this.handed = null;
+    this.watchFingers();
     this.store.clear();
     this.assembler.reset();
     if (this.capsTimer) clearTimeout(this.capsTimer);
@@ -1613,6 +1615,7 @@ export class HottyAddon implements ITerminalAddon {
     p.marker?.dispose();
     p.surface.setFit(null);
     p.surface.endPlacement();
+    this.handedLost(p.surface);
     p.surface.park();
   }
 
@@ -1629,6 +1632,7 @@ export class HottyAddon implements ITerminalAddon {
     const s = this.surfaces.get(name);
     if (s && this.pointerIn === s) this.pointerIn = null;
     if (s && this.holding?.s === s) this.holding.s = null;
+    if (s) this.handedLost(s);
     s?.destroy();
     this.surfaces.delete(name);
     this.pacer.forget(name);
@@ -1814,6 +1818,8 @@ export class HottyAddon implements ITerminalAddon {
       zoneWheel: (e, x, y, surfaceTakes) => this.zoneWheel(e, x, y, surfaceTakes),
       cellGesture: (a, b, keys) => (keys.altKey ? null : this.cellGesture(a, b)),
       touchBelow: (x, y, above) => this.below(x, y, above),
+      touchAbove: (x, y, below) => this.above(x, y, below),
+      touchHanded: () => this.fingersHave(),
       reportMouse: (kind, e, x, y, button, giveKeyboard) => this.reportMouse(kind, e, x, y, button, giveKeyboard),
     };
   }
@@ -2687,6 +2693,102 @@ export class HottyAddon implements ITerminalAddon {
     return under.slice(under.indexOf(above) + 1).find((s) => s.takesPointerAt(x, y)) ?? null;
   }
 
+  /** The topmost window above `below` at a point of the page that takes
+   * the pointer there and is let through: a mouse or a pen was let through
+   * it elsewhere, and a finger that should be its own went through it too
+   * (`handFinger`). */
+  private above(x: number, y: number, below: Surface): Surface | null {
+    const under = this.stackAt(x, y);
+    return under.slice(0, Math.max(0, under.indexOf(below))).find((s) => s.letsThrough && s.takesPointerAt(x, y)) ?? null;
+  }
+
+  /** A touch that went down on the cells and is a window's (`handFinger`):
+   * the window, null once it is gone, to the last finger's lift. */
+  private handed: { to: Surface | null } | null = null;
+  /** The document listened to for such a touch (`watchFingers`). */
+  private fingersDoc: Document | null = null;
+
+  /**
+   * A finger after a mouse or a pen (SPEC §9.3). A window is let through
+   * for a mouse or a pen by a move with no button held (`routePointer`),
+   * and stays so while that pointer rests: its whole box, also where its
+   * surface takes the pointer. A finger has no move before its touch, and
+   * the browser has hit-tested it against that box before anything here
+   * runs: on the window's content it lands on the cells, or in a window
+   * below. So a touch that goes down on the cells while a window is let
+   * through is routed again where it went down: if the topmost window that
+   * takes the pointer there is one let through, the touch is that window's,
+   * whole, made again in it (`Surface.touchFrom`) to its last finger's
+   * lift, and the cells hear nothing of it: no tap, swipe, zone or mouse
+   * event. One that lands in a window below goes up from there the same
+   * way (`above`).
+   *
+   * The windows stay let through until that lift, so that a second finger
+   * lands where the first did and is the same touch's: one that landed in
+   * the window's own frame would be a touch of its own there. Then every
+   * window takes the pointer again, until the mouse's next move.
+   *
+   * Heard on the document, before the terminal's element and its own touch
+   * listeners, and only while a window is let through or such a touch is
+   * on: its start must be cancellable, which no touch of a page that
+   * scrolls by itself should wait for otherwise.
+   */
+  private readonly handFinger = (ev: Event) => {
+    const e = ev as TouchEvent;
+    const el = this.term.element;
+    if (!e.isTrusted || !el || !(e.target instanceof Node) || !el.contains(e.target)) return;
+    const touches = fingerContacts(e.touches);
+    if (e.type === "touchstart" && touches.length === fingerContacts(e.changedTouches).length) {
+      // One whose end was never heard is over.
+      if (this.handed) this.handedLost();
+      const t = touches.length === 1 ? touches[0]! : null;
+      const to = t && !this.motion?.contains(e.target) ? this.stackAt(t.clientX, t.clientY).find((s) => s.takesPointerAt(t.clientX, t.clientY)) : null;
+      if (to?.letsThrough) this.handed = { to };
+    }
+    const h = this.handed;
+    if (!h) return;
+    e.stopImmediatePropagation();
+    if (e.cancelable) e.preventDefault();
+    h.to?.touchFrom(e, null);
+    if ((e.type === "touchend" || e.type === "touchcancel") && touches.length === 0) {
+      this.handed = null;
+      this.fingersHave();
+    }
+  };
+
+  /** The window a finger was handed to is gone or hidden, or the touch's
+   * end was never heard: the touch is cancelled there, and its rest is
+   * nobody's. */
+  private handedLost(gone?: Surface) {
+    const h = this.handed;
+    if (!h || (gone && h.to !== gone)) return;
+    h.to?.touchLost();
+    h.to = null;
+    if (!gone) this.handed = null;
+    this.fingersHave();
+  }
+
+  /** Every window takes the pointer again: the fingers' from here on,
+   * until a mouse's or a pen's next move. */
+  private fingersHave() {
+    for (const s of this.surfaces.values()) s.passThrough(false);
+    this.watchFingers();
+  }
+
+  /** Listens for a finger on the cells while a window is let through or a
+   * touch handed to one is on (`handFinger`), and not otherwise. */
+  private watchFingers() {
+    let on = this.handed !== null;
+    if (!on) for (const s of this.surfaces.values()) on ||= s.letsThrough;
+    const doc = on ? this.term.element?.ownerDocument ?? null : null;
+    if (doc === this.fingersDoc) return;
+    for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+      this.fingersDoc?.removeEventListener(type, this.handFinger, { capture: true });
+      doc?.addEventListener(type, this.handFinger, { capture: true, passive: false });
+    }
+    this.fingersDoc = doc;
+  }
+
   /**
    * Where the pointer passes through (SPEC §9.3), at a point in the page,
    * for a mouse or a pen with no button held: of the windows under it, the
@@ -2694,8 +2796,9 @@ export class HottyAddon implements ITerminalAddon {
    * above it let it through, so the browser's own hit testing sends the
    * next press there, or to the cells, whose terminal handles it as its
    * own. A window not under it takes the pointer again, for a touch, which
-   * has no move before its press. Decided with no button held only, so a
-   * gesture stays where its press was.
+   * has no move before its press; a touch on one that stays let through is
+   * routed where it goes down (`handFinger`). Decided with no button held
+   * only, so a gesture stays where its press was.
    */
   private routePointer(x: number, y: number): Surface | null {
     for (const s of this.surfaces.values()) if (!s.under(x, y)) s.passThrough(false);
@@ -2706,6 +2809,7 @@ export class HottyAddon implements ITerminalAddon {
       s.passThrough(!taker && !takes);
       if (takes) taker = s;
     }
+    this.watchFingers();
     return taker;
   }
 
@@ -2785,6 +2889,7 @@ export class HottyAddon implements ITerminalAddon {
    * touch that may come next, and none has the pointer. */
   private readonly cellsLeft = () => {
     for (const s of this.surfaces.values()) s.passThrough(false);
+    this.watchFingers();
     if (!this.holding) this.pointerTo(null);
   };
 
