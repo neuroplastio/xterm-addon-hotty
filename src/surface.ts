@@ -721,6 +721,11 @@ export class Surface {
   /** A text field's selection while it is not focused (SPEC §10.2), which
    * `a=focus` gives back; none is the caret at the end of its value. */
   private kept = new WeakMap<Element, Sel>();
+  /** The text field the browser's focus came into and has not been said to
+   * have left. A browser takes the focus from a field before it says so:
+   * the field's `change` comes before its `focusout`, and the field is
+   * the active element in neither. */
+  private entered: Element | null = null;
   /** What the program last heard of a field with `data-on~=caret`: its
    * selection, in bytes, and its `rev` (SPEC §9, `caret`). None is the
    * caret at the end and `rev` 0, as the field entered the document. */
@@ -4268,6 +4273,7 @@ export class Surface {
       const el = e.target as Element;
       if (isElement(el)) this.dirty.delete(el);
       if (isElement(el) && this.isTextField(el)) this.committed.set(el, el.value);
+      this.entered = isElement(el) && this.isTextField(el) ? el : null;
       this.maskField(e.target, true);
       this.onFocusIn(e);
       this.noteCaret();
@@ -4278,6 +4284,7 @@ export class Surface {
       const el = e.target as Element;
       if (isElement(el) && this.isTextField(el)) {
         this.kept.set(el, fieldSel(el as HTMLInputElement | HTMLTextAreaElement));
+        if (this.entered === el) this.entered = null;
         this.flushCaret(el);
         // Focus leaving commits (SPEC §9), whether or not the browser's
         // own `change` came first.
@@ -5274,9 +5281,17 @@ export class Surface {
   }
 
   /** A text field's selection: its own while focused, the one it keeps
-   * otherwise (SPEC §10.2), the caret at the end of the value if none. */
+   * otherwise (SPEC §10.2), the caret at the end of the value if none. A
+   * field the focus is leaving keeps its own from here on, as its
+   * `focusout` will find it: what it kept until now is from before it had
+   * the focus, and a `caret` checked before its `change` would say that. */
   private selectionOf(f: HTMLInputElement | HTMLTextAreaElement): Sel {
-    return this.doc.activeElement === f ? fieldSel(f) : this.keptSel(f);
+    if (this.doc.activeElement === f) return fieldSel(f);
+    if (this.entered === f) {
+      this.entered = null;
+      this.kept.set(f, fieldSel(f));
+    }
+    return this.keptSel(f);
   }
 
   /** The selection a field keeps while it is not focused. */
