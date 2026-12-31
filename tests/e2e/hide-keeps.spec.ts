@@ -243,7 +243,10 @@ test("a document sent anew to a hidden surface starts at its top", async ({ page
   await send(page, { a: "doc", s: "s", scroll: "1", q: "2" }, `${STYLE}<div id=list>${rows("g", 60)}</div>`);
   expect(new Set(await roots(page, cmd(PLACE)))).toEqual(new Set([0]));
   await expect(surface(page, "s").locator("#g0")).toBeVisible();
-  expect(await views(page)).toEqual(["g0..g11 (12) end false"]);
+  // From the first row on. How many are in view is the terminal's font's to say.
+  const heard = await views(page);
+  expect(heard).toHaveLength(1);
+  expect(heard[0]).toMatch(/^g0\.\.g\d+ \(\d+\) end false$/);
 });
 
 type Buffer = { buffer: { active: { baseY: number } }; scrollToLine(line: number): void };
